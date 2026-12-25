@@ -1,6 +1,7 @@
 #include "xport.h"
 #include "psx.h"
 #include "game_functions.h"
+#include "script_suspension.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,7 +68,7 @@ void G3LennyBInitialize(uint32 object, uint32 guest_stack)
 void G3LennyBPredictPoint(uint32 output, uint32 factor)
 {
     FUNCTION_MARKER(0x0000052c, "G3L_78");
-    uint32 player = r_u32(0x8009efc4);
+    uint32 player = player_lifecycle.object_address;
     uint32 state = r_u32(player + 0x24);
     uint32 index = (uint32)r_s16(state + 0xe0);
     uint32 table = r_u32(state + 0x2c);
@@ -78,12 +79,12 @@ void G3LennyBPredictPoint(uint32 output, uint32 factor)
     uint32 distance = (uint32)((sint32)product >> 8);
     uint32 cosine = G3Function8005B470(heading);
     product = distance * cosine;
-    player = r_u32(0x8009efc4);
+    player = player_lifecycle.object_address;
     uint32 x = r_u16(player + 0xdc);
     w_u16(output, x + (uint32)((sint32)product >> 12));
     uint32 sine = G3Function8005B590(heading);
     product = distance * sine;
-    player = r_u32(0x8009efc4);
+    player = player_lifecycle.object_address;
     uint32 y = r_u16(player + 0xde);
     w_u16(output + 2, y + (uint32)((sint32)product >> 12));
     uint32 z = r_u16(player + 0xe0);
@@ -97,21 +98,20 @@ uint32 G3LennyBActivate(uint32 object)
     return 1;
 }
 
-void G3LennyBUpdate(uint32 object, uint32 game, uint32 module_base, uint32 guest_stack)
+void G3LennyBUpdate(uint32 object, uint32 game, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x00000604, "G3L_78");
-    uint32 player = r_u32(0x8009efc4);
+    uint32 player = player_lifecycle.object_address;
     uint32 frame = guest_stack - 0x60;
     uint32 mode = r_u32(object + 0x150);
     uint32 player_position = player + 0x58;
     uint32 state = object + 0x104;
     if (mode >= 8)
         return;
-    uint32 target = r_u32(module_base + 0x1124 + mode * 4) - module_base;
-    switch (target)
+    switch (mode)
     {
-    case 0x668:
-    case 0x724:
+    case 0:
+    case 1:
     {
         uint32 distance = 0;
         uint32 dx = 0;
@@ -129,9 +129,9 @@ void G3LennyBUpdate(uint32 object, uint32 game, uint32 module_base, uint32 guest
                 dy = signed_delta;
             w_u16(frame + 0x20 + axis * 2, delta);
         }
-        if (target == 0x668)
+        if (mode == 0)
         {
-            uint32 heading = G3Function8002F240(dy, dx, frame);
+            uint32 heading = G3AngleFromXY(dy, dx);
             uint32 step = (uint32)r_s16(state + 0x1c);
             G3Function80038AA8(object + 0x64, (uint32)(sint32)(sint16)(heading + 0x400), step);
         }
@@ -141,7 +141,7 @@ void G3LennyBUpdate(uint32 object, uint32 game, uint32 module_base, uint32 guest
             w_u32(object + 0x150, 5);
             return;
         }
-        if (target == 0x668)
+        if (mode == 0)
         {
             if (r_s16(state + 0x1a) != 0)
                 w_u32(object + 0x150, 1);
@@ -153,14 +153,14 @@ void G3LennyBUpdate(uint32 object, uint32 game, uint32 module_base, uint32 guest
             return;
         uint32 sequence = r_u32(state + 8);
         if (sequence != 0)
-            G3Function80018DE0(object, sequence + 4, frame);
+            script_suspension.RunObjectScript(object, sequence + 4, frame);
         w_u32(object + 0x150, 2);
         w_u16(object + 0x6e, 0);
         w_u16(object + 0x5e, 0);
         w_u16(state + 0x1a, 0);
         return;
     }
-    case 0x7f4:
+    case 2:
     {
         uint32 flags = r_u32(object + 0x14);
         w_u32(object + 0x14, flags & ~0x10u);
@@ -169,7 +169,7 @@ void G3LennyBUpdate(uint32 object, uint32 game, uint32 module_base, uint32 guest
             w_u32(object + 0x150, 3);
         return;
     }
-    case 0x82c:
+    case 3:
     {
         uint32 other = r_u16(player_position);
         uint32 own = r_u16(object + 0x58);
@@ -182,7 +182,7 @@ void G3LennyBUpdate(uint32 object, uint32 game, uint32 module_base, uint32 guest
         other = r_u16(player_position + 4);
         own = r_u16(object + 0x5c);
         w_u16(frame + 0x24, other - own);
-        uint32 heading = G3Function8002F240((uint32)(sint32)(sint16)dy, (uint32)(sint32)(sint16)dx, frame);
+        uint32 heading = G3AngleFromXY((uint32)(sint32)(sint16)dy, (uint32)(sint32)(sint16)dx);
         uint32 step = (uint32)r_s16(state + 0x1c);
         uint32 aligned = G3Function80038AA8(object + 0x64, (uint32)(sint32)(sint16)(heading + 0x400), step);
         if (aligned != 0)
@@ -194,7 +194,7 @@ void G3LennyBUpdate(uint32 object, uint32 game, uint32 module_base, uint32 guest
         }
         return;
     }
-    case 0x8ac:
+    case 4:
     {
         uint32 flags = r_u32(object + 0x14);
         w_u32(object + 0x14, flags & ~0x10u);
@@ -212,7 +212,7 @@ void G3LennyBUpdate(uint32 object, uint32 game, uint32 module_base, uint32 guest
             other = r_u16(player_position + 4);
             own = r_u16(object + 0x5c);
             w_u16(frame + 0x24, other - own);
-            uint32 heading = G3Function8002F240((uint32)(sint32)(sint16)dy, (uint32)(sint32)(sint16)dx, frame);
+            uint32 heading = G3AngleFromXY((uint32)(sint32)(sint16)dy, (uint32)(sint32)(sint16)dx);
             uint32 step = (uint32)r_s16(state + 0x1c);
             G3Function80038AA8(object + 0x64, (uint32)(sint32)(sint16)(heading + 0x400), step);
             sint32 animation_frame = r_s16(object + 0x5e);
@@ -223,7 +223,7 @@ void G3LennyBUpdate(uint32 object, uint32 game, uint32 module_base, uint32 guest
                 w_u16(state + 0x2e, 1);
                 if (resource != 0)
                 {
-                    uint32 projectile = G3Function8002A454(object, resource, frame);
+                    uint32 projectile = G3SpawnResourceObject(object, resource, frame);
                     if (projectile != 0)
                     {
                         uint32 bone = (uint32)r_s16(state + 0x24);
@@ -278,7 +278,7 @@ void G3LennyBUpdate(uint32 object, uint32 game, uint32 module_base, uint32 guest
                         uint32 projectile_y = (uint32)r_s16(projectile + 0x5a);
                         uint32 target_x = (uint32)r_s16(frame + 0x28);
                         uint32 projectile_x = (uint32)r_s16(projectile + 0x58);
-                        uint32 projectile_heading = G3Function8002F240(target_y - projectile_y, target_x - projectile_x, frame);
+                        uint32 projectile_heading = G3AngleFromXY(target_y - projectile_y, target_x - projectile_x);
                         callback = r_u32(projectile + 0xec);
                         w_u16(projectile + 0x64, projectile_heading + 0x400);
                         if (callback != 0)
@@ -317,7 +317,7 @@ void G3LennyBUpdate(uint32 object, uint32 game, uint32 module_base, uint32 guest
         w_u32(object + 0x150, radius < (sint32)distance ? 5 : 0);
         return;
     }
-    case 0xc64:
+    case 5:
     {
         uint32 yaw = (uint32)r_s16(state + 0x16);
         uint32 step = (uint32)r_s16(state + 0x1c);
@@ -325,7 +325,7 @@ void G3LennyBUpdate(uint32 object, uint32 game, uint32 module_base, uint32 guest
             w_u32(object + 0x150, 6);
         return;
     }
-    case 0xc84:
+    case 6:
     {
         uint32 distance = 0;
         for (uint32 axis = 0; axis != 3; ++axis)
@@ -342,7 +342,7 @@ void G3LennyBUpdate(uint32 object, uint32 game, uint32 module_base, uint32 guest
             w_u32(object + 0x150, 0);
         return;
     }
-    case 0xd10:
+    case 7:
     {
         uint32 flags = r_u32(object + 0x14);
         w_u32(object + 0x14, flags & ~0x10u);
@@ -360,12 +360,7 @@ void G3LennyBUpdate(uint32 object, uint32 game, uint32 module_base, uint32 guest
         return;
     }
     default:
-        {
-#ifndef NDEBUG
-        fprintf(stderr, "Unresolved LennyB update target %08x\n", (unsigned int)(target + module_base));
-#endif
-        }
-        abort();
+        return;
     }
 }
 
@@ -377,7 +372,7 @@ void G3LennyBCollide(uint32 object, uint32 game, uint32 guest_stack)
     uint32 contact = r_u32(object + 0xb0);
     G3Function8003C548(contact, frame + 0x20, frame + 0x21);
     uint32 other = r_u32(contact + 0x14);
-    uint32 player = r_u32(0x8009efc4);
+    uint32 player = player_lifecycle.object_address;
     if (other != player)
         return;
     if (r_u8(frame + 0x20) - 6u < 4)
@@ -402,7 +397,7 @@ void G3LennyBCollide(uint32 object, uint32 game, uint32 guest_stack)
         uint32 resource = r_u32(state + 0xc);
         if (resource != 0)
         {
-            uint32 projectile = G3Function8002A454(object, resource, frame);
+            uint32 projectile = G3SpawnResourceObject(object, resource, frame);
             if (projectile != 0)
             {
                 uint32 bone = (uint32)r_s16(state + 0x24);
@@ -474,14 +469,14 @@ void G3LennyBCollide(uint32 object, uint32 game, uint32 guest_stack)
     }
 }
 
-uint32 G3LitballEvent(uint32 object, uint32 game, uint32 message, uint32 module_base, uint32 guest_stack)
+uint32 G3LitballEvent(uint32 object, uint32 game, uint32 message, uint32, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x00000000, "G3L_36");
     uint32 frame = guest_stack - 0x18;
     switch (message)
     {
     case 1:
-        G3LitballInitialize(object, module_base, frame);
+        G3LitballInitialize(object, frame);
         return 1;
     case 2:
         G3LitballUpdate(object, game, frame);
@@ -494,19 +489,19 @@ uint32 G3LitballEvent(uint32 object, uint32 game, uint32 message, uint32 module_
     }
 }
 
-void G3LitballConfigure(uint32 state, uint32 commands, uint32 module_base, uint32 guest_stack)
+void G3LitballConfigure(uint32 state, uint32 commands, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x00000088, "G3L_36");
     uint32 frame = guest_stack - 0x20;
-    uint32 value = G3Function80085AB0(commands, module_base + 0x398, frame);
+    uint32 value = G3FindPropertyValue(commands, (const uint8 *)"time____");
     if (value != 0)
         w_u16(state, r_u16(value));
-    value = G3Function80085AB0(commands, module_base + 0x3a4, frame);
+    value = G3FindPropertyValue(commands, (const uint8 *)"velocity");
     if (value != 0)
         w_u16(state + 8, r_u16(value));
 }
 
-void G3LitballInitialize(uint32 object, uint32 module_base, uint32 guest_stack)
+void G3LitballInitialize(uint32 object, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x000000f8, "G3L_36");
     uint32 frame = guest_stack - 0x18;
@@ -519,7 +514,7 @@ void G3LitballInitialize(uint32 object, uint32 module_base, uint32 guest_stack)
     w_u32(state + 0xc, 0x20);
     uint32 commands = r_u32(object + 0x24);
     if (commands != 0)
-        G3LitballConfigure(state, commands, module_base, frame);
+        G3LitballConfigure(state, commands, frame);
     w_u32(object + 0x10, r_u32(object + 0x10) | 0x400);
 }
 
@@ -565,7 +560,7 @@ void G3LitballUpdate(uint32 object, uint32 game, uint32 guest_stack)
     w_u16(frame + 0x2c, r_u16(state + 8));
     uint32 player = r_u32(game + 0x50);
     w_u32(frame + 0x10, 0x100);
-    G3Function8003639C(object, 0x80, frame + 0x28, player + 0x58, 0x100, frame);
+    G3Function8003639C(object, 0x80, frame + 0x28, (const uint8 *)psx_addr(player + 0x58, 6), 0x100, frame);
     uint32 radius = (uint32)r_s16(state + 6);
     if (G3Function80039C48(object, radius, 0, frame) == 0)
     {
@@ -599,7 +594,7 @@ void G3LitballCollide(uint32 object, uint32 game, uint32 guest_stack)
     G3Function80038798(object, 0, 0, frame);
 }
 
-uint32 G3LookyEvent(uint32 object, uint32 game, uint32 message, uint32 module_base, uint32 guest_stack)
+uint32 G3LookyEvent(uint32 object, uint32 game, uint32 message, uint32, uint32 module_base, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x00000000, "G3L_53");
     uint32 frame = guest_stack - 0x18;
@@ -650,7 +645,7 @@ void G3LookyUpdate(uint32 object, uint32 game, uint32 module_base, uint32 guest_
     w_u16(object + 0xce, 0);
     w_u32(object + 0x128, counter + 1);
     sint32 script_index = r_s32(state + 0x18);
-    if (script_index > 0 && r_u32(0x800a0760 + ((uint32)script_index << 2)) != 0)
+    if (script_index > 0 && script_suspension.ReadVariable((uint32)script_index) != 0)
         return;
     if (r_s16(state + 0x16) == 0)
         return;
@@ -702,25 +697,29 @@ void G3LookyPosition(uint32 object, uint32 game, uint32 module_base, uint32 gues
     uint32 camera = r_u32(game + 0x4c);
     uint32 first = r_u32(module_base + 0x59c);
     uint32 second = r_u32(module_base + 0x5a0);
-    w_u32(frame + 0x10, first);
-    w_u32(frame + 0x14, second);
+    SVECTOR input_vector;
+    WriteLe32((uint8 *)&input_vector, first);
+    WriteLe32((uint8 *)&input_vector + 4, second);
     if (object == 0)
         return;
     uint32 matrix = r_u32(camera + 0x7c);
-    G3Function800313E0(frame + 0x20, matrix, frame);
-    ApplyMatrixSV((MATRIX *)psx_addr(frame + 0x20, 20), (SVECTOR *)psx_addr(frame + 0x10, 8), (SVECTOR *)psx_addr(frame + 0x18, 6));
-    uint32 x = r_u16(frame + 0x18);
+    MATRIX inverse;
+    WriteLe16((uint8 *)&inverse + 18, 0);
+    G3Function800313E0((uint8 *)&inverse, (const uint8 *)psx_addr(matrix, 32), frame);
+    SVECTOR transformed;
+    ApplyMatrixSV(&inverse, &input_vector, &transformed);
+    uint32 x = ReadLe16((const uint8 *)&transformed + 0);
     uint32 cx = r_u16(camera);
     w_u16(object + 0x58, x + cx);
-    uint32 y = r_u16(frame + 0x1a);
+    uint32 y = ReadLe16((const uint8 *)&transformed + 2);
     uint32 cy = r_u16(camera + 2);
     w_u16(object + 0x5a, y + cy);
-    uint32 z = r_u16(frame + 0x1c);
+    uint32 z = ReadLe16((const uint8 *)&transformed + 4);
     uint32 cz = r_u16(camera + 4);
     w_u16(object + 0x5c, z + cz);
 }
 
-uint32 G3LookyRender(uint32 object, uint32 vertices, uint32 packets, uint32 guest_stack)
+uint32 G3LookyRender(uint32 object, uint32 vertices, uint32 packets, uint32 incoming_order_table, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x0000036c, "G3L_53");
     uint32 frame = guest_stack - 0x88;
@@ -734,15 +733,12 @@ uint32 G3LookyRender(uint32 object, uint32 vertices, uint32 packets, uint32 gues
     uint32 scale = r_u32(state + 8);
     uint32 xy = r_u32(object + 0x58);
     uint32 z = (uint32)r_s16(object + 0x5c);
-    w_u32(frame + 0x58, xy);
-    w_u16(frame + 0x5c, z);
     uint32 angles_xy = r_u32(object + 0x60);
     uint32 angles_z = r_u32(object + 0x64);
-    w_u32(frame + 0x60, angles_xy);
-    w_u32(frame + 0x64, angles_z);
-    w_u16(frame + 0x30, r_u16(state + 0xc));
-    w_u16(frame + 0x32, r_u16(state + 0xe));
-    w_u16(frame + 0x34, r_u16(state + 0x10));
+    uint16 rotation[3];
+    rotation[0] = r_u16(state + 0xc);
+    rotation[1] = r_u16(state + 0xe);
+    rotation[2] = r_u16(state + 0x10);
     descriptor = r_u32(object + 0x1c);
     w_u16(object + 0x58, 0);
     w_u16(object + 0x5a, 0);
@@ -753,15 +749,11 @@ uint32 G3LookyRender(uint32 object, uint32 vertices, uint32 packets, uint32 gues
     uint32 animated = r_u32(descriptor + 0x10);
     uint32 matrices = r_u32(object + 0x30);
     if (animated != 0)
-        G3Function800328A0(object, descriptor, matrices, model, frame);
+        BuildAnimatedSegmentMatrices(object, descriptor, matrices, model);
     else
         G3Function800315E8(object, matrices, model, frame);
-    xy = r_u32(frame + 0x58);
-    z = (uint32)r_s16(frame + 0x5c);
     w_u32(object + 0x58, xy);
     w_u16(object + 0x5c, z);
-    angles_xy = r_u32(frame + 0x60);
-    angles_z = r_u32(frame + 0x64);
     w_u32(object + 0x60, angles_xy);
     w_u32(object + 0x64, angles_z);
     descriptor = r_u32(object + 0x1c);
@@ -770,27 +762,22 @@ uint32 G3LookyRender(uint32 object, uint32 vertices, uint32 packets, uint32 gues
     model = r_u32(table + (index << 2));
     uint32 time = (uint32)r_s16(object + 0x9e);
     uint32 sequence = r_u32(model + 0x1c);
-    G3Function80034FA4(sequence, time, 0, 0);
+    AnimateModelTextures(sequence, time, 0, 0);
     G3Function8002B168(object, frame);
-    G3Function8005BD00(frame + 0x30, frame + 0x38);
+    MATRIX camera_matrix = {0};
+    BuildRotationMatrix((const uint8 *)rotation, (uint8 *)&camera_matrix);
     uint32 half_scale = (uint32)((sint32)(scale + (scale >> 31)) >> 1);
-    w_u32(frame + 0x28, scale);
-    w_u32(frame + 0x24, scale);
-    w_u32(frame + 0x20, scale);
-    w_u32(frame + 0x28, half_scale);
-    G3Function8005ADF0(frame + 0x38, frame + 0x20);
+    uint32 scales[3] = {scale, scale, half_scale};
+    G3Function8005ADF0((uint8 *)&camera_matrix, (const uint8 *)scales);
     uint32 horizontal = width - 0x100;
     uint32 vertical = height - 0x78;
     horizontal = (uint32)((sint32)(horizontal << 16) >> 16);
     vertical = (uint32)((sint32)(vertical << 16) >> 16);
-    w_u32(frame + 0x4c, (uint32)((sint32)(horizontal + (horizontal >> 31)) >> 1));
-    w_u32(frame + 0x54, 200);
-    uint32 order_table = r_u32(guest_stack + 0x10);
-    w_u32(frame + 0x50, (uint32)((sint32)(vertical + (vertical >> 31)) >> 1));
-    w_u32(frame + 0x14, 0);
-    w_u32(frame + 0x10, order_table);
-    w_u32(frame + 0x18, 1200);
-    G3Function80033BA8(object, frame + 0x38, vertices, packets, order_table, 0, 1200, frame);
+    WriteLe32((uint8 *)&camera_matrix + 20, (uint32)((sint32)(horizontal + (horizontal >> 31)) >> 1));
+    WriteLe32((uint8 *)&camera_matrix + 28, 200);
+    uint32 order_table = incoming_order_table;
+    WriteLe32((uint8 *)&camera_matrix + 24, (uint32)((sint32)(vertical + (vertical >> 31)) >> 1));
+    G3Function80033BA8(object, (const uint8 *)&camera_matrix, vertices, packets, order_table, 0, 1200, frame);
     return 0;
 }
 
@@ -804,7 +791,7 @@ uint32 G3MissileEvent(uint32 object, uint32 game, uint32 message, uint32 payload
     if (data == 0 || r_u32(data + 0x1c) != 0x12b9b0a1)
     {
         uint32 text = module_base + (data == 0 ? 0x484 : 0x4b0);
-        G3Function80020CBC(text, game, message, payload, frame, 0);
+        G3Function80020CBC((text) != 0 ? (const uint8 *)psx_addr(text, G3StringLength8008929C(text) + 1) : 0, text, game, message, payload, frame, 0);
         return 0;
     }
     switch (message)
@@ -825,19 +812,21 @@ uint32 G3MissileEvent(uint32 object, uint32 game, uint32 message, uint32 payload
     }
 }
 
-void G3MissileOrientation(uint32 output, uint32 heading, uint32 pitch, uint32 guest_stack)
+void G3MissileOrientation(uint8 *output, uint32 heading, uint32 pitch, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x000000d8, "G3L_80");
     uint32 frame = guest_stack - 0x48;
-    w_u16(frame + 0x10, pitch);
-    w_u16(frame + 0x12, 0);
-    w_u16(frame + 0x14, heading + 0x400);
-    w_u16(frame + 0x16, 0);
-    G3Function8001FE14(frame + 0x10, frame + 0x18, frame);
-    G3Function800202A4(frame + 0x18, frame + 0x10, 0x14, frame);
-    w_u16(output, r_u16(frame + 0x14));
-    w_u16(output + 2, r_u16(frame + 0x12));
-    w_u16(output + 4, r_u16(frame + 0x10));
+    uint8 angles[8];
+    uint8 matrix[18];
+    WriteLe16(angles, (uint16)pitch);
+    WriteLe16(angles + 2, 0);
+    WriteLe16(angles + 4, (uint16)(heading + 0x400));
+    WriteLe16(angles + 6, 0);
+    G3EulerToMatrix(angles, matrix, frame);
+    G3MatrixToAngles(matrix, angles, 0x14);
+    WriteLe16(output, (uint16)(ReadLe16(angles + 4)));
+    WriteLe16(output + 2, (uint16)(ReadLe16(angles + 2)));
+    WriteLe16(output + 4, (uint16)(ReadLe16(angles)));
 }
 
 void G3MissileInitialize(uint32 object)
@@ -852,7 +841,7 @@ void G3MissileTrajectory(uint32 object, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x00000168, "G3L_80");
     uint32 frame = guest_stack - 0x38;
-    uint32 player = r_u32(0x8009efc4);
+    uint32 player = player_lifecycle.object_address;
     uint32 x = (uint32)r_s16(object + 0x58);
     uint32 px = (uint32)r_s16(player + 0x58);
     uint32 data = r_u32(object + 0x24);
@@ -866,7 +855,7 @@ void G3MissileTrajectory(uint32 object, uint32 guest_stack)
     uint32 z = (uint32)r_s16(object + 0x5c);
     uint32 state = object + 0x104;
     w_u32(frame + 0x18, pz - z);
-    uint32 heading = G3Function8002F240(dy, dx, frame);
+    uint32 heading = G3AngleFromXY(dy, dx);
     w_u16(object + 0x104, heading);
     w_u16(object + 0x64, heading + 0x400);
     uint32 cosine = G3Function8005B590(r_u32(data + 4));
@@ -878,7 +867,7 @@ void G3MissileTrajectory(uint32 object, uint32 guest_stack)
     uint32 length = G3Function8002FDE4(frame + 0x10, frame);
     speed = r_u32(data);
     uint32 duration = speed == 0 ? ((sint32)length < 0 ? 1u : 0xffffffffu) : (uint32)((sint64)(sint32)length / (sint32)speed);
-    player = r_u32(0x8009efc4);
+    player = player_lifecycle.object_address;
     w_u32(state + 8, duration);
     pz = (uint32)r_s16(player + 0x5c);
     z = (uint32)r_s16(object + 0x5c);
@@ -898,9 +887,9 @@ void G3MissileExplode(uint32 object, uint32 guest_stack)
     FUNCTION_MARKER(0x000002ac, "G3L_80");
     uint32 frame = guest_stack - 0x18;
     uint32 data = r_u32(object + 0x24);
-    uint32 resource = G3Function8003AA48(data + 0x14);
+    uint32 resource = G3FindLevelResourceByName(data + 0x14);
     if (resource != 0)
-        G3Function8002A454(object, resource, frame);
+        G3SpawnResourceObject(object, resource, frame);
     G3Function80038798(object, 0, 0, frame);
 }
 
@@ -921,7 +910,7 @@ void G3MissileUpdate(uint32 object, uint32 guest_stack)
     w_u16(frame + 0x14, 0);
     w_u16(frame + 0x10, r_u16(data));
     uint32 heading = (uint32)r_s16(object + 0x104);
-    G3Function8002F8E4(frame + 0x10, heading);
+    G3VectorRotateXY((uint8 *)psx_addr(frame + 0x10, 4), heading);
     uint32 x = r_u16(object + 0x58);
     uint32 dx = r_u16(frame + 0x10);
     w_u16(object + 0x58, x + dx);
@@ -941,19 +930,19 @@ void G3MissileUpdate(uint32 object, uint32 guest_stack)
     uint32 vertical_step = (uint32)((sint32)velocity >> 16);
     w_u16(object + 0x5c, z + vertical_step);
     uint32 speed = r_u32(data);
-    uint32 angle = G3Function8002F240(vertical_step, speed, frame);
+    uint32 angle = G3AngleFromXY(vertical_step, speed);
     uint32 pitch = (uint32)((sint32)(0 - (angle << 16)) >> 16);
     heading = (uint32)r_s16(object + 0x104);
-    G3MissileOrientation(object + 0x60, heading, pitch, frame);
+    G3MissileOrientation((uint8 *)psx_addr(object + 0x60, 6), heading, pitch, frame);
     uint32 trail = r_u32(state + 0x14) + 1;
     w_u32(state + 0x14, trail);
     sint32 interval = r_s32(data + 8);
     if ((sint32)trail >= interval)
     {
         w_u32(state + 0x14, 0);
-        uint32 resource = G3Function8003AA48(data + 0xc);
+        uint32 resource = G3FindLevelResourceByName(data + 0xc);
         if (resource != 0)
-            G3Function8002A454(object, resource, frame);
+            G3SpawnResourceObject(object, resource, frame);
     }
     uint32 elapsed = r_u32(state + 0x18);
     sint32 duration = r_s32(state + 8);
@@ -1131,7 +1120,7 @@ void G3MonsterInitialize024C(uint32 object, uint32 module_base, uint32 guest_sta
         w_u16(destination + 4, z);
     }
     G3MonsterPackCoordinates149C(object + 0x58, state + 0x12);
-    uint32 player = r_u32(0x8009efc4);
+    uint32 player = player_lifecycle.object_address;
     w_u32(state + 0x50, r_u32(player + 0x138) - 1);
     if ((r_u32(object + 0x10) & 2) != 0)
     {
@@ -1152,13 +1141,13 @@ void G3MonsterInitialize024C(uint32 object, uint32 module_base, uint32 guest_sta
     w_u32(object + 0x14, property != 0 ? render_flags | 0x20 : render_flags & 0xffffffdf);
     flags = r_u32(state + 0x18);
     w_u32(state + 0x18, property != 0 ? flags | 0x4000 : flags & 0xffffbfff);
-    player = r_u32(0x8009efc4);
+    player = player_lifecycle.object_address;
     G3MonsterUpdateLineFlag1874(object + 0x58, player + 0x58, state, frame);
     resource = r_u32(model);
     if ((r_u32(resource + 0x18) & 2) != 0 && r_s8(state + 1) == 0) G3MonsterMoveReduced1780(object, frame);
     else G3MonsterMoveDefault1730(object, frame);
     resource = r_u32(model);
-    if ((r_u32(resource + 0x18) & 0x40) != 0) G3Function80047EE4(10, (uint32)r_s16(state + 0x42));
+    if ((r_u32(resource + 0x18) & 0x40) != 0) game_progress.hud.Show(10, (uint32)r_s16(state + 0x42));
 }
 
 void G3MonsterNoop0604()
@@ -1174,7 +1163,7 @@ void G3MonsterUpdate060C(uint32 object, uint32 module_base, uint32 guest_stack)
     uint32 model = r_u32(object + 0x24);
     uint32 configuration = r_u32(object + 0x28);
     G3MonsterPrePhysics3F9C(object, model, module_base, frame);
-    uint32 player = r_u32(0x8009efc4);
+    uint32 player = player_lifecycle.object_address;
     {
         uint32 source = object + 0x58;
         uint32 destination = state + 0x2a;
@@ -1197,7 +1186,7 @@ void G3MonsterUpdate060C(uint32 object, uint32 module_base, uint32 guest_stack)
     }
     G3MonsterCaptureState0EF8(frame + 0x10, object, player + 0x58);
     G3MonsterCopyStateVector117C(state, frame + 0x40, frame);
-    G3MonsterUpdateTarget6BD8(object, state, r_u32(state + 0x1c), frame + 0x40, frame);
+    G3MonsterUpdateTarget6BD8(object, state, r_u32(state + 0x1c), frame + 0x40);
     G3MonsterUpdateStall1550(state, object + 0x58, frame);
     w_u16(frame + 0x48, 40);
     uint32 iteration = 0;
@@ -1224,9 +1213,9 @@ void G3MonsterUpdate060C(uint32 object, uint32 module_base, uint32 guest_stack)
     uint32 descriptor = r_u32(object + 0x1c);
     w_u16(object + 0x5e, (uint32)animation_frame & 0xff);
     if ((r_u32(descriptor + 0x30) & 0x2000) != 0) G3Function8003E314(object, frame);
-    uint32 game = r_u32(0x80097048);
-    uint32 lists = r_u32(game + 0x5c);
-    uint32 head = r_u32(lists + 8);
+    uint32 game = game_progress.game_root_address;
+    uint32 lists = game == G3LevelBindings::root ? game_progress.level_bindings.object_pool_state : r_u32(game + 0x5c);
+    uint32 head = object_pool.OwnsState(lists) ? object_pool.arena : r_u32(lists + 8);
     uint32 snapshot = r_u32(state + 0x1c);
     uint32 slot = object - 4 - head;
     uint32 stagger = (uint32)((sint32)(slot * 0x2fa0be83) >> 3);
@@ -1241,8 +1230,8 @@ void G3MonsterUpdate060C(uint32 object, uint32 module_base, uint32 guest_stack)
         w_u32(object + 0x10, r_u32(object + 0x10) & 0xfffffbff);
         w_u32(state + 0x18, r_u32(state + 0x18) | 0x8000000);
     }
-    game = r_u32(0x80097048);
-    if ((r_u32(game + 0x69b8) & 1) != 0)
+    game = game_progress.game_root_address;
+    if ((game_progress.system_flags & 1) != 0)
     {
         r_u32(object + 0x1c);
         G3MonsterNoop7BC8();
@@ -1443,7 +1432,7 @@ void G3MonsterRunSequence0E7C(uint32 object, uint32 model, uint32 guest_stack)
     uint32 frame = guest_stack - 0x18;
     uint32 resource = r_u32(model + 0x18);
     uint32 sequence = r_u32(resource + 8);
-    if (sequence != 0) G3Function80018DE0(object, sequence + 4, frame);
+    if (sequence != 0) script_suspension.RunObjectScript(object, sequence + 4, frame);
 }
 
 void G3MonsterRunProperty0EB4(uint32 object, uint32 name, uint32 module_base, uint32 guest_stack)
@@ -1452,13 +1441,13 @@ void G3MonsterRunProperty0EB4(uint32 object, uint32 name, uint32 module_base, ui
     uint32 frame = guest_stack - 0x18;
     uint32 resource = r_u32(object + 0x28);
     uint32 property = G3MonsterFindProperty0C60(resource, name, module_base);
-    if (property != 0) G3Function80018DE0(object, r_u32(property) + 4, frame);
+    if (property != 0) script_suspension.RunObjectScript(object, r_u32(property) + 4, frame);
 }
 
 void G3MonsterCaptureState0EF8(uint32 snapshot, uint32 object, uint32 position)
 {
     FUNCTION_MARKER(0x00000ef8, "G3L_65");
-    uint32 player = r_u32(0x8009efc4);
+    uint32 player = player_lifecycle.object_address;
     w_u32(object + 0x120, snapshot);
     {
         uint32 source = position;
@@ -1645,25 +1634,25 @@ void G3MonsterCopyStateVector117C(uint32 state, uint32 output, uint32 guest_stac
 uint32 G3MonsterCheckRange1278(uint32 object, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x00001278, "G3L_65");
-    uint32 game = r_u32(0x80097048);
-    uint32 frame = guest_stack - 0x30;
+    uint32 game = game_progress.game_root_address;
     uint32 level = r_u32(game + 0x48);
-    uint32 limit = r_u16(level + 0x4c);
-    uint32 player = r_u32(0x8009efc4);
+    uint32 limit = level_resources.Header(level).fog_far;
+    uint32 player = player_lifecycle.object_address;
     uint32 camera = r_u32(game + 0x4c);
     uint32 camera_limit = r_u32(camera + 0x88);
     if ((sint32)camera_limit < (sint32)limit) limit = camera_limit;
+    uint8 direction[6];
     uint32 coordinate = r_u16(player + 0x58);
     uint32 origin = r_u16(object + 0x58);
-    w_u16(frame + 0x10, coordinate - origin);
+    WriteLe16(direction, coordinate - origin);
     coordinate = r_u16(player + 0x5a);
     origin = r_u16(object + 0x5a);
     uint32 threshold = limit + 2000;
-    w_u16(frame + 0x12, coordinate - origin);
+    WriteLe16(direction + 2, coordinate - origin);
     coordinate = r_u16(player + 0x5c);
     origin = r_u16(object + 0x5c);
-    w_u16(frame + 0x14, coordinate - origin);
-    sint32 distance = (sint32)G3Function8002FB10(frame + 0x10);
+    WriteLe16(direction + 4, coordinate - origin);
+    sint32 distance = (sint32)G3Function8002FB10(direction);
     sint32 player_z = r_s16(player + 0x5c);
     sint32 object_z = r_s16(object + 0x5c);
     sint32 forced = r_s16(object + 0x144);
@@ -1767,10 +1756,10 @@ void G3MonsterUpdateStall1550(uint32 state, uint32 position, uint32 guest_stack)
 void G3MonsterMoveList1634(uint32 object, uint32 index)
 {
     FUNCTION_MARKER(0x00001634, "G3L_65");
-    G3Function80045BA0(object);
-    uint32 game = r_u32(0x80097048);
-    uint32 lists = r_u32(game + 0x5c);
-    G3Function80045B74(lists + index * 8 + 0xc, object);
+    UnlinkListNode(object);
+    uint32 game = game_progress.game_root_address;
+    uint32 lists = game == G3LevelBindings::root ? game_progress.level_bindings.object_pool_state : r_u32(game + 0x5c);
+    InsertListNodeAfter(lists + index * 8 + 0xc, object);
 }
 
 uint32 G3MonsterSelectValue1684(uint32 object)
@@ -1816,25 +1805,24 @@ uint32 G3MonsterClearLine17E0(uint32 start, uint32 end, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x000017e0, "G3L_65");
     uint32 frame = guest_stack - 0x38;
-    w_u16(frame + 0x20, r_u16(start));
-    w_u16(frame + 0x22, r_u16(start + 2));
+    uint16 start_point[3];
+    uint16 end_point[4];
+    start_point[0] = (uint16)(r_u16(start));
+    start_point[1] = (uint16)(r_u16(start + 2));
     uint32 start_z = r_u16(start + 4);
-    w_u16(frame + 0x24, start_z);
-    w_u16(frame + 0x28, r_u16(end));
+    start_point[2] = (uint16)(start_z);
+    end_point[0] = (uint16)(r_u16(end));
     uint32 y = r_u16(end + 2);
     start_z += 400;
-    w_u16(frame + 0x2a, y);
+    end_point[1] = (uint16)(y);
     uint32 end_z = r_u16(end + 4);
-    uint32 game = r_u32(0x80097048);
-    w_u16(frame + 0x24, start_z);
-    w_u16(frame + 0x2c, end_z);
-    w_u16(frame + 0x2c, end_z + 400);
+    uint32 game = game_progress.game_root_address;
+    start_point[2] = (uint16)(start_z);
+    end_point[2] = (uint16)(end_z);
+    end_point[2] = (uint16)(end_z + 400);
     uint32 level = r_u32(game + 0x48);
-    w_u32(frame + 0x10, 0);
-    w_u32(frame + 0x14, 0x1c00be0);
-    w_u32(frame + 0x18, 4);
     uint32 world = r_u32(level);
-    return G3Function8006238C(world, frame + 0x28, frame + 0x20, 0, frame) == 0 ? 1 : 0;
+    return G3Function8006238C(world, (uint8 *)end_point, (const uint8 *)start_point, 0, 0, 0x1c00be0, frame) == 0 ? 1 : 0;
 }
 
 void G3MonsterUpdateLineFlag1874(uint32 start, uint32 end, uint32 state, uint32 guest_stack)
@@ -1849,9 +1837,9 @@ void G3MonsterUpdateLineFlag1874(uint32 start, uint32 end, uint32 state, uint32 
 void G3MonsterStaggerLine18C0(uint32 start, uint32 end, uint32 state, uint32 phase, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x000018c0, "G3L_65");
-    uint32 game = r_u32(0x80097048);
+    uint32 game = game_progress.game_root_address;
     uint32 frame = guest_stack - 0x18;
-    uint32 tick = r_u32(game + 0x14c) & 0xf;
+    uint32 tick = game_progress.render_frames & 0xf;
     sint32 remainder = (sint32)phase % 16;
     if (remainder < 0) remainder = -remainder;
     if (tick == (uint32)remainder) G3MonsterUpdateLineFlag1874(start, end, state, frame);
@@ -1875,13 +1863,13 @@ void G3MonsterInitializeChain191C(uint32 descriptor, uint32 model, uint32 module
     }
 }
 
-void G3MonsterQuarterTurn19A8(uint32 vector)
+void G3MonsterQuarterTurn19A8(uint8 *vector)
 {
     FUNCTION_MARKER(0x000019a8, "G3L_65");
-    uint32 x = r_u16(vector);
-    uint32 y = r_u16(vector + 2);
-    w_u16(vector, y);
-    w_u16(vector + 2, 0 - x);
+    uint32 x = ReadLe16(vector);
+    uint32 y = ReadLe16(vector + 2);
+    WriteLe16(vector, y);
+    WriteLe16(vector + 2, 0 - x);
 }
 
 uint32 G3MonsterResolveAnimation19C0(uint32 animation, uint32 descriptor)

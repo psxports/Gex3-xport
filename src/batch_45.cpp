@@ -1,6 +1,7 @@
 #include "xport.h"
 #include "psx.h"
 #include "game_functions.h"
+#include "controller_input.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,8 +54,8 @@ void G3HankLoadSpecial0FCC(uint32 state, uint32 settings, uint32 cursor, uint32 
         case 0x52:
             {
                 uint32 data = r_u32(cursor + 8);
-                uint32 game = r_u32(0x80097048);
-                uint32 resource = G3FindLevelResource800397B0(data, game);
+                uint32 game = game_progress.game_root_address;
+                uint32 resource = G3FindGameResource(data, game);
                 w_u32(settings + 0xc8, resource);
             }
             break;
@@ -172,7 +173,7 @@ void G3HankLoadHurt15E4(uint32 state, uint32 settings, uint32 cursor, uint32 rem
     uint32 initial = r_u32(state + 0x20);
     if (initial == 0)
     {
-        uint32 player = r_u32(0x8009efc4);
+        uint32 player = player_lifecycle.object_address;
         {
             uint32 source = state - 0xac;
             uint32 destination = settings + 0x14c;
@@ -511,8 +512,8 @@ void G3HankLoadDeath1EEC(uint32 state, uint32 settings, uint32 cursor, uint32 re
         case 0x7e:
             {
                 uint32 data = r_u32(cursor + 8);
-                uint32 game = r_u32(0x80097048);
-                uint32 resource = G3FindLevelResource800397B0(data, game);
+                uint32 game = game_progress.game_root_address;
+                uint32 resource = G3FindGameResource(data, game);
                 w_u32(settings + 0x188, resource);
             }
             break;
@@ -767,7 +768,7 @@ void G3HankUpdateAnimation2A1C(uint32 state, uint32 selector, uint32 completed, 
                 sint32 percent = r_s16(sound + 6);
                 uint32 parameter = (uint32)r_s16(sound + 8);
                 w_u32(frame + 0x18, state - 0xac);
-                uint32 player = r_u32(0x8009efc4);
+                uint32 player = player_lifecycle.object_address;
                 w_u32(frame + 0x14, 0);
                 w_u32(frame + 0x10, parameter);
                 w_u32(frame + 0x1c, player + 0x58);
@@ -777,7 +778,7 @@ void G3HankUpdateAnimation2A1C(uint32 state, uint32 selector, uint32 completed, 
                 w_u32(frame + 0x28, 0);
                 w_u32(frame + 0x24, parameter);
                 uint32 strength = (uint32)(sint16)((percent * 4096) / 100);
-                G3Function80081A90(0, mode, 0xffffffff, strength, frame);
+                controller_vibration.StartSpatialEffect(0, mode, 0xffffffff, strength, frame);
             }
         }
     }
@@ -871,26 +872,28 @@ uint32 G3HankTraceVertical2D28(uint32 state, uint32 settings, uint32 floor, uint
 {
     FUNCTION_MARKER(0x00002d28, "G3L_33");
     uint32 frame = guest_stack - 0x30;
+    uint16 ray_start[3];
+    uint16 ray_end[4];
     uint32 coordinate = r_u16(state - 0xac);
-    w_u16(frame + 0x18, coordinate);
-    w_u16(frame + 0x10, coordinate);
+    ray_end[0] = (uint16)(coordinate);
+    ray_start[0] = (uint16)(coordinate);
     coordinate = r_u16(state - 0xaa);
-    w_u16(frame + 0x1a, coordinate);
-    w_u16(frame + 0x12, coordinate);
+    ray_end[1] = (uint16)(coordinate);
+    ray_start[1] = (uint16)(coordinate);
     coordinate = r_u16(settings + 8);
     uint32 low = r_u16(settings);
-    w_u16(frame + 0x14, coordinate + low);
+    ray_start[2] = (uint16)(coordinate + low);
     coordinate = r_u16(settings + 8);
     uint32 high = r_u16(settings + 2);
-    w_u16(frame + 0x1c, coordinate + high);
-    uint32 game = r_u32(0x80097048);
+    ray_end[2] = (uint16)(coordinate + high);
+    uint32 game = game_progress.game_root_address;
     uint32 level = r_u32(game + 0x48);
     uint32 world = r_u32(level);
-    if (G3Function800622EC(world, frame + 0x18, frame + 0x10, state - 0x104, frame) == 0) return 0;
-    if (floor != 0) w_u16(floor, r_u16(frame + 0x1c));
+    if (G3Function800622EC(world, (uint8 *)ray_end, (const uint8 *)ray_start, state - 0x104, frame) == 0) return 0;
+    if (floor != 0) w_u16(floor, ray_end[2]);
     if (relative_floor != 0)
     {
-        uint32 height = r_u16(frame + 0x1c);
+        uint32 height = ray_end[2];
         uint32 origin = r_u16(settings + 8);
         w_u16(relative_floor, height - origin);
     }
@@ -1024,128 +1027,50 @@ void G3HankEnterAttachment308C(uint32 state, uint32 guest_stack)
     w_u32(state + 0x4c, 1);
     G3HankSelectAnimation27EC(state, (uint32)r_s16(core + 0x12), 0, frame);
     sint32 factor = r_s16(core + 0x20);
+    SVECTOR position;
+    position.vx = (sint16)(r_u16(state - 0xac) - r_u16(core + 8));
+    position.vy = (sint16)(r_u16(state - 0xaa) - r_u16(core + 0xa));
+    position.vz = (sint16)(r_u16(state - 0xa8) - r_u16(core + 0xc));
+    uint32 channel = r_u32(core);
+    PathProjection match;
+    if (factor <= 0)
+    {
+        ProjectOntoPath(channel, position, match, core + 4, frame);
+        w_u32(core + 4, ReadLe32(match.cursor.bytes));
+    }
+    else
+        FindNearestPathPoint(channel, position, match, 1, frame);
     if (factor <= 0 || factor >= 0x1000)
     {
-        uint32 position = frame + (factor <= 0 ? 0x18 : 0x28);
-        uint32 own = r_u16(state - 0xac);
-        uint32 origin = r_u16(core + 8);
-        w_u16(position, own - origin);
-        own = r_u16(state - 0xaa);
-        origin = r_u16(core + 0xa);
-        w_u16(position + 2, own - origin);
-        own = r_u16(state - 0xa8);
-        origin = r_u16(core + 0xc);
-        w_u16(position + 4, own - origin);
-        uint32 channel = r_u32(core);
-        uint32 sample;
-        if (factor <= 0)
-        {
-            G3Function80040A40(channel, position, core + 4, frame + 0x20, frame);
-            sample = frame + 0x20;
-        }
-        else
-            sample = G3Function80040280(channel, position, frame + 0x30, 1, frame);
-        uint32 value = r_u16(sample);
-        origin = r_u16(core + 8);
-        w_u16(core + 0x26, value + origin);
-        value = r_u16(sample + 2);
-        origin = r_u16(core + 0xa);
-        w_u16(core + 0x28, value + origin);
-        value = r_u16(sample + 4);
-        origin = r_u16(core + 0xc);
+        w_u16(core + 0x26, (uint16)match.position.vx + r_u16(core + 8));
+        w_u16(core + 0x28, (uint16)match.position.vy + r_u16(core + 0xa));
+        uint32 origin = r_u16(core + 0xc);
         w_u16(core + 0x32, 0);
-        w_u16(core + 0x2a, value + origin);
+        w_u16(core + 0x2a, (uint16)match.position.vz + origin);
     }
     else
     {
-        uint32 own = r_u16(state - 0xac);
-        uint32 origin = r_u16(core + 8);
-        w_u16(frame + 0x48, own - origin);
-        own = r_u16(state - 0xaa);
-        origin = r_u16(core + 0xa);
-        w_u16(frame + 0x4a, own - origin);
-        own = r_u16(state - 0xa8);
-        origin = r_u16(core + 0xc);
-        w_u16(frame + 0x4c, own - origin);
-        uint32 channel = r_u32(core);
-        uint32 sample = G3Function80040280(channel, frame + 0x48, frame + 0x60, 1, frame);
-        uint32 words[2];
-        for (uint32 word = 0; word < 2; ++word)
-        {
-            uint32 source = sample + word * 4;
-            uint32 high_address = source + 3;
-            uint32 high_lane = high_address & 3;
-            uint32 high = r_masked_u32(high_address & 0xfffffffc, (1 << (high_lane + 1)) - 1);
-            uint32 lane = source & 3;
-            uint32 low = r_masked_u32(source & 0xfffffffc, (15 << lane) & 15);
-            uint32 keep = lane == 0 ? 0 : 0xffffffff << ((4 - lane) * 8);
-            words[word] = ((high << ((3 - high_lane) * 8)) & keep) | (low >> (lane * 8));
-        }
-        for (uint32 word = 0; word < 2; ++word)
-        {
-            uint32 destination = frame + 0x40 + word * 4;
-            uint32 high_address = destination + 3;
-            uint32 high_lane = high_address & 3;
-            w_masked_u32(high_address & 0xfffffffc, words[word] >> ((3 - high_lane) * 8), (1 << (high_lane + 1)) - 1);
-            uint32 lane = destination & 3;
-            w_masked_u32(destination & 0xfffffffc, words[word] << (lane * 8), (15 << lane) & 15);
-        }
-        uint32 x = r_u16(frame + 0x40);
-        own = r_u16(state - 0xac);
-        uint32 y = r_u16(frame + 0x42);
-        x -= own;
-        w_u16(frame + 0x58, x);
-        own = r_u16(state - 0xaa);
-        uint32 z = r_u16(frame + 0x44);
-        y -= own;
-        w_u16(frame + 0x5a, y);
-        own = r_u16(state - 0xa8);
-        z -= own;
-        w_u16(frame + 0x5c, z);
-        origin = r_u16(core + 8);
-        x += origin;
-        w_u16(frame + 0x58, x);
-        origin = r_u16(core + 0xa);
-        y += origin;
-        w_u16(frame + 0x5a, y);
-        origin = r_u16(core + 0xc);
-        z += origin;
-        w_u16(frame + 0x5c, z);
+        uint32 x = (uint16)match.position.vx - (uint16)position.vx;
+        uint32 y = (uint16)match.position.vy - (uint16)position.vy;
+        uint32 z = (uint16)match.position.vz - (uint16)position.vz;
         factor = r_s16(core + 0x20);
         sint32 scaled_x = ((sint32)(sint16)x * factor) >> 12;
-        w_u16(frame + 0x58, (uint32)scaled_x);
         factor = r_s16(core + 0x20);
         sint32 scaled_y = ((sint32)(sint16)y * factor) >> 12;
-        w_u16(frame + 0x5a, (uint32)scaled_y);
-        own = r_u16(state - 0xac);
-        w_u16(core + 0x26, own + (uint32)scaled_x);
-        own = r_u16(state - 0xaa);
-        y = r_u16(frame + 0x5a);
-        origin = r_u16(core + 8);
-        w_u16(core + 0x28, own + y);
-        own = r_u16(state - 0xa8);
-        z = r_u16(frame + 0x5c);
-        x = r_u16(core + 0x26);
-        x -= origin;
-        w_u16(core + 0x2a, own + z);
-        w_u16(frame + 0x50, x);
-        y = r_u16(core + 0x28);
-        origin = r_u16(core + 0xa);
-        w_u16(frame + 0x52, y - origin);
-        z = r_u16(core + 0x2a);
-        origin = r_u16(core + 0xc);
-        w_u16(frame + 0x54, z - origin);
-        w_u32(frame + 0x10, core + 4);
-        w_u32(frame + 0x14, frame + 0x38);
+        w_u16(core + 0x26, r_u16(state - 0xac) + (uint32)scaled_x);
+        uint32 origin = r_u16(core + 8);
+        w_u16(core + 0x28, r_u16(state - 0xaa) + (uint16)scaled_y);
+        x = r_u16(core + 0x26) - origin;
+        w_u16(core + 0x2a, r_u16(state - 0xa8) + (uint16)z);
+        position.vx = (sint16)x;
+        position.vy = (sint16)(r_u16(core + 0x28) - r_u16(core + 0xa));
+        position.vz = (sint16)(r_u16(core + 0x2a) - r_u16(core + 0xc));
         channel = r_u32(core);
-        G3Function80040654(channel, frame + 0x50, frame + 0x40, frame + 0x60, frame);
-        x = r_u16(frame + 0x38);
-        origin = r_u16(core + 8);
-        w_u16(core + 0x2c, x + origin);
-        y = r_u16(frame + 0x3a);
-        origin = r_u16(core + 0xa);
-        w_u16(core + 0x2e, y + origin);
-        z = r_u16(frame + 0x3c);
+        RefinePathProjection(channel, position, match, frame);
+        w_u32(core + 4, ReadLe32(match.cursor.bytes));
+        w_u16(core + 0x2c, (uint16)match.position.vx + r_u16(core + 8));
+        w_u16(core + 0x2e, (uint16)match.position.vy + r_u16(core + 0xa));
+        z = (uint16)match.position.vz;
         origin = r_u16(core + 0xc);
         w_u16(core + 0x32, 1);
         w_u16(core + 0x30, z + origin);
@@ -1184,7 +1109,7 @@ void G3HankEnterAttack3440(uint32 state, uint32 guest_stack)
     uint32 settings = r_u32(state + 0xc);
     w_u32(state + 0x4c, 7);
     sint32 animation = r_s16(settings + 6);
-    if (animation >= 0 && (G3SdkRandom80027FA8() & 1) != 0) animation = r_s16(settings + 6);
+    if (animation >= 0 && (game_random.Next() & 1) != 0) animation = r_s16(settings + 6);
     else animation = r_s16(settings + 4);
     G3HankSelectAnimation27EC(state, (uint32)animation, 0, frame);
 }
@@ -1195,7 +1120,7 @@ void G3HankEnterIdle34B0(uint32 state, uint32 guest_stack)
     uint32 frame = guest_stack - 0x20;
     uint32 settings = r_u32(state + 4);
     w_u32(state + 0x4c, 2);
-    sint32 random = (sint32)(G3SdkRandom80027FA8() & 0xfff);
+    sint32 random = (sint32)(game_random.Next() & 0xfff);
     uint32 animation;
     bool resting = false;
     if (random < r_s16(settings + 0xc)) animation = (uint32)r_s16(settings + 2);
@@ -1559,7 +1484,7 @@ void G3HankNotifyEnable4150(uint32 owner, uint32 guest_stack)
     if (object != 0)
     {
         uint32 target = r_u32(object + 0xec);
-        if (target != 0) G3DispatchStateEvent(target, object, r_u32(0x80097048), 9, frame + 0x10, frame);
+        if (target != 0) G3DispatchStateEvent(target, object, game_progress.game_root_address, 9, frame + 0x10, frame);
     }
 }
 
@@ -1572,7 +1497,7 @@ void G3HankNotifyDisable41A4(uint32 owner, uint32 guest_stack)
     if (object != 0)
     {
         uint32 target = r_u32(object + 0xec);
-        if (target != 0) G3DispatchStateEvent(target, object, r_u32(0x80097048), 9, frame + 0x10, frame);
+        if (target != 0) G3DispatchStateEvent(target, object, game_progress.game_root_address, 9, frame + 0x10, frame);
     }
 }
 
@@ -1629,8 +1554,8 @@ void G3HankSpawnDeath428C(uint32 state, uint32 settings, uint32 module_base, uin
         uint32 dimensions = r_u32(data + 0x1c);
         uint32 width = r_u32(dimensions + 8);
         uint32 height = r_u32(dimensions + 0xc);
-        uint32 pool = r_u32(0x800a27fc);
-        G3Function800444E4(state - 0xac, data, pool, (uint32)(sint16)(width * height), frame);
+        uint32 pool = game_progress.effect_pool_address;
+        SpawnEffectPair((const uint8 *)psx_addr(state - 0xac, 6), data, pool, (uint32)(sint16)(width * height));
     }
     sint32 remaining = r_s16(settings + 0x2a);
     if (remaining <= 0)
@@ -1651,12 +1576,12 @@ void G3HankSpawnDeath428C(uint32 state, uint32 settings, uint32 module_base, uin
         }
         if (!same)
         {
-            uint32 game = r_u32(0x80097048);
-            resource = G3FindLevelResource800397B0(name, game);
+            uint32 game = game_progress.game_root_address;
+            resource = G3FindGameResource(name, game);
         }
         if (resource != 0)
         {
-            uint32 spawned = G3Function8002A454(state - 0x104, resource, frame);
+            uint32 spawned = G3SpawnResourceObject(state - 0x104, resource, frame);
             if (spawned != 0)
             {
                 sint32 bone_index = r_s16(bone);
@@ -1840,25 +1765,15 @@ uint32 G3HankAtOrigin486C(uint32 state, uint32 include_height)
     return 1;
 }
 
-void G3HankAdvanceChannel48BC(uint32 channel, uint32 initial, uint32 count, uint32 output, uint32 guest_stack)
+void G3HankAdvanceChannel48BC(uint32 channel, const uint8 *initial, uint32 count, uint8 *output, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x000048bc, "G3L_33");
     uint32 frame = guest_stack - 0x20;
     uint32 channel_count = r_u16(channel + 4);
-    uint32 high_address = initial + 3;
-    uint32 high_lane = high_address & 3;
-    uint32 high = r_masked_u32(high_address & 0xfffffffc, (1 << (high_lane + 1)) - 1);
-    uint32 lane = initial & 3;
-    uint32 low = r_masked_u32(initial & 0xfffffffc, (15 << lane) & 15);
-    uint32 keep = lane == 0 ? 0 : 0xffffffff << ((4 - lane) * 8);
-    uint32 value = ((high << ((3 - high_lane) * 8)) & keep) | (low >> (lane * 8));
-    uint32 destination = frame + 0x10;
-    high_address = destination + 3;
-    high_lane = high_address & 3;
-    w_masked_u32(high_address & 0xfffffffc, value >> ((3 - high_lane) * 8), (1 << (high_lane + 1)) - 1);
-    lane = destination & 3;
-    w_masked_u32(destination & 0xfffffffc, value << (lane * 8), (15 << lane) & 15);
-    sint32 index = r_s16(frame + 0x10);
+    PathCursor cursor;
+    for (uint32 i = 0; i < 4; ++i)
+        cursor.bytes[i] = initial[i];
+    sint32 index = (sint16)ReadLe16(cursor.bytes);
     uint32 data = r_u32(channel);
     uint32 last = r_u16(data + (uint32)index * 0x20) - 1;
     if ((sint16)count > 0)
@@ -1866,24 +1781,24 @@ void G3HankAdvanceChannel48BC(uint32 channel, uint32 initial, uint32 count, uint
         sint32 final_channel = (sint16)(channel_count - 2);
         do
         {
-            uint32 packed = r_u32(frame + 0x10);
+            uint32 packed = ((uint32)ReadLe16(cursor.bytes) | ((uint32)ReadLe16(cursor.bytes + 2) << 16));
             uint32 point = packed >> 17;
             if (point == (uint32)(sint16)last)
             {
-                w_u32(frame + 0x10, packed & 0x1ffff);
-                index = r_s16(frame + 0x10);
-                uint32 index_half = r_u16(frame + 0x10);
-                w_u16(frame + 0x10, index == final_channel ? 0 : index_half + 1);
-                index = r_s16(frame + 0x10);
+                WriteLe32(cursor.bytes, packed & 0x1ffff);
+                index = (sint16)ReadLe16(cursor.bytes);
+                uint32 index_half = ReadLe16(cursor.bytes);
+                WriteLe16(cursor.bytes, (uint16)(index == final_channel ? 0 : index_half + 1));
+                index = (sint16)ReadLe16(cursor.bytes);
                 data = r_u32(channel);
                 last = r_u16(data + (uint32)index * 0x20) - 1;
             }
             else
-                w_u32(frame + 0x10, (packed & 0x1ffff) | ((point + 1) << 17));
+                WriteLe32(cursor.bytes, (packed & 0x1ffff) | ((point + 1) << 17));
             --count;
         } while ((sint16)count > 0);
     }
-    G3Function80041008(channel, frame + 0x10, output, frame);
+    InterpolatePath(channel, channel != 0 ? cursor.bytes : 0, output, frame);
 }
 
 uint32 G3HankTurnToward49B4(uint32 angle, uint32 target, uint32 step, uint32 tolerance, uint32 guest_stack)
@@ -1929,72 +1844,46 @@ void G3HankUpdateAttached4AA8(uint32 state, uint32 module_base, uint32 guest_sta
     uint32 elapsed = r_u16(core + 0x18);
     uint32 idle_elapsed = r_u16(core + 0x1c);
     w_u16(core + 0x18, elapsed + 1);
-    uint32 player = r_u32(0x8009efc4);
+    uint32 player = player_lifecycle.object_address;
     w_u16(core + 0x1c, idle_elapsed + 1);
-    {
-        uint32 source = core + 4;
-        uint32 destination = frame + 0x18;
-        uint32 high_address = source + 3;
-        uint32 high_lane = high_address & 3;
-        uint32 high = r_masked_u32(high_address & 0xfffffffc, (1 << (high_lane + 1)) - 1);
-        uint32 lane = source & 3;
-        uint32 low = r_masked_u32(source & 0xfffffffc, (15 << lane) & 15);
-        uint32 keep = lane == 0 ? 0 : 0xffffffff << ((4 - lane) * 8);
-        uint32 value = ((high << ((3 - high_lane) * 8)) & keep) | (low >> (lane * 8));
-        
-        high_address = destination + 3;
-        high_lane = high_address & 3;
-        w_masked_u32(high_address & 0xfffffffc, value >> ((3 - high_lane) * 8), (1 << (high_lane + 1)) - 1);
-        lane = destination & 3;
-        w_masked_u32(destination & 0xfffffffc, value << (lane * 8), (15 << lane) & 15);
-        
-    }
+    PathCursor current_cursor;
+    for (uint32 i = 0; i < 2; ++i)
+        WriteLe16(current_cursor.bytes + i * 2, (uint16)r_u16(core + 4 + i * 2));
     uint32 channel = r_u32(core);
-    uint32 point = G3Function8003FC34(channel, frame + 0x18, frame);
+    uint8 sample[8];
+    const uint8 *point = SamplePathForward(channel, channel != 0 ? current_cursor.bytes : 0, sample, frame);
     uint32 player_position = player + 0x58;
     if (point != 0)
     {
-        uint32 coordinate = r_u16(point);
+        uint32 coordinate = ReadLe16(point);
         uint32 origin = r_u16(core + 8);
         w_u16(frame + 0x20, coordinate + origin);
-        coordinate = r_u16(point + 2);
+        coordinate = ReadLe16(point + 2);
         origin = r_u16(core + 0xa);
         w_u16(frame + 0x22, coordinate + origin);
-        coordinate = r_u16(point + 4);
+        coordinate = ReadLe16(point + 4);
         origin = r_u16(core + 0xc);
         w_u16(frame + 0x24, coordinate + origin);
-        {
-            uint32 source = core + 4;
-            uint32 destination = frame + 0x30;
-            uint32 high_address = source + 3;
-            uint32 high_lane = high_address & 3;
-            uint32 high = r_masked_u32(high_address & 0xfffffffc, (1 << (high_lane + 1)) - 1);
-            uint32 lane = source & 3;
-            uint32 low = r_masked_u32(source & 0xfffffffc, (15 << lane) & 15);
-            uint32 keep = lane == 0 ? 0 : 0xffffffff << ((4 - lane) * 8);
-            uint32 value = ((high << ((3 - high_lane) * 8)) & keep) | (low >> (lane * 8));
-            
-            high_address = destination + 3;
-            high_lane = high_address & 3;
-            w_masked_u32(high_address & 0xfffffffc, value >> ((3 - high_lane) * 8), (1 << (high_lane + 1)) - 1);
-            lane = destination & 3;
-            w_masked_u32(destination & 0xfffffffc, value << (lane * 8), (15 << lane) & 15);
-            
-        }
+        PathCursor saved_cursor;
+        for (uint32 i = 0; i < 2; ++i)
+            WriteLe16(saved_cursor.bytes + i * 2, (uint16)r_u16(core + 4 + i * 2));
         channel = r_u32(core);
         uint32 count = (uint32)r_s16(core + 0x44);
-        G3HankAdvanceChannel48BC(channel, frame + 0x30, count, frame + 0x28, frame);
-        uint32 x = r_u16(frame + 0x28);
+        uint8 target_sample[8];
+        for (uint32 i = 0; i < 3; ++i)
+            WriteLe16(target_sample + i * 2, (uint16)r_u16(frame + 0x28 + i * 2));
+        G3HankAdvanceChannel48BC(channel, saved_cursor.bytes, count, target_sample, frame);
+        uint32 x = ReadLe16(target_sample + 0);
         origin = r_u16(core + 8);
-        uint32 y = r_u16(frame + 0x2a);
+        uint32 y = ReadLe16(target_sample + 2);
         x += origin;
-        w_u16(frame + 0x28, x);
+        WriteLe16(target_sample + 0, (uint16)x);
         origin = r_u16(core + 0xa);
         y += origin;
-        uint32 z = r_u16(frame + 0x2c);
-        w_u16(frame + 0x2a, y);
+        uint32 z = ReadLe16(target_sample + 4);
+        WriteLe16(target_sample + 2, (uint16)y);
         origin = r_u16(core + 0xc);
-        w_u16(frame + 0x2c, z + origin);
+        WriteLe16(target_sample + 4, (uint16)(z + origin));
         coordinate = r_u16(state - 0xac);
         x -= coordinate;
         w_u16(frame + 0x10, x);
@@ -2003,7 +1892,7 @@ void G3HankUpdateAttached4AA8(uint32 state, uint32 module_base, uint32 guest_sta
         w_u16(frame + 0x12, y);
         uint32 heading;
         if (((x | y) & 0xffff) != 0)
-            heading = G3Function8002F240((uint32)(sint16)y, (uint32)(sint16)x, frame) + 0x400;
+            heading = G3AngleFromXY((uint32)(sint16)y, (uint32)(sint16)x) + 0x400;
         else
             heading = r_u16(state - 0xa0);
         if (r_s16(core + 0x42) != 0)
@@ -2026,22 +1915,17 @@ void G3HankUpdateAttached4AA8(uint32 state, uint32 module_base, uint32 guest_sta
             uint32 ranges = r_u32(core + 0x38);
             if (G3HankAnimationMatches45E8(state, count, ranges) != 0)
             {
-                if (r_s16(frame + 0x18) == 0)
+                if ((sint16)ReadLe16(current_cursor.bytes) == 0)
                 {
                     uint32 flags = r_u32(state - 0xf4);
                     w_u32(state - 0xf4, flags & 0xfffffbff);
                 }
                 {
-                    uint32 source = frame + 0x18;
                     uint32 destination = core + 4;
-                    uint32 high_address = source + 3;
-                    uint32 high_lane = high_address & 3;
-                    uint32 high = r_masked_u32(high_address & 0xfffffffc, (1 << (high_lane + 1)) - 1);
-                    uint32 lane = source & 3;
-                    uint32 low = r_masked_u32(source & 0xfffffffc, (15 << lane) & 15);
-                    uint32 keep = lane == 0 ? 0 : 0xffffffff << ((4 - lane) * 8);
-                    uint32 value = ((high << ((3 - high_lane) * 8)) & keep) | (low >> (lane * 8));
-                    
+                    uint32 value = (uint32)ReadLe16(current_cursor.bytes) | ((uint32)ReadLe16(current_cursor.bytes + 2) << 16);
+                    uint32 high_address;
+                    uint32 high_lane;
+                    uint32 lane;
                     high_address = destination + 3;
                     high_lane = high_address & 3;
                     w_masked_u32(high_address & 0xfffffffc, value >> ((3 - high_lane) * 8), (1 << (high_lane + 1)) - 1);
@@ -2072,16 +1956,11 @@ void G3HankUpdateAttached4AA8(uint32 state, uint32 module_base, uint32 guest_sta
         if (G3HankUpdateFloor2E68(state, module_base, frame) == 0)
         {
             {
-                uint32 source = frame + 0x30;
                 uint32 destination = core + 4;
-                uint32 high_address = source + 3;
-                uint32 high_lane = high_address & 3;
-                uint32 high = r_masked_u32(high_address & 0xfffffffc, (1 << (high_lane + 1)) - 1);
-                uint32 lane = source & 3;
-                uint32 low = r_masked_u32(source & 0xfffffffc, (15 << lane) & 15);
-                uint32 keep = lane == 0 ? 0 : 0xffffffff << ((4 - lane) * 8);
-                uint32 value = ((high << ((3 - high_lane) * 8)) & keep) | (low >> (lane * 8));
-                
+                uint32 value = (uint32)ReadLe16(saved_cursor.bytes) | ((uint32)ReadLe16(saved_cursor.bytes + 2) << 16);
+                uint32 high_address;
+                uint32 high_lane;
+                uint32 lane;
                 high_address = destination + 3;
                 high_lane = high_address & 3;
                 w_masked_u32(high_address & 0xfffffffc, value >> ((3 - high_lane) * 8), (1 << (high_lane + 1)) - 1);
@@ -2149,7 +2028,7 @@ void G3HankUpdateAttached4AA8(uint32 state, uint32 module_base, uint32 guest_sta
             sint32 interval = r_s16(settings + 8);
             if (elapsed >= interval)
             {
-                uint32 random = G3SdkRandom80027FA8();
+                uint32 random = game_random.Next();
                 sint32 probability = r_s16(settings + 0xa);
                 if ((sint32)(random & 0xfff) < probability)
                     next = 2;

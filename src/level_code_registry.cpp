@@ -1,21 +1,14 @@
 #include "xport.h"
 #include "psx.h"
+#include "level_code_registry.h"
+#include "game_functions.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 
-struct G3LevelCodeBinding
-{
-    uint32 identity_id;
-    uint32 module_base;
-    uint32 code_offset;
-    uint32 code_bytes;
-    uint32 record_offset;
-    uint32 allocation_depth;
-};
 
-struct G3LevelResourceRecord
+struct LevelResourceRecord
 {
     uint32 code_offset;
     uint32 code_bytes;
@@ -23,14 +16,14 @@ struct G3LevelResourceRecord
     uint32 identity_id;
 };
 
-struct G3LevelResource
+struct LevelResource
 {
     uint32 archive_entry;
     uint32 first_record;
     uint32 record_count;
 };
 
-static const G3LevelResourceRecord g3_level_resource_records[290] =
+static const LevelResourceRecord level_resource_records[290] =
 {
     {216, 1401, 80, 72},
     {1620, 1041, 76, 79},
@@ -324,7 +317,7 @@ static const G3LevelResourceRecord g3_level_resource_records[290] =
     {51128, 1480, 92, 57}
 };
 
-static const G3LevelResource g3_level_resources[29] =
+static const LevelResource level_resources[29] =
 {
     {14, 0, 8},
     {20, 8, 18},
@@ -357,54 +350,11 @@ static const G3LevelResource g3_level_resources[29] =
     {153, 280, 10}
 };
 
-/* Native binding storage uses the existing XCRT heap */
-class G3LevelCodeBindings
-{
-    G3LevelCodeBinding *entries;
-    size_t count;
-    size_t capacity;
-    G3LevelCodeBindings(const G3LevelCodeBindings &);
-    G3LevelCodeBindings &operator=(const G3LevelCodeBindings &);
+/* Native registry uses the existing XCRT heap */
 
-public:
-    G3LevelCodeBindings() : entries(0), count(0), capacity(0) {}
-    ~G3LevelCodeBindings() { free(entries); }
-    size_t Size() const { return count; }
-    bool Empty() const { return count == 0; }
-    void Clear() { count = 0; }
-    G3LevelCodeBinding *Begin() { return entries; }
-    G3LevelCodeBinding *End() { return entries == 0 ? 0 : entries + count; }
-    G3LevelCodeBinding &operator[](size_t index) { return entries[index]; }
-    void Append(const G3LevelCodeBinding *source, size_t added)
-    {
-        if (added == 0) return;
-        const size_t maximum = (size_t)-1 / sizeof(G3LevelCodeBinding);
-        if (added > maximum - count) abort();
-        size_t needed = count + added;
-        if (needed > capacity)
-        {
-            size_t grown = capacity <= maximum / 2 ? capacity * 2 : maximum;
-            if (grown < needed) grown = needed;
-            void *allocation = realloc(entries, grown * sizeof(G3LevelCodeBinding));
-            if (allocation == 0) abort();
-            entries = (G3LevelCodeBinding *)allocation;
-            capacity = grown;
-        }
-        memcpy(entries + count, source, added * sizeof(G3LevelCodeBinding));
-        count = needed;
-    }
-    G3LevelCodeBinding *Erase(G3LevelCodeBinding *entry)
-    {
-        size_t index = entry - entries;
-        memmove(entry, entry + 1, (count - index - 1) * sizeof(G3LevelCodeBinding));
-        --count;
-        return entries + index;
-    }
-};
+LevelCodeRegistry level_code_registry;
 
-static G3LevelCodeBindings g3_level_code_bindings;
-
-static void G3LevelCodeFailure(const char *reason, uint32 address)
+void LevelCodeRegistry::Fail(const char *reason, uint32 address)
 {
     {
 #ifndef NDEBUG
@@ -414,103 +364,144 @@ static void G3LevelCodeFailure(const char *reason, uint32 address)
     abort();
 }
 
-static uint32 G3LevelCodeRamOffset(uint32 address, uint32 bytes)
+uint32 LevelCodeRegistry::RamOffset(uint32 address, uint32 bytes)
 {
     uint32 physical = address & 0x1fffffff;
     uint32 segment = address & 0xe0000000;
     if (address >= PSX_DRAM_SIZE && !((segment == 0x80000000 || segment == 0xa0000000) && physical < 0x800000))
-        G3LevelCodeFailure("non-RAM module range", address);
+        Fail("non-RAM module range", address);
     uint32 offset = physical & (PSX_DRAM_SIZE - 1);
     if (bytes > PSX_DRAM_SIZE - offset)
-        G3LevelCodeFailure("module range crosses RAM boundary", address);
+        Fail("module range crosses RAM boundary", address);
     return offset;
 }
 
-static bool G3LevelCodeOverlaps(uint32 first, uint32 first_bytes, uint32 second, uint32 second_bytes)
+bool LevelCodeRegistry::Overlaps(uint32 first, uint32 first_bytes, uint32 second, uint32 second_bytes)
 {
     return first_bytes != 0 && second_bytes != 0 && first < second + second_bytes && second < first + first_bytes;
 }
 
-void G3LevelCodeRegistryReset(void)
+void LevelCodeRegistry::Reset()
 {
-    g3_level_code_bindings.Clear();
+    bindings.Clear();
+    active_records = 0;
+    active_bytes = 0;
 }
 
-void G3LevelCodeInvalidateSpan(uint32 address, uint32 bytes)
+void LevelCodeRegistry::InvalidateSpan(uint32 address, uint32 bytes)
 {
-    if (bytes == 0 || g3_level_code_bindings.Empty()) return;
-    uint32 offset = G3LevelCodeRamOffset(address, bytes);
-    G3LevelCodeBinding *entry = g3_level_code_bindings.Begin();
-    while (entry != g3_level_code_bindings.End())
+    if (bytes == 0 || (bindings.Empty() && active_records == 0))
+        return;
+    uint32 offset = RamOffset(address, bytes);
+    if (active_records != 0 && Overlaps(offset, bytes, active_offset, active_bytes))
+        active_records = 0;
+    LevelCodeBinding *entry = bindings.Begin();
+    while (entry != bindings.End())
     {
-        if (G3LevelCodeOverlaps(offset, bytes, entry->code_offset, entry->code_bytes) ||
-            G3LevelCodeOverlaps(offset, bytes, entry->record_offset, 24))
-            entry = g3_level_code_bindings.Erase(entry);
+        if (Overlaps(offset, bytes, entry->code_offset, entry->code_bytes) ||
+            Overlaps(offset, bytes, entry->record_offset, 24))
+            entry = bindings.Erase(entry);
         else
             ++entry;
     }
 }
 
-void G3LevelCodePop(uint32 previous_depth)
+void LevelCodeRegistry::Pop(uint32 previous_depth)
 {
-    if (previous_depth == 0) return;
-    G3LevelCodeBinding *entry = g3_level_code_bindings.Begin();
-    while (entry != g3_level_code_bindings.End())
+    if (previous_depth == 0)
+        return;
+    if (active_records != 0 && active_depth >= previous_depth)
+        active_records = 0;
+    LevelCodeBinding *entry = bindings.Begin();
+    while (entry != bindings.End())
     {
         if (entry->allocation_depth >= previous_depth)
-            entry = g3_level_code_bindings.Erase(entry);
+            entry = bindings.Erase(entry);
         else
             ++entry;
     }
 }
 
-void G3LevelCodeRegister(uint32 archive_entry, uint32 module, uint32 allocation_end, uint32 allocation_depth)
+G3LevelHeader &LevelCodeRegistry::Load(const G3LoadedArchiveFile &level, const uint8 *filename, uint32 guest_stack)
 {
-    uint32 root = G3LevelCodeRamOffset(module, 24);
-    uint32 end = G3LevelCodeRamOffset(allocation_end, 0);
-    if (end < root + 24) G3LevelCodeFailure("invalid module allocation", module);
-    uint32 sentinel = root;
-    while (r_u32(module + sentinel - root + 12) != 0)
+    FUNCTION_MARKER(0x8002c704, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x18;
+    uint32 archive_entry = archive_directory.FindFile(filename);
+    G3LoadedArchiveFile module = G3LoadObjectByNativeName(filename, frame);
+    if (level.bytes < sizeof(G3LevelHeader) || (level.address & 3) != 0)
+        Fail("invalid level header", level.address);
+    G3LevelHeader &header = *(G3LevelHeader *)level.data;
+    header.behaviors = module.address;
+    uint32 depth = game_progress.mempack.depth;
+    uint32 count = Register(archive_entry, module, game_progress.mempack.Cursor(depth), depth);
+    active_records = (LevelBehaviorRecord *)module.data;
+    active_offset = RamOffset(module.address, module.bytes);
+    active_bytes = (count + 1) * sizeof(LevelBehaviorRecord);
+    active_depth = depth;
+    uint32 bytes = Relocate(module, count);
+    game_progress.mempack.Release(bytes);
+    (uint32)DrawSync(0);
+    G3EnterCritical8008A05C();
+    FlushCache();
+    G3ExitCritical8008A03C();
+    return header;
+}
+
+uint32 LevelCodeRegistry::Register(uint32 archive_entry, const G3LoadedArchiveFile &file, uint32 allocation_end, uint32 allocation_depth)
+{
+    uint32 module = file.address;
+    uint32 root = RamOffset(module, file.bytes);
+    uint32 end = root + file.bytes;
+    if ((module & 3) != 0 || file.bytes < sizeof(LevelBehaviorRecord) || end > RamOffset(allocation_end, 0))
+        Fail("invalid module allocation", module);
+    const LevelBehaviorRecord *records = (const LevelBehaviorRecord *)file.data;
+    uint32 count = 0;
+    while (records[count].target != 0)
     {
-        if (end - sentinel < 48) G3LevelCodeFailure("missing module sentinel", module + sentinel - root);
-        sentinel += 24;
+        ++count;
+        if (count >= file.bytes / sizeof(LevelBehaviorRecord))
+            Fail("missing module sentinel", module);
     }
-    if (sentinel == root) return;
-    const G3LevelResource *resource = 0;
+    if (count == 0)
+        return 0;
+    uint32 sentinel = root + count * 24;
+    const LevelResource *resource = 0;
     for (uint32 i = 0; i < 29; ++i)
     {
-        if (g3_level_resources[i].archive_entry == archive_entry)
+        if (level_resources[i].archive_entry == archive_entry)
         {
-            resource = &g3_level_resources[i];
+            resource = &level_resources[i];
             break;
         }
     }
-    if (resource == 0 || (sentinel - root) / 24 != resource->record_count)
-        G3LevelCodeFailure("unknown level resource or record count", module);
-    uint32 relocation = r_u32(module + sentinel - root + 20);
-    uint32 relocation_offset = G3LevelCodeRamOffset(relocation, 4);
-    if (relocation_offset < sentinel + 24 || relocation_offset > end - 4)
-        G3LevelCodeFailure("invalid relocation region", relocation);
-    G3LevelCodeBindings pending;
+    if (resource == 0 || count != resource->record_count)
+        Fail("unknown level resource or record count", module);
+    uint32 relocation = records[count].link;
+    uint32 relocation_offset = RamOffset(relocation, 4);
+    if ((relocation_offset & 3) != 0 || relocation_offset < sentinel + 24 || relocation_offset > end - 4)
+        Fail("invalid relocation region", relocation);
+    LevelCodeBindings pending;
     for (uint32 record = root; record < sentinel; record += 24)
     {
         uint32 descriptor = module + record - root;
-        uint32 code = r_u32(descriptor + 12);
-        uint32 code_bytes = r_u32(descriptor + 20);
-        uint32 code_offset = G3LevelCodeRamOffset(code, code_bytes);
+        uint32 idx = (record - root) / 24;
+        uint32 code = records[idx].target;
+        uint32 code_bytes = records[idx].link;
+        uint32 code_offset = RamOffset(code, code_bytes);
         if (code_offset < sentinel + 24 || code_offset > relocation_offset || code_bytes > relocation_offset - code_offset)
-            G3LevelCodeFailure("invalid code extent", code);
-        uint32 relocation_start = G3LevelCodeRamOffset(relocation, 4);
-        if (relocation_start > end - 4) G3LevelCodeFailure("invalid relocation cursor", relocation);
-        uint32 relocation_bytes = r_u32(relocation);
-        if (relocation_bytes > end - relocation_start - 4)
-            G3LevelCodeFailure("invalid relocation extent", relocation);
-        uint32 record_index = (record - root) / 24;
-        const G3LevelResourceRecord *source = &g3_level_resource_records[resource->first_record + record_index];
+            Fail("invalid code extent", code);
+        uint32 relocation_start = RamOffset(relocation, 4);
+        if (relocation_start < relocation_offset || relocation_start > end - 4) Fail("invalid relocation cursor", relocation);
+        uint32 relocation_bytes = *(const uint32 *)(file.data + (relocation_start - root));
+        if ((relocation_bytes & 3) != 0 || relocation_bytes > end - relocation_start - 4)
+            Fail("invalid relocation extent", relocation);
+        const LevelResourceRecord *source = &level_resource_records[resource->first_record + idx];
         if (code_offset - root != source->code_offset || code_bytes != source->code_bytes || relocation_bytes != source->relocation_bytes)
-            G3LevelCodeFailure("level resource record layout differs", descriptor);
-        G3LevelCodeBinding binding;
+            Fail("level resource record layout differs", descriptor);
+        LevelCodeBinding binding;
         binding.identity_id = source->identity_id;
+        binding.native_event = G3FindNativeLevelEvent(binding.identity_id);
+        binding.native_module_event = G3FindNativeModuleEvent(binding.identity_id);
         binding.module_base = code;
         binding.code_offset = code_offset;
         binding.code_bytes = code_bytes;
@@ -518,40 +509,229 @@ void G3LevelCodeRegister(uint32 archive_entry, uint32 module, uint32 allocation_
         binding.allocation_depth = allocation_depth;
         for (uint32 i = 0; i < pending.Size(); ++i)
         {
-            if (G3LevelCodeOverlaps(binding.code_offset, binding.code_bytes, pending[i].code_offset, pending[i].code_bytes))
-                G3LevelCodeFailure("overlapping module code records", code);
+            if (Overlaps(binding.code_offset, binding.code_bytes, pending[i].code_offset, pending[i].code_bytes))
+                Fail("overlapping module code records", code);
         }
         pending.Append(&binding, 1);
         relocation += relocation_bytes + 4;
     }
-    uint32 final_offset = G3LevelCodeRamOffset(relocation, 4);
-    if (final_offset > end - 4 || r_u32(relocation) != 0)
-        G3LevelCodeFailure("missing final relocation stream", relocation);
+    uint32 final_offset = RamOffset(relocation, 4);
+    if (final_offset < relocation_offset || final_offset > end - 4 || *(const uint32 *)(file.data + (final_offset - root)) != 0)
+        Fail("missing final relocation stream", relocation);
     for (uint32 i = 0; i < pending.Size(); ++i)
     {
-        G3LevelCodeInvalidateSpan(pending[i].module_base, pending[i].code_bytes);
-        G3LevelCodeInvalidateSpan(module + pending[i].record_offset - root, 24);
+        InvalidateSpan(pending[i].module_base, pending[i].code_bytes);
+        InvalidateSpan(module + pending[i].record_offset - root, 24);
     }
-    g3_level_code_bindings.Append(pending.Begin(), pending.Size());
+    bindings.Append(pending.Begin(), pending.Size());
+    return count;
 }
 
-bool G3LevelCodeResolve(uint32 target, uint32 *identity_id, uint32 *module_base, uint32 *block_offset)
+uint32 LevelCodeRegistry::Relocate(const G3LoadedArchiveFile &file, uint32 count)
+{
+    FUNCTION_MARKER(0x80039980, "SLUS_008.06");
+    const LevelBehaviorRecord *records = (const LevelBehaviorRecord *)file.data;
+    uint32 cursor = records[count].link;
+    uint32 start = cursor;
+    uint32 root = RamOffset(file.address, file.bytes);
+    uint32 idx = 0;
+    while (cursor != 0)
+    {
+        uint32 offset = RamOffset(cursor, 4) - root;
+        if ((offset & 3) != 0 || offset > file.bytes - 4)
+            Fail("invalid relocation header", cursor);
+        const uint32 *stream = (const uint32 *)(file.data + offset);
+        uint32 bytes = stream[0];
+        if (bytes == 0)
+            break;
+        if (idx >= count || bytes > file.bytes - offset - 4)
+            Fail("invalid relocation stream", cursor);
+        const LevelBehaviorRecord &record = records[idx];
+        uint32 code_offset = RamOffset(record.target, record.link) - root;
+        RelocateBlock(stream + 1, bytes >> 2, file.data + code_offset, record);
+        cursor += stream[0] + 4;
+        ++idx;
+    }
+    return cursor - start;
+}
+
+uint32 LevelCodeRegistry::RelocateBlock(const uint32 *stream, uint32 words, uint8 *data, const LevelBehaviorRecord &record)
+{
+    FUNCTION_MARKER(0x800398bc, "SLUS_008.06");
+    uint32 code = record.target;
+    uint32 jump_base = (code << 4) >> 6;
+    uint32 idx = 0;
+    while (idx < words)
+    {
+        uint32 entry = stream[idx++];
+        if (entry == 0xffffffff)
+            return entry;
+        uint32 offset = entry & 0xfffffffc;
+        uint32 kind = entry & 3;
+        uint32 width = kind == 1 || kind == 2 ? 2 : 4;
+        if (offset > record.link || width > record.link - offset)
+            Fail("invalid relocation target", code + offset);
+        uint8 *target = data + offset;
+        if (kind == 1)
+        {
+            if (idx == words)
+                Fail("missing relocation addend", code + offset);
+            uint32 addend = stream[idx++];
+            uint16 high = (uint16)((code + addend + 0x8000) >> 16);
+            memcpy(target, &high, sizeof(high));
+        }
+        else if (kind == 2)
+        {
+            uint16 low;
+            memcpy(&low, target, sizeof(low));
+            low = (uint16)(low + code);
+            memcpy(target, &low, sizeof(low));
+        }
+        else
+        {
+            uint32 value;
+            memcpy(&value, target, sizeof(value));
+            value += kind == 0 ? code : jump_base;
+            memcpy(target, &value, sizeof(value));
+        }
+    }
+    Fail("unterminated relocation stream", code);
+    return 0xffffffff;
+}
+
+uint32 LevelCodeBinding::Invoke(uint32 object, uint32 game, uint32 message, uint32 payload, uint32 guest_stack) const
+{
+    if (native_event != 0)
+        return native_event(object, game, message, payload, guest_stack);
+    if (native_module_event != 0)
+        return native_module_event(object, game, message, payload, module_base, guest_stack);
+#ifndef NDEBUG
+    fprintf(stderr, "G3 unresolved level module identity %u\n", (unsigned int)identity_id);
+#endif
+    abort();
+}
+
+const LevelCodeBinding *LevelCodeRegistry::Find(uint32 target, uint32 *block_offset)
 {
     uint32 physical = target & 0x1fffffff;
     uint32 segment = target & 0xe0000000;
     if (target >= PSX_DRAM_SIZE && !((segment == 0x80000000 || segment == 0xa0000000) && physical < 0x800000))
-        return false;
+        return 0;
     uint32 offset = physical & (PSX_DRAM_SIZE - 1);
-    for (uint32 i = 0; i < g3_level_code_bindings.Size(); ++i)
+    for (uint32 i = 0; i < bindings.Size(); ++i)
     {
-        const G3LevelCodeBinding *binding = &g3_level_code_bindings[i];
+        const LevelCodeBinding *binding = &bindings[i];
         if (offset >= binding->code_offset && offset - binding->code_offset < binding->code_bytes)
         {
-            *identity_id = binding->identity_id;
-            *module_base = binding->module_base;
             *block_offset = offset - binding->code_offset;
-            return true;
+            return binding;
         }
     }
-    return false;
+    return 0;
+}
+
+bool LevelCodeRegistry::Resolve(uint32 target, uint32 *identity_id, uint32 *module_base, uint32 *block_offset)
+{
+    const LevelCodeBinding *binding = Find(target, block_offset);
+    if (binding == 0) return false;
+    *identity_id = binding->identity_id;
+    *module_base = binding->module_base;
+    return true;
+}
+
+
+void LevelCodeRegistry::InitializeBuiltins()
+{
+    static const LevelBehaviorRecord initial[16] = {
+        {{'d', 'e', 'r', 'e', 'z', '_', '_', '_'}, 0, 0x80063bb4, 0, 0},
+        {{'e', 't', 'v', 'b', 'u', 't', 'n', '_'}, 0, 0x800647a4, 0, 0},
+        {{'g', 'e', 'n', 'e', 'r', 'i', 'c', '_'}, 0, 0x8003acfc, 0, 0},
+        {{'g', 'e', 'n', 'g', 'e', 'n', '_', '_'}, 0, 0x800659b0, 0, 0},
+        {{'m', 'o', 'r', 'p', 'h', '_', '_', '_'}, 0, 0x8006b8cc, 0, 0},
+        {{'p', 'o', 'w', 'e', 'r', 't', 'v', '_'}, 0, 0x80076450, 0, 0},
+        {{'p', 't', 'b', 'u', 'g', '_', '_', '_'}, 0, 0x8007c5d8, 0, 0},
+        {{'r', 'e', 'm', 'r', 'e', 'd', '_', '_'}, 0, 0x80080610, 0, 0},
+        {{'r', 'e', 'w', 'a', 'r', 'd', '_', '_'}, 0, 0x8008095c, 0, 0},
+        {{'s', 't', 'a', 'r', 'z', '_', '_', '_'}, 0, 0x800836b0, 0, 0},
+        {{'t', 'v', 'e', 'n', 'd', '_', '_', '_'}, 0, 0x80084e1c, 0, 0},
+        {{'c', 'h', 'a', 'n', 'g', 'e', 'x', '_'}, 0, 0x8005a2c8, 0, 0},
+        {{'c', 'o', 'l', 'l', 'e', 'c', 't', '_'}, 0, 0x80045cac, 0, 0},
+        {{'l', 'v', 'l', 't', 'v', '_', '_', '_'}, 0, 0x80065d54, 0, 0},
+        {{'s', 'p', 'i', 't', 'p', 'o', 'w', 'r'}, 0, 0x80081c84, 0, 0},
+        {{0}, 0, 0, 0, 0}
+    };
+    memcpy(builtins, initial, sizeof(builtins));
+}
+
+LevelBehaviorRecord &LevelCodeRegistry::Behavior(uint32 address)
+{
+    uint32 offset = BuiltinOffset(address);
+    if (offset < sizeof(builtins) && offset % sizeof(LevelBehaviorRecord) == 0)
+        return builtins[offset / sizeof(LevelBehaviorRecord)];
+    uint32 record = RamOffset(address, sizeof(LevelBehaviorRecord)) - active_offset;
+    if (active_records != 0 && record < active_bytes && record % sizeof(LevelBehaviorRecord) == 0)
+        return active_records[record / sizeof(LevelBehaviorRecord)];
+    // a redirected list may refer to a different loaded module
+    return *(LevelBehaviorRecord *)psx_addr(address, sizeof(LevelBehaviorRecord));
+}
+
+uint32 LevelCodeRegistry::LinkRecords(uint32 address)
+{
+    FUNCTION_MARKER(0x80039884, "SLUS_008.06");
+    uint32 count = 0;
+    while (Behavior(address).target != 0)
+    {
+        uint32 next = address + 24;
+        Behavior(address).link = next;
+        address = next;
+        ++count;
+    }
+    return (uint32)(sint32)(sint16)(count & 0xffff);
+}
+
+uint32 LevelCodeRegistry::LinkBehaviors(G3LevelHeader &level)
+{
+    FUNCTION_MARKER(0x80039a3c, "SLUS_008.06");
+    LinkRecords(level.behaviors);
+    uint32 count = LinkRecords(builtin_base);
+    uint32 idx = (uint32)(sint32)(sint16)(count & 0xffff) - 1;
+    uint32 records = level.behaviors;
+    Behavior(builtin_base + idx * 24).link = records;
+    level.behaviors = builtin_base;
+    return records;
+}
+
+uint32 LevelCodeRegistry::StartBehaviors(const G3LevelHeader &level, uint32 guest_stack)
+{
+    FUNCTION_MARKER(0x80039aa4, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x18;
+    uint32 record = level.behaviors;
+    uint32 result = game_progress.main_flags & 0x10;
+    if (result != 0)
+        return result;
+    while (record != 0)
+    {
+        uint32 target = Behavior(record).target;
+        result = target;
+        if (target == 0)
+            break;
+        result = G3DispatchStateEvent(target, 0, game_progress.game_root_address, 10, 0, frame);
+        record = Behavior(record).link;
+    }
+    return result;
+}
+
+void LevelCodeRegistry::StopBehaviors(uint32 level, uint32 guest_stack)
+{
+    FUNCTION_MARKER(0x80039b18, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x18;
+    uint32 record = level_resources.Header(level).behaviors;
+    while (record != 0)
+    {
+        uint32 target = Behavior(record).target;
+        if (target == 0)
+            break;
+        G3DispatchStateEvent(target, 0, game_progress.game_root_address, 11, 0, frame);
+        record = Behavior(record).link;
+    }
 }

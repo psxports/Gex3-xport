@@ -1,14 +1,37 @@
 #include "game_functions.h"
+#include "voice_stream.h"
+#include "archive_directory.h"
+#include "audio_clock.h"
+#include "save_slots.h"
 #include "psx.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 
-uint32 G3Function800199B0(uint32 packet, uint32 order_table, uint32 face_flags, uint32 material, uint32 blend, uint32 uv0, uint32 uv1, uint32 uv2)
+struct G3ClipUVView
+{
+    const uint8 *base;
+    const uint8 *overlay;
+    G3ClipUVView(const uint8 *base_value, const uint8 *overlay_value) : base(base_value), overlay(overlay_value) {}
+};
+
+struct G3ClipState
+{
+    uint32 selected[3];
+    uint32 original[3];
+    uint32 depth_shift;
+    uint32 order_limit;
+    uint32 instance_overlay;
+    uint32 face_overlay;
+    const uint8 *uv_workspace;
+    const G3EnvironmentMapping *overlay_settings;
+};
+
+static uint32 G3Function800199B0(uint32 packet, uint32 order_table, uint32 face_flags, uint32 material, uint32 blend, const G3ClipUVView &uv0, const G3ClipUVView &uv1, const G3ClipUVView &uv2, const G3ClipState &normals)
 {
     FUNCTION_MARKER(0x800199b0, "SLUS_008.06");
     uint32 depth, first, second, third, shift, limit, value, other;
-    uint32 normal0, normal1, normal2, table, previous;
+    uint32 normal0, normal1, normal2, normal_index0, normal_index1, normal_index2, table, previous;
     uint32 tag, packet_bytes, color0, color1, color2, blend_offset;
     if ((xport_gte_read_control(31) & 0x60000) != 0)
         return packet;
@@ -27,7 +50,7 @@ uint32 G3Function800199B0(uint32 packet, uint32 order_table, uint32 face_flags, 
         third = xport_gte_read_data(19);
         if ((sint32)first >= (sint32)second)
             second = first;
-        shift = r_u32(0x1f8000bc);
+        shift = normals.depth_shift;
         depth = (uint32)((sint32)third >> (shift & 31));
         if ((sint32)second >= (sint32)third)
             depth = (uint32)((sint32)second >> (shift & 31));
@@ -37,24 +60,24 @@ uint32 G3Function800199B0(uint32 packet, uint32 order_table, uint32 face_flags, 
         value = (uint32)r_s8(material + 0xb);
         depth += value << 1;
     }
-    limit = r_u32(0x1f8000b8);
+    limit = normals.order_limit;
     depth <<= 2;
     if ((sint32)depth < 0 || (sint32)depth >= (sint32)limit)
         return packet;
-    value = r_u32(0x1f8000a0);
+    value = normals.instance_overlay;
     if (value != 0)
     {
         w_u32(packet + 4, 0x80808080);
         w_u32(packet + 8, xport_gte_read_data(12));
         w_u32(packet + 0x10, xport_gte_read_data(13));
         w_u32(packet + 0x18, xport_gte_read_data(14));
-        value = r_u32(0x1f800094);
-        other = r_u32(0x1f800054);
+        value = ReadLe32(normals.uv_workspace + 0x30);
+        other = normals.overlay_settings->palette;
         w_u32(packet + 0xc, value | other);
-        value = r_u32(0x1f800098);
-        other = r_u32(0x1f800058);
+        value = ReadLe32(normals.uv_workspace + 0x34);
+        other = normals.overlay_settings->page;
         w_u32(packet + 0x14, value | other);
-        value = r_u32(0x1f80009c);
+        value = ReadLe32(normals.uv_workspace + 0x38);
         w_u32(packet + 0x1c, value);
         table = order_table + depth;
         previous = r_u32(table);
@@ -84,9 +107,10 @@ uint32 G3Function800199B0(uint32 packet, uint32 order_table, uint32 face_flags, 
         w_u32(table, packet & 0xffffff);
         return packet + 0x14;
     }
-    normal0 = r_u32(0x1f800070);
-    xport_gte_write_data(0, r_u32(normal0));
-    xport_gte_write_data(1, r_u32(normal0 + 4));
+    normal_index0 = normals.selected[0];
+    normal0 = 0x80098838 + (normal_index0 << 3);
+    xport_gte_write_data(0, (normal_index0 < 244 ? ReadLe32((const uint8 *)g3_normal_vectors[normal_index0]) : r_u32(normal0)));
+    xport_gte_write_data(1, (normal_index0 < 244 ? ReadLe32((const uint8 *)g3_normal_vectors[normal_index0] + 4) : r_u32(normal0 + 4)));
     xport_gte_write_data(6, material);
     xport_gte_execute(0xe80413);
     tag = 4;
@@ -103,21 +127,22 @@ textured_flat:
     }
     else
     {
-        normal0 = r_u32(0x1f800070);
-        xport_gte_write_data(0, r_u32(normal0));
-        xport_gte_write_data(1, r_u32(normal0 + 4));
+        normal_index0 = normals.selected[0];
+        normal0 = 0x80098838 + (normal_index0 << 3);
+        xport_gte_write_data(0, (normal_index0 < 244 ? ReadLe32((const uint8 *)g3_normal_vectors[normal_index0]) : r_u32(normal0)));
+        xport_gte_write_data(1, (normal_index0 < 244 ? ReadLe32((const uint8 *)g3_normal_vectors[normal_index0] + 4) : r_u32(normal0 + 4)));
         value = r_u32(material + 0xc);
         xport_gte_write_data(6, value);
         xport_gte_execute(0xe80413);
     }
-    value = r_u32(0x1f8000a4);
+    value = normals.face_overlay;
     if (value != 0)
     {
         if ((face_flags & 0x20) != 0)
         {
-            first = r_u32(uv0);
-            second = r_u32(uv1);
-            third = r_u32(uv2);
+            first = ReadLe32(uv0.base);
+            second = ReadLe32(uv1.base);
+            third = ReadLe32(uv2.base);
             w_u32(packet + 0xc, first);
             w_u32(packet + 0x14, second);
             w_u32(packet + 0x1c, third);
@@ -134,19 +159,19 @@ textured_flat:
             w_u32(packet + 0x10, xport_gte_read_data(13));
             w_u32(packet + 0x18, xport_gte_read_data(14));
         }
-        first = r_u32(uv0 + 0x30);
-        value = r_u32(0x1f800054);
+        first = ReadLe32(uv0.overlay);
+        value = normals.overlay_settings->palette;
         first |= value;
-        second = r_u32(uv1 + 0x30);
-        value = r_u32(0x1f800058);
+        second = ReadLe32(uv1.overlay);
+        value = normals.overlay_settings->page;
         second |= value;
-        third = r_u32(uv2 + 0x30);
+        third = ReadLe32(uv2.overlay);
     }
     else
     {
-        first = r_u32(uv0);
-        second = r_u32(uv1);
-        third = r_u32(uv2);
+        first = ReadLe32(uv0.base);
+        second = ReadLe32(uv1.base);
+        third = ReadLe32(uv2.base);
     }
     w_u32(packet + 0xc, first);
     w_u32(packet + 0x14, second);
@@ -191,15 +216,18 @@ gouraud:
         color2 = 0x14;
         blend_offset = 7;
     }
-    normal0 = r_u32(0x1f800070);
-    normal1 = r_u32(0x1f800074);
-    normal2 = r_u32(0x1f800078);
-    xport_gte_write_data(0, r_u32(normal0));
-    xport_gte_write_data(1, r_u32(normal0 + 4));
-    xport_gte_write_data(2, r_u32(normal1));
-    xport_gte_write_data(3, r_u32(normal1 + 4));
-    xport_gte_write_data(4, r_u32(normal2));
-    xport_gte_write_data(5, r_u32(normal2 + 4));
+    normal_index0 = normals.selected[0];
+    normal0 = 0x80098838 + (normal_index0 << 3);
+    normal_index1 = normals.selected[1];
+    normal1 = 0x80098838 + (normal_index1 << 3);
+    normal_index2 = normals.selected[2];
+    normal2 = 0x80098838 + (normal_index2 << 3);
+    xport_gte_write_data(0, (normal_index0 < 244 ? ReadLe32((const uint8 *)g3_normal_vectors[normal_index0]) : r_u32(normal0)));
+    xport_gte_write_data(1, (normal_index0 < 244 ? ReadLe32((const uint8 *)g3_normal_vectors[normal_index0] + 4) : r_u32(normal0 + 4)));
+    xport_gte_write_data(2, (normal_index1 < 244 ? ReadLe32((const uint8 *)g3_normal_vectors[normal_index1]) : r_u32(normal1)));
+    xport_gte_write_data(3, (normal_index1 < 244 ? ReadLe32((const uint8 *)g3_normal_vectors[normal_index1] + 4) : r_u32(normal1 + 4)));
+    xport_gte_write_data(4, (normal_index2 < 244 ? ReadLe32((const uint8 *)g3_normal_vectors[normal_index2]) : r_u32(normal2)));
+    xport_gte_write_data(5, (normal_index2 < 244 ? ReadLe32((const uint8 *)g3_normal_vectors[normal_index2] + 4) : r_u32(normal2 + 4)));
     xport_gte_write_data(6, material);
     xport_gte_execute(0xf80416);
     table = order_table + depth;
@@ -217,26 +245,29 @@ textured_gouraud:
     w_u32(packet + 8, xport_gte_read_data(12));
     w_u32(packet + 0x14, xport_gte_read_data(13));
     w_u32(packet + 0x20, xport_gte_read_data(14));
-    normal0 = r_u32(0x1f800070);
-    normal1 = r_u32(0x1f800074);
-    normal2 = r_u32(0x1f800078);
-    xport_gte_write_data(0, r_u32(normal0));
-    xport_gte_write_data(1, r_u32(normal0 + 4));
-    xport_gte_write_data(2, r_u32(normal1));
-    xport_gte_write_data(3, r_u32(normal1 + 4));
-    xport_gte_write_data(4, r_u32(normal2));
-    xport_gte_write_data(5, r_u32(normal2 + 4));
+    normal_index0 = normals.selected[0];
+    normal0 = 0x80098838 + (normal_index0 << 3);
+    normal_index1 = normals.selected[1];
+    normal1 = 0x80098838 + (normal_index1 << 3);
+    normal_index2 = normals.selected[2];
+    normal2 = 0x80098838 + (normal_index2 << 3);
+    xport_gte_write_data(0, (normal_index0 < 244 ? ReadLe32((const uint8 *)g3_normal_vectors[normal_index0]) : r_u32(normal0)));
+    xport_gte_write_data(1, (normal_index0 < 244 ? ReadLe32((const uint8 *)g3_normal_vectors[normal_index0] + 4) : r_u32(normal0 + 4)));
+    xport_gte_write_data(2, (normal_index1 < 244 ? ReadLe32((const uint8 *)g3_normal_vectors[normal_index1]) : r_u32(normal1)));
+    xport_gte_write_data(3, (normal_index1 < 244 ? ReadLe32((const uint8 *)g3_normal_vectors[normal_index1] + 4) : r_u32(normal1 + 4)));
+    xport_gte_write_data(4, (normal_index2 < 244 ? ReadLe32((const uint8 *)g3_normal_vectors[normal_index2]) : r_u32(normal2)));
+    xport_gte_write_data(5, (normal_index2 < 244 ? ReadLe32((const uint8 *)g3_normal_vectors[normal_index2] + 4) : r_u32(normal2 + 4)));
     value = r_u32(material + 0xc);
     xport_gte_write_data(6, value);
     xport_gte_execute(0xf80416);
-    value = r_u32(0x1f8000a4);
+    value = normals.face_overlay;
     if (value != 0)
     {
         if ((face_flags & 0x20) != 0)
         {
-            first = r_u32(uv0);
-            second = r_u32(uv1);
-            third = r_u32(uv2);
+            first = ReadLe32(uv0.base);
+            second = ReadLe32(uv1.base);
+            third = ReadLe32(uv2.base);
             w_u32(packet + 0xc, first);
             w_u32(packet + 0x18, second);
             w_u32(packet + 0x24, third);
@@ -255,19 +286,19 @@ textured_gouraud:
             w_u32(packet + 0x14, xport_gte_read_data(13));
             w_u32(packet + 0x20, xport_gte_read_data(14));
         }
-        first = r_u32(uv0 + 0x30);
-        value = r_u32(0x1f800054);
+        first = ReadLe32(uv0.overlay);
+        value = normals.overlay_settings->palette;
         first = (first & 0xffff) | value;
-        second = r_u32(uv1 + 0x30);
-        value = r_u32(0x1f800058);
+        second = ReadLe32(uv1.overlay);
+        value = normals.overlay_settings->page;
         second = (second & 0xffff) | value;
-        third = r_u32(uv2 + 0x30);
+        third = ReadLe32(uv2.overlay);
     }
     else
     {
-        first = r_u32(uv0);
-        second = r_u32(uv1);
-        third = r_u32(uv2);
+        first = ReadLe32(uv0.base);
+        second = ReadLe32(uv1.base);
+        third = ReadLe32(uv2.base);
     }
     w_u32(packet + 0xc, first);
     w_u32(packet + 0x18, second);
@@ -295,195 +326,185 @@ static uint32 G3ClipDivide(uint32 numerator, uint32 denominator)
     return (uint32)((sint64)(sint32)numerator / (sint32)denominator);
 }
 
-static void G3ClipPosition(uint32 first, uint32 second, uint32 destination)
+static void G3ClipPosition(const uint8 *first, const uint8 *second, uint8 *destination)
 {
-    uint32 z = (uint32)r_s16(first + 4);
-    uint32 other_z = (uint32)r_s16(second + 4);
-    uint32 start = (uint32)r_s16(first);
-    uint32 end = (uint32)r_s16(second);
+    uint32 z = (uint32)(sint16)ReadLe16(first + 4);
+    uint32 other_z = (uint32)(sint16)ReadLe16(second + 4);
+    uint32 start = (uint32)(sint16)ReadLe16(first);
+    uint32 end = (uint32)(sint16)ReadLe16(second);
     uint32 denominator = z - other_z;
     uint32 product = (end - start) * z;
-    w_u16(destination, start + G3ClipDivide(product, denominator));
-    start = (uint32)r_s16(first + 2);
-    end = (uint32)r_s16(second + 2);
+    WriteLe16(destination, start + G3ClipDivide(product, denominator));
+    start = (uint32)(sint16)ReadLe16(first + 2);
+    end = (uint32)(sint16)ReadLe16(second + 2);
     product = (end - start) * z;
-    w_u16(destination + 2, start + G3ClipDivide(product, denominator));
+    WriteLe16(destination + 2, start + G3ClipDivide(product, denominator));
 }
 
-static void G3ClipUV(uint32 first, uint32 second, uint32 first_uv, uint32 second_uv, uint32 destination)
+static void G3ClipUV(const uint8 *first, const uint8 *second, const uint8 *first_uv, const uint8 *second_uv, uint8 *destination)
 {
-    uint32 z = (uint32)r_s16(first + 4);
-    uint32 other_z = (uint32)r_s16(second + 4);
+    uint32 z = (uint32)(sint16)ReadLe16(first + 4);
+    uint32 other_z = (uint32)(sint16)ReadLe16(second + 4);
     uint32 denominator = z - other_z;
-    uint32 start = r_u8(first_uv);
-    uint32 end = r_u8(second_uv);
+    uint32 start = first_uv[0];
+    uint32 end = second_uv[0];
     uint32 product = (end - start) * z;
-    w_u8(destination, start + G3ClipDivide(product, denominator));
-    start = r_u8(first_uv + 1);
-    end = r_u8(second_uv + 1);
+    destination[0] = (uint8)(start + G3ClipDivide(product, denominator));
+    start = first_uv[1];
+    end = second_uv[1];
     product = (end - start) * z;
-    w_u8(destination + 1, start + G3ClipDivide(product, denominator));
+    destination[1] = (uint8)(start + G3ClipDivide(product, denominator));
 }
 
-static void G3ClipProject(uint32 first, uint32 second, uint32 second_z, uint32 third)
+static void G3ClipProject(const uint8 *first, const uint8 *second, const uint8 *second_z, const uint8 *third)
 {
-    xport_gte_write_data(0, r_u32(first));
-    xport_gte_write_data(1, r_u32(first + 4));
-    xport_gte_write_data(2, r_u32(second));
-    xport_gte_write_data(3, r_u32(second_z));
-    xport_gte_write_data(4, r_u32(third));
-    xport_gte_write_data(5, r_u32(third + 4));
+    xport_gte_write_data(0, ReadLe32(first));
+    xport_gte_write_data(1, ReadLe32(first + 4));
+    xport_gte_write_data(2, ReadLe32(second));
+    xport_gte_write_data(3, ReadLe32(second_z));
+    xport_gte_write_data(4, ReadLe32(third));
+    xport_gte_write_data(5, ReadLe32(third + 4));
     xport_gte_execute(0x280030);
 }
 
-static void G3ClipNormals(uint32 face, uint32 vertices, uint32 flags, uint32 first, uint32 second, uint32 third, uint32 all_flat)
+static void G3ClipNormals(const uint8 *face, const uint8 *vertices, uint32 flags, uint32 first, uint32 second, uint32 third, uint32 all_flat, G3ClipState &normals)
 {
     if ((flags & 1) != 0)
     {
-        uint32 index0 = r_u16(face);
-        uint32 index1 = r_u16(face + 2);
-        uint32 index2 = r_u16(face + 4);
-        uint32 normal0 = r_u16(vertices + (index0 << 3) + 6);
-        uint32 normal1 = r_u16(vertices + (index1 << 3) + 6);
-        uint32 normal2 = r_u16(vertices + (index2 << 3) + 6);
-        normal0 = 0x80098838 + (normal0 << 3);
-        normal1 = 0x80098838 + (normal1 << 3);
-        normal2 = 0x80098838 + (normal2 << 3);
-        w_u32(0x1f800088, normal0);
-        w_u32(0x1f80008c, normal1);
-        w_u32(0x1f800090, normal2);
-        w_u32(0x1f800070, first == 0 ? normal0 : first == 1 ? normal1 : normal2);
-        w_u32(0x1f800074, second == 0 ? normal0 : second == 1 ? normal1 : normal2);
-        w_u32(0x1f800078, third == 0 ? normal0 : third == 1 ? normal1 : normal2);
+        uint32 index0 = ReadLe16(face);
+        uint32 index1 = ReadLe16(face + 2);
+        uint32 index2 = ReadLe16(face + 4);
+        uint32 normal0 = ReadLe16(vertices + (index0 << 3) + 6);
+        uint32 normal1 = ReadLe16(vertices + (index1 << 3) + 6);
+        uint32 normal2 = ReadLe16(vertices + (index2 << 3) + 6);
+        normals.original[0] = normal0;
+        normals.original[1] = normal1;
+        normals.original[2] = normal2;
+        normals.selected[0] = first == 0 ? normal0 : first == 1 ? normal1 : normal2;
+        normals.selected[1] = second == 0 ? normal0 : second == 1 ? normal1 : normal2;
+        normals.selected[2] = third == 0 ? normal0 : third == 1 ? normal1 : normal2;
     }
     else
     {
-        uint32 normal = 0x80098838 + (r_u8(face + 6) << 3);
-        w_u32(0x1f800070, normal);
+        uint32 normal = face[6];
+        normals.selected[0] = normal;
         if (all_flat != 0)
         {
-            w_u32(0x1f800074, normal);
-            w_u32(0x1f800078, normal);
+            normals.selected[1] = normal;
+            normals.selected[2] = normal;
         }
     }
 }
 
-uint32 G3Function80019FC8(uint32 model, uint32 instance, uint32 vertices, uint32 matrix, uint32 pool, uint32 order_table, uint32 guest_stack)
+uint32 G3Function80019FC8(const uint8 *model, const uint8 *instance, const uint8 *vertices, const uint8 *matrix, uint32 pool, uint32 order_table)
 {
     FUNCTION_MARKER(0x80019fc8, "SLUS_008.06");
-    uint32 face = r_u32(model + 0x14);
-    uint32 count = (uint32)r_s16(model + 4);
-    uint32 face_end = face + count * 12;
+    G3ClipState normals = {{0, 0, 0}, {0, 0, 0}, 0, 0, 0, 0, 0, 0};
+    uint8 intersections[3][8] = {{0}};
+    uint8 *uv_workspace = (uint8 *)psx_addr(0x1f800064, 0x54);
+    normals.uv_workspace = uv_workspace;
+    normals.overlay_settings = &game_progress.environment_mapping;
+    uint32 face_address = ReadLe32(model + 0x14);
+    uint32 count = (uint32)(sint16)ReadLe16(model + 4);
+    const uint8 *face = (const uint8 *)psx_addr(face_address, count * 12);
+    const uint8 *face_end = face + count * 12;
     uint32 packet_limit = r_u32(pool + 8);
     uint32 packet = r_u32(pool + 4);
-    w_u32(0x1f800024, packet_limit);
-    w_u32(0x1f800020, face_end);
-    uint32 game = r_u32(0x80097048);
-    uint32 value = r_u32(game + 0x2c);
-    w_u32(0x1f8000bc, value);
-    value = r_u32(game + 0x28);
-    w_u32(0x1f8000b8, value << 2);
-    value = r_u32(instance + 0x18);
-    w_u32(0x1f8000a0, (value & 0x10) >> 4);
-    uint32 background = r_u32(game + 4);
-    w_u32(0x1f800000, background == 0 ? 0x8001a148 : 0x8001a328);
-    w_u32(0x1f800004, 0x8001a42c);
-    w_u32(0x1f800008, 0x8001aa60);
-    w_u32(0x1f80000c, 0x8001b6f8);
-    w_u32(0x1f800010, 0x8001b0ac);
-    w_u32(0x1f800014, 0x8001bd2c);
-    w_u32(0x1f800018, 0x8001c378);
-    w_u32(0x1f80001c, 0x8001a330);
-    w_u16(0x1f80002c, 0);
-    w_u16(0x1f800034, 0);
-    w_u16(0x1f80003c, 0);
-    uint32 original_vertices = r_u32(model + 8);
-    uint32 first = r_u32(matrix);
-    uint32 second = r_u32(matrix + 4);
-    uint32 third = r_u32(matrix + 8);
-    uint32 fourth = r_u32(matrix + 0xc);
+    uint32 game = game_progress.game_root_address;
+    uint32 value = game_progress.depth_bucket_shift;
+    normals.depth_shift = value;
+    value = game_progress.ordering_bucket_count;
+    normals.order_limit = value << 2;
+    value = ReadLe32(instance + 0x18);
+    normals.instance_overlay = (value & 0x10) >> 4;
+    uint32 background = game_progress.clip_background;
+    uint32 original_vertices_address = ReadLe32(model + 8);
+    const uint8 *original_vertices = (const uint8 *)psx_addr(original_vertices_address, (uint32)ReadLe16(model) << 3);
+    uint32 first = ReadLe32(matrix);
+    uint32 second = ReadLe32(matrix + 4);
+    uint32 third = ReadLe32(matrix + 8);
+    uint32 fourth = ReadLe32(matrix + 0xc);
     xport_gte_write_control(0, first);
     xport_gte_write_control(1, second);
     xport_gte_write_control(2, third);
     xport_gte_write_control(3, fourth);
-    first = r_u32(matrix + 0x10);
-    second = r_u32(matrix + 0x14);
-    third = r_u32(matrix + 0x18);
-    fourth = r_u32(matrix + 0x1c);
+    first = ReadLe32(matrix + 0x10);
+    second = ReadLe32(matrix + 0x14);
+    third = ReadLe32(matrix + 0x18);
+    fourth = ReadLe32(matrix + 0x1c);
     xport_gte_write_control(4, first);
     xport_gte_write_control(5, second);
     xport_gte_write_control(6, third);
     xport_gte_write_control(7, fourth);
-    while (face < r_u32(0x1f800020))
+    while (face < face_end)
     {
-        if (packet >= r_u32(0x1f800024))
+        if (packet >= packet_limit)
             break;
-        uint32 flags = r_u8(face + 7);
-        uint32 material = r_u32(face + 8);
-        uint32 index0 = r_u16(face);
-        uint32 index1 = r_u16(face + 2);
-        uint32 index2 = r_u16(face + 4);
-        uint32 vertex0 = vertices + (index0 << 3);
-        uint32 vertex1 = vertices + (index1 << 3);
-        uint32 vertex2 = vertices + (index2 << 3);
-        sint32 z0 = r_s16(vertex0 + 4);
-        sint32 z1 = r_s16(vertex1 + 4);
-        sint32 z2 = r_s16(vertex2 + 4);
+        uint32 flags = face[7];
+        uint32 material = ReadLe32(face + 8);
+        uint32 index0 = ReadLe16(face);
+        uint32 index1 = ReadLe16(face + 2);
+        uint32 index2 = ReadLe16(face + 4);
+        const uint8 *vertex0 = vertices + (index0 << 3);
+        const uint8 *vertex1 = vertices + (index1 << 3);
+        const uint8 *vertex2 = vertices + (index2 << 3);
+        sint32 z0 = (sint16)ReadLe16(vertex0 + 4);
+        sint32 z1 = (sint16)ReadLe16(vertex1 + 4);
+        sint32 z2 = (sint16)ReadLe16(vertex2 + 4);
         uint32 mask = (z0 > 0 ? 1 : 0) | (z1 > 0 ? 2 : 0) | (z2 > 0 ? 4 : 0);
-        value = r_u32(0x1f8000a0);
+        value = normals.instance_overlay;
         value |= flags & 0x10;
-        w_u32(0x1f8000a4, value);
+        normals.face_overlay = value;
         if (value != 0)
         {
-            value &= r_u32(0x1f800060);
-            w_u32(0x1f8000a4, value);
+            value &= normals.overlay_settings->enabled;
+            normals.face_overlay = value;
             if (value != 0)
             {
-                w_u32(0x1f8000c4, mask);
-                uint32 mapping = r_u32(0x1f80005c);
-                uint32 u_offset = r_u32(0x1f800044);
-                uint32 u_scale = r_u32(0x1f80004c);
-                uint32 v_scale = r_u32(0x1f800050);
-                uint32 v_offset = r_u32(0x1f800048);
+                const uint8 *mapping = normals.overlay_settings->normals;
+                uint32 u_offset = normals.overlay_settings->offset_u;
+                uint32 u_scale = normals.overlay_settings->scale_u;
+                uint32 v_scale = normals.overlay_settings->scale_v;
+                uint32 v_offset = normals.overlay_settings->offset_v;
                 for (uint32 vertex_index = 0; vertex_index < 3; ++vertex_index)
                 {
-                    uint32 offset = (vertex_index == 0 ? vertex0 : vertex_index == 1 ? vertex1 : vertex2) - vertices;
-                    uint32 address = mapping + offset + (offset >> 1);
-                    uint32 u = r_u32(address);
-                    uint32 v = r_u32(address + 4);
+                    uint32 offset = (uint32)((vertex_index == 0 ? vertex0 : vertex_index == 1 ? vertex1 : vertex2) - vertices);
+                    const uint8 *address = mapping + offset + (offset >> 1);
+                    uint32 u = ReadLe32(address);
+                    uint32 v = ReadLe32(address + 4);
                     u *= u_scale;
                     u = ((uint32)((sint32)u >> 13) + u_offset) & 0xff;
                     v *= v_scale;
                     v = ((uint32)((sint32)v >> 13) + v_offset) & 0xff;
                     value = u | (v << 8);
-                    w_u32(0x1f8000ac + vertex_index * 4, value);
-                    w_u32(0x1f800094 + vertex_index * 4, value);
+                    WriteLe32((uv_workspace + 0x48) + vertex_index * 4, value);
+                    WriteLe32((uv_workspace + 0x30) + vertex_index * 4, value);
                 }
-                mask = r_u32(0x1f8000c4);
             }
         }
-        uint32 target = r_u32(0x1f800000 + (mask << 2));
         uint32 clip_case, blend = 0;
-        switch (target)
+        switch (mask)
         {
-        case 0x8001a148:
-            face += 12;
-            continue;
-        case 0x8001a328:
+        case 0:
+            if (background == 0)
+            {
+                face += 12;
+                continue;
+            }
             blend = 2;
             clip_case = 0;
             break;
-        case 0x8001a330:
+        case 7:
             clip_case = 0;
             break;
-        case 0x8001a42c: clip_case = 1; break;
-        case 0x8001aa60: clip_case = 2; break;
-        case 0x8001b6f8: clip_case = 3; break;
-        case 0x8001b0ac: clip_case = 4; break;
-        case 0x8001bd2c: clip_case = 5; break;
-        case 0x8001c378: clip_case = 6; break;
+        case 1: clip_case = 1; break;
+        case 2: clip_case = 2; break;
+        case 3: clip_case = 3; break;
+        case 4: clip_case = 4; break;
+        case 5: clip_case = 5; break;
+        case 6: clip_case = 6; break;
         default:
-            /* A corrupted internal code target has no native entry */
+            // The visibility mask has three bits
             abort();
         }
         if (clip_case == 0)
@@ -494,112 +515,117 @@ uint32 G3Function80019FC8(uint32 model, uint32 instance, uint32 vertices, uint32
                 first = r_u32(material);
                 second = r_u32(material + 4);
                 third = r_u32(material + 8);
-                w_u32(0x1f80007c, first);
-                w_u32(0x1f800080, second);
-                w_u32(0x1f800084, third);
+                WriteLe32((uv_workspace + 0x18), first);
+                WriteLe32((uv_workspace + 0x1c), second);
+                WriteLe32((uv_workspace + 0x20), third);
             }
-            G3ClipNormals(face, original_vertices, flags, 0, 1, 2, 0);
-            packet = G3Function800199B0(packet, order_table, flags, material, blend, 0x1f80007c, 0x1f800080, 0x1f800084);
+            G3ClipNormals(face, original_vertices, flags, 0, 1, 2, 0, normals);
+            packet = G3Function800199B0(packet, order_table, flags, material, blend, G3ClipUVView(uv_workspace + 0x18, uv_workspace + 0x18 + 0x30), G3ClipUVView(uv_workspace + 0x1c, uv_workspace + 0x1c + 0x30), G3ClipUVView(uv_workspace + 0x20, uv_workspace + 0x20 + 0x30), normals);
             face += 12;
             continue;
         }
-        uint32 edge0_first, edge0_second, edge0_position, edge0_uv, edge0_overlay;
-        uint32 edge1_first, edge1_second, edge1_position, edge1_uv, edge1_overlay;
-        uint32 uv0, uv1, uv2, normal0, normal1, normal2;
+        const uint8 *edge0_first, *edge0_second;
+        uint8 *edge0_uv, *edge0_overlay;
+        uint8 *edge0_position;
+        const uint8 *edge1_first, *edge1_second;
+        uint8 *edge1_uv, *edge1_overlay;
+        uint8 *edge1_position;
+        uint8 *uv0, *uv1, *uv2;
+        uint32 normal0, normal1, normal2;
         switch (clip_case)
         {
         case 1:
-            edge0_first = vertex0; edge0_second = vertex1; edge0_position = 0x1f800030;
-            edge1_first = vertex0; edge1_second = vertex2; edge1_position = 0x1f800038;
-            edge0_uv = 0x1f800068; edge1_uv = 0x1f80006c;
-            edge0_overlay = 0x1f800098; edge1_overlay = 0x1f80009c;
-            uv0 = 0x1f80007c; uv1 = edge0_uv; uv2 = edge1_uv;
+            edge0_first = vertex0; edge0_second = vertex1; edge0_position = intersections[1];
+            edge1_first = vertex0; edge1_second = vertex2; edge1_position = intersections[2];
+            edge0_uv = (uv_workspace + 0x4); edge1_uv = (uv_workspace + 0x8);
+            edge0_overlay = (uv_workspace + 0x34); edge1_overlay = (uv_workspace + 0x38);
+            uv0 = (uv_workspace + 0x18); uv1 = edge0_uv; uv2 = edge1_uv;
             normal0 = 0; normal1 = 1; normal2 = 2;
             break;
         case 2:
-            edge0_first = vertex1; edge0_second = vertex0; edge0_position = 0x1f800028;
-            edge1_first = vertex1; edge1_second = vertex2; edge1_position = 0x1f800038;
-            edge0_uv = 0x1f800064; edge1_uv = 0x1f80006c;
-            edge0_overlay = 0x1f800094; edge1_overlay = 0x1f80009c;
-            uv0 = 0x1f800080; uv1 = edge1_uv; uv2 = edge0_uv;
+            edge0_first = vertex1; edge0_second = vertex0; edge0_position = intersections[0];
+            edge1_first = vertex1; edge1_second = vertex2; edge1_position = intersections[2];
+            edge0_uv = (uv_workspace + 0x0); edge1_uv = (uv_workspace + 0x8);
+            edge0_overlay = (uv_workspace + 0x30); edge1_overlay = (uv_workspace + 0x38);
+            uv0 = (uv_workspace + 0x1c); uv1 = edge1_uv; uv2 = edge0_uv;
             normal0 = 1; normal1 = 2; normal2 = 0;
             break;
         case 3:
-            edge0_first = vertex1; edge0_second = vertex2; edge0_position = 0x1f800030;
-            edge1_first = vertex0; edge1_second = vertex2; edge1_position = 0x1f800028;
-            edge0_uv = 0x1f800068; edge1_uv = 0x1f800064;
-            edge0_overlay = 0x1f800098; edge1_overlay = 0x1f800094;
-            uv0 = 0x1f80007c; uv1 = 0x1f800080; uv2 = edge0_uv;
+            edge0_first = vertex1; edge0_second = vertex2; edge0_position = intersections[1];
+            edge1_first = vertex0; edge1_second = vertex2; edge1_position = intersections[0];
+            edge0_uv = (uv_workspace + 0x4); edge1_uv = (uv_workspace + 0x0);
+            edge0_overlay = (uv_workspace + 0x34); edge1_overlay = (uv_workspace + 0x30);
+            uv0 = (uv_workspace + 0x18); uv1 = (uv_workspace + 0x1c); uv2 = edge0_uv;
             normal0 = 0; normal1 = 1; normal2 = 1;
             break;
         case 4:
-            edge0_first = vertex2; edge0_second = vertex0; edge0_position = 0x1f800028;
-            edge1_first = vertex2; edge1_second = vertex1; edge1_position = 0x1f800030;
-            edge0_uv = 0x1f800064; edge1_uv = 0x1f800068;
-            edge0_overlay = 0x1f800094; edge1_overlay = 0x1f800098;
-            uv0 = 0x1f800084; uv1 = edge0_uv; uv2 = edge1_uv;
+            edge0_first = vertex2; edge0_second = vertex0; edge0_position = intersections[0];
+            edge1_first = vertex2; edge1_second = vertex1; edge1_position = intersections[1];
+            edge0_uv = (uv_workspace + 0x0); edge1_uv = (uv_workspace + 0x4);
+            edge0_overlay = (uv_workspace + 0x30); edge1_overlay = (uv_workspace + 0x34);
+            uv0 = (uv_workspace + 0x20); uv1 = edge0_uv; uv2 = edge1_uv;
             normal0 = 2; normal1 = 0; normal2 = 1;
             break;
         case 5:
-            edge0_first = vertex0; edge0_second = vertex1; edge0_position = 0x1f800028;
-            edge1_first = vertex2; edge1_second = vertex1; edge1_position = 0x1f800038;
-            edge0_uv = 0x1f800064; edge1_uv = 0x1f80006c;
-            edge0_overlay = 0x1f800094; edge1_overlay = 0x1f80009c;
-            uv0 = 0x1f800084; uv1 = 0x1f80007c; uv2 = edge0_uv;
+            edge0_first = vertex0; edge0_second = vertex1; edge0_position = intersections[0];
+            edge1_first = vertex2; edge1_second = vertex1; edge1_position = intersections[2];
+            edge0_uv = (uv_workspace + 0x0); edge1_uv = (uv_workspace + 0x8);
+            edge0_overlay = (uv_workspace + 0x30); edge1_overlay = (uv_workspace + 0x38);
+            uv0 = (uv_workspace + 0x20); uv1 = (uv_workspace + 0x18); uv2 = edge0_uv;
             normal0 = 2; normal1 = 0; normal2 = 0;
             break;
         default:
-            edge0_first = vertex2; edge0_second = vertex0; edge0_position = 0x1f800038;
-            edge1_first = vertex1; edge1_second = vertex0; edge1_position = 0x1f800030;
-            edge0_uv = 0x1f80006c; edge1_uv = 0x1f800068;
-            edge0_overlay = 0x1f80009c; edge1_overlay = 0x1f800098;
-            uv0 = 0x1f800080; uv1 = 0x1f800084; uv2 = edge0_uv;
+            edge0_first = vertex2; edge0_second = vertex0; edge0_position = intersections[2];
+            edge1_first = vertex1; edge1_second = vertex0; edge1_position = intersections[1];
+            edge0_uv = (uv_workspace + 0x8); edge1_uv = (uv_workspace + 0x4);
+            edge0_overlay = (uv_workspace + 0x38); edge1_overlay = (uv_workspace + 0x34);
+            uv0 = (uv_workspace + 0x1c); uv1 = (uv_workspace + 0x20); uv2 = edge0_uv;
             normal0 = 1; normal1 = 2; normal2 = 2;
             break;
         }
         G3ClipPosition(edge0_first, edge0_second, edge0_position);
         G3ClipPosition(edge1_first, edge1_second, edge1_position);
         if (clip_case == 1)
-            G3ClipProject(vertex0, 0x1f800030, 0x1f800034, 0x1f800038);
+            G3ClipProject(vertex0, intersections[1], intersections[1] + 4, intersections[2]);
         else if (clip_case == 2)
-            G3ClipProject(vertex1, 0x1f800038, 0x1f80003c, 0x1f800028);
+            G3ClipProject(vertex1, intersections[2], intersections[2] + 4, intersections[0]);
         else if (clip_case == 3)
-            G3ClipProject(vertex0, vertex1, vertex1 + 4, 0x1f800030);
+            G3ClipProject(vertex0, vertex1, vertex1 + 4, intersections[1]);
         else if (clip_case == 4)
-            G3ClipProject(vertex2, 0x1f800028, 0x1f80002c, 0x1f800030);
+            G3ClipProject(vertex2, intersections[0], intersections[0] + 4, intersections[1]);
         else if (clip_case == 5)
-            G3ClipProject(vertex2, vertex0, vertex0 + 4, 0x1f800028);
+            G3ClipProject(vertex2, vertex0, vertex0 + 4, intersections[0]);
         else
-            G3ClipProject(vertex1, vertex2, vertex2 + 4, 0x1f800038);
+            G3ClipProject(vertex1, vertex2, vertex2 + 4, intersections[2]);
         if ((flags & 2) != 0)
         {
             first = r_u32(material);
             second = r_u32(material + 4);
             third = r_u32(material + 8);
-            w_u32(0x1f80007c, first);
-            w_u32(0x1f800080, second);
+            WriteLe32((uv_workspace + 0x18), first);
+            WriteLe32((uv_workspace + 0x1c), second);
             if (clip_case == 1)
-                w_u16(0x1f80006a, second >> 16);
-            w_u32(0x1f800084, third);
+                WriteLe16((uv_workspace + 0x6), second >> 16);
+            WriteLe32((uv_workspace + 0x20), third);
             if (clip_case == 2)
             {
-                w_u16(0x1f800082, first >> 16);
-                w_u16(0x1f80006e, second >> 16);
+                WriteLe16((uv_workspace + 0x1e), first >> 16);
+                WriteLe16((uv_workspace + 0xa), second >> 16);
             }
             else if (clip_case == 4)
             {
-                w_u16(0x1f800086, first >> 16);
-                w_u16(0x1f800066, second >> 16);
+                WriteLe16((uv_workspace + 0x22), first >> 16);
+                WriteLe16((uv_workspace + 0x2), second >> 16);
             }
             else if (clip_case == 5)
             {
-                w_u16(0x1f800086, first >> 16);
-                w_u16(0x1f80007e, second >> 16);
+                WriteLe16((uv_workspace + 0x22), first >> 16);
+                WriteLe16((uv_workspace + 0x1a), second >> 16);
             }
             else if (clip_case == 6)
             {
-                w_u16(0x1f800082, first >> 16);
-                w_u16(0x1f800086, second >> 16);
+                WriteLe16((uv_workspace + 0x1e), first >> 16);
+                WriteLe16((uv_workspace + 0x22), second >> 16);
             }
             uint32 first_uv0, second_uv0, first_uv1, second_uv1;
             switch (clip_case)
@@ -611,16 +637,16 @@ uint32 G3Function80019FC8(uint32 model, uint32 instance, uint32 vertices, uint32
             case 5: first_uv0 = 0x7c; second_uv0 = 0x80; first_uv1 = 0x84; second_uv1 = 0x80; break;
             default: first_uv0 = 0x84; second_uv0 = 0x7c; first_uv1 = 0x80; second_uv1 = 0x7c; break;
             }
-            G3ClipUV(edge0_first, edge0_second, 0x1f800000 + first_uv0, 0x1f800000 + second_uv0, edge0_uv);
-            G3ClipUV(edge1_first, edge1_second, 0x1f800000 + first_uv1, 0x1f800000 + second_uv1, edge1_uv);
-            if (r_u32(0x1f8000a4) != 0)
+            G3ClipUV(edge0_first, edge0_second, uv_workspace + (first_uv0 - 0x64), uv_workspace + (second_uv0 - 0x64), edge0_uv);
+            G3ClipUV(edge1_first, edge1_second, uv_workspace + (first_uv1 - 0x64), uv_workspace + (second_uv1 - 0x64), edge1_uv);
+            if (normals.face_overlay != 0)
             {
-                G3ClipUV(edge0_first, edge0_second, 0x1f800030 + first_uv0, 0x1f800030 + second_uv0, edge0_overlay);
-                G3ClipUV(edge1_first, edge1_second, 0x1f800030 + first_uv1, 0x1f800030 + second_uv1, edge1_overlay);
+                G3ClipUV(edge0_first, edge0_second, uv_workspace + (first_uv0 - 0x64) + 0x30, uv_workspace + (second_uv0 - 0x64) + 0x30, edge0_overlay);
+                G3ClipUV(edge1_first, edge1_second, uv_workspace + (first_uv1 - 0x64) + 0x30, uv_workspace + (second_uv1 - 0x64) + 0x30, edge1_overlay);
             }
         }
-        G3ClipNormals(face, original_vertices, flags, normal0, normal1, normal2, 1);
-        packet = G3Function800199B0(packet, order_table, flags, material, 0, uv0, uv1, uv2);
+        G3ClipNormals(face, original_vertices, flags, normal0, normal1, normal2, 1, normals);
+        packet = G3Function800199B0(packet, order_table, flags, material, 0, G3ClipUVView(uv0, uv0 + 0x30), G3ClipUVView(uv1, uv1 + 0x30), G3ClipUVView(uv2, uv2 + 0x30), normals);
         uint32 one_front = clip_case == 1 || clip_case == 2 || clip_case == 4;
         if (one_front != 0 && background == 0)
         {
@@ -631,63 +657,63 @@ uint32 G3Function80019FC8(uint32 model, uint32 instance, uint32 vertices, uint32
         switch (clip_case)
         {
         case 1:
-            G3ClipProject(0x1f800030, vertex1, vertex1 + 4, 0x1f800038);
-            first = r_u16(0x1f80007e);
-            third = r_u32(0x1f800074);
-            uv0 = 0x1f800068; uv1 = 0x1f800080; uv2 = 0x1f80006c;
-            w_u16(uv0 + 2, first);
-            w_u32(0x1f800070, third);
+            G3ClipProject(intersections[1], vertex1, vertex1 + 4, intersections[2]);
+            first = ReadLe16((uv_workspace + 0x1a));
+            third = normals.selected[1];
+            uv0 = (uv_workspace + 0x4); uv1 = (uv_workspace + 0x1c); uv2 = (uv_workspace + 0x8);
+            WriteLe16(uv0 + 2, first);
+            normals.selected[0] = third;
             break;
         case 2:
-            G3ClipProject(0x1f800038, vertex2, vertex2 + 4, 0x1f800028);
-            first = r_u16(0x1f800082);
-            second = r_u16(0x1f80006e);
-            third = r_u32(0x1f800074);
-            uv0 = 0x1f80006c; uv1 = 0x1f800084; uv2 = 0x1f800064;
-            w_u16(uv0 + 2, first);
-            w_u16(uv1 + 2, second);
-            w_u32(0x1f800070, third);
+            G3ClipProject(intersections[2], vertex2, vertex2 + 4, intersections[0]);
+            first = ReadLe16((uv_workspace + 0x1e));
+            second = ReadLe16((uv_workspace + 0xa));
+            third = normals.selected[1];
+            uv0 = (uv_workspace + 0x8); uv1 = (uv_workspace + 0x20); uv2 = (uv_workspace + 0x0);
+            WriteLe16(uv0 + 2, first);
+            WriteLe16(uv1 + 2, second);
+            normals.selected[0] = third;
             break;
         case 3:
-            G3ClipProject(vertex0, 0x1f800030, 0x1f800034, 0x1f800028);
-            first = r_u16(0x1f800082);
-            third = r_u32(0x1f800070);
-            uv0 = 0x1f80007c; uv1 = 0x1f800068; uv2 = 0x1f800064;
-            w_u16(uv1 + 2, first);
-            w_u32(0x1f800078, third);
+            G3ClipProject(vertex0, intersections[1], intersections[1] + 4, intersections[0]);
+            first = ReadLe16((uv_workspace + 0x1e));
+            third = normals.selected[0];
+            uv0 = (uv_workspace + 0x18); uv1 = (uv_workspace + 0x4); uv2 = (uv_workspace + 0x0);
+            WriteLe16(uv1 + 2, first);
+            normals.selected[2] = third;
             break;
         case 4:
-            G3ClipProject(0x1f800028, vertex0, vertex0 + 4, 0x1f800030);
-            first = r_u16(0x1f800086);
-            second = r_u16(0x1f800066);
-            third = r_u32(0x1f800074);
-            uv0 = 0x1f800064; uv1 = 0x1f80007c; uv2 = 0x1f800068;
-            w_u16(uv0 + 2, first);
-            w_u16(uv1 + 2, second);
-            w_u32(0x1f800070, third);
+            G3ClipProject(intersections[0], vertex0, vertex0 + 4, intersections[1]);
+            first = ReadLe16((uv_workspace + 0x22));
+            second = ReadLe16((uv_workspace + 0x2));
+            third = normals.selected[1];
+            uv0 = (uv_workspace + 0x0); uv1 = (uv_workspace + 0x18); uv2 = (uv_workspace + 0x4);
+            WriteLe16(uv0 + 2, first);
+            WriteLe16(uv1 + 2, second);
+            normals.selected[0] = third;
             break;
         case 5:
-            G3ClipProject(vertex2, 0x1f800028, 0x1f80002c, 0x1f800038);
-            first = r_u16(0x1f800086);
-            second = r_u16(0x1f80007e);
-            third = r_u32(0x1f800070);
-            uv0 = 0x1f800084; uv1 = 0x1f800064; uv2 = 0x1f80006c;
-            w_u16(uv0 + 2, first);
-            w_u16(uv1 + 2, second);
-            w_u32(0x1f800078, third);
+            G3ClipProject(vertex2, intersections[0], intersections[0] + 4, intersections[2]);
+            first = ReadLe16((uv_workspace + 0x22));
+            second = ReadLe16((uv_workspace + 0x1a));
+            third = normals.selected[0];
+            uv0 = (uv_workspace + 0x20); uv1 = (uv_workspace + 0x0); uv2 = (uv_workspace + 0x8);
+            WriteLe16(uv0 + 2, first);
+            WriteLe16(uv1 + 2, second);
+            normals.selected[2] = third;
             break;
         default:
-            G3ClipProject(vertex1, 0x1f800038, 0x1f800034, 0x1f800030);
-            first = r_u16(0x1f800082);
-            second = r_u16(0x1f800086);
-            third = r_u32(0x1f800070);
-            uv0 = 0x1f800080; uv1 = 0x1f80006c; uv2 = 0x1f800068;
-            w_u16(uv0 + 2, first);
-            w_u16(uv1 + 2, second);
-            w_u32(0x1f800078, third);
+            G3ClipProject(vertex1, intersections[2], intersections[1] + 4, intersections[1]);
+            first = ReadLe16((uv_workspace + 0x1e));
+            second = ReadLe16((uv_workspace + 0x22));
+            third = normals.selected[0];
+            uv0 = (uv_workspace + 0x1c); uv1 = (uv_workspace + 0x8); uv2 = (uv_workspace + 0x4);
+            WriteLe16(uv0 + 2, first);
+            WriteLe16(uv1 + 2, second);
+            normals.selected[2] = third;
             break;
         }
-        packet = G3Function800199B0(packet, order_table, flags, material, blend, uv0, uv1, uv2);
+        packet = G3Function800199B0(packet, order_table, flags, material, blend, G3ClipUVView(uv0, uv0 + 0x30), G3ClipUVView(uv1, uv1 + 0x30), G3ClipUVView(uv2, uv2 + 0x30), normals);
         if (one_front == 0 && background == 0)
         {
             face += 12;
@@ -696,65 +722,65 @@ uint32 G3Function80019FC8(uint32 model, uint32 instance, uint32 vertices, uint32
         switch (clip_case)
         {
         case 1:
-            G3ClipProject(0x1f800038, vertex1, vertex1 + 4, vertex2);
-            first = r_u16(0x1f80007e);
-            third = r_u32(0x1f800078);
-            uv0 = 0x1f80006c; uv1 = 0x1f800080; uv2 = 0x1f800084;
-            w_u16(uv0 + 2, first);
-            w_u32(0x1f800070, third);
+            G3ClipProject(intersections[2], vertex1, vertex1 + 4, vertex2);
+            first = ReadLe16((uv_workspace + 0x1a));
+            third = normals.selected[2];
+            uv0 = (uv_workspace + 0x8); uv1 = (uv_workspace + 0x1c); uv2 = (uv_workspace + 0x20);
+            WriteLe16(uv0 + 2, first);
+            normals.selected[0] = third;
             break;
         case 2:
-            G3ClipProject(0x1f800028, vertex2, vertex2 + 4, vertex0);
-            first = r_u16(0x1f80006e);
-            second = r_u16(0x1f800086);
-            third = r_u32(0x1f800078);
-            uv0 = 0x1f800064; uv1 = 0x1f800084; uv2 = 0x1f80007c;
-            w_u16(uv0 + 2, first);
-            w_u16(uv1 + 2, second);
-            w_u32(0x1f800070, third);
+            G3ClipProject(intersections[0], vertex2, vertex2 + 4, vertex0);
+            first = ReadLe16((uv_workspace + 0xa));
+            second = ReadLe16((uv_workspace + 0x22));
+            third = normals.selected[2];
+            uv0 = (uv_workspace + 0x0); uv1 = (uv_workspace + 0x20); uv2 = (uv_workspace + 0x18);
+            WriteLe16(uv0 + 2, first);
+            WriteLe16(uv1 + 2, second);
+            normals.selected[0] = third;
             break;
         case 3:
-            G3ClipProject(0x1f800028, 0x1f800030, 0x1f800034, vertex2);
-            first = r_u16(0x1f80007e);
-            second = r_u16(0x1f800082);
-            third = r_u32(0x1f800090);
-            uv0 = 0x1f800064; uv1 = 0x1f800068; uv2 = 0x1f800084;
-            w_u16(uv0 + 2, first);
-            w_u16(uv1 + 2, second);
-            w_u32(0x1f800078, third);
+            G3ClipProject(intersections[0], intersections[1], intersections[1] + 4, vertex2);
+            first = ReadLe16((uv_workspace + 0x1a));
+            second = ReadLe16((uv_workspace + 0x1e));
+            third = (flags & 1) != 0 ? normals.original[2] : 0;
+            uv0 = (uv_workspace + 0x0); uv1 = (uv_workspace + 0x4); uv2 = (uv_workspace + 0x20);
+            WriteLe16(uv0 + 2, first);
+            WriteLe16(uv1 + 2, second);
+            normals.selected[2] = third;
             break;
         case 4:
-            G3ClipProject(0x1f800030, vertex0, vertex0 + 4, vertex1);
-            first = r_u16(0x1f800066);
-            second = r_u16(0x1f80007e);
-            third = r_u32(0x1f800078);
-            uv0 = 0x1f800068; uv1 = 0x1f80007c; uv2 = 0x1f800080;
-            w_u16(uv0 + 2, first);
-            w_u16(uv1 + 2, second);
-            w_u32(0x1f800070, third);
+            G3ClipProject(intersections[1], vertex0, vertex0 + 4, vertex1);
+            first = ReadLe16((uv_workspace + 0x2));
+            second = ReadLe16((uv_workspace + 0x1a));
+            third = normals.selected[2];
+            uv0 = (uv_workspace + 0x4); uv1 = (uv_workspace + 0x18); uv2 = (uv_workspace + 0x1c);
+            WriteLe16(uv0 + 2, first);
+            WriteLe16(uv1 + 2, second);
+            normals.selected[0] = third;
             break;
         case 5:
-            G3ClipProject(0x1f800038, 0x1f800028, 0x1f80002c, vertex1);
-            first = r_u16(0x1f800086);
-            second = r_u16(0x1f800066);
-            third = r_u32(0x1f80008c);
-            uv0 = 0x1f80006c; uv1 = 0x1f800064; uv2 = 0x1f800080;
-            w_u16(uv0 + 2, first);
-            w_u16(uv1 + 2, second);
-            w_u32(0x1f800078, third);
+            G3ClipProject(intersections[2], intersections[0], intersections[0] + 4, vertex1);
+            first = ReadLe16((uv_workspace + 0x22));
+            second = ReadLe16((uv_workspace + 0x2));
+            third = (flags & 1) != 0 ? normals.original[1] : 0;
+            uv0 = (uv_workspace + 0x8); uv1 = (uv_workspace + 0x0); uv2 = (uv_workspace + 0x1c);
+            WriteLe16(uv0 + 2, first);
+            WriteLe16(uv1 + 2, second);
+            normals.selected[2] = third;
             break;
         default:
-            G3ClipProject(0x1f800030, 0x1f800038, 0x1f80003c, vertex0);
-            first = r_u16(0x1f800082);
-            second = r_u16(0x1f80006e);
-            third = r_u32(0x1f800088);
-            uv0 = 0x1f800068; uv1 = 0x1f80006c; uv2 = 0x1f80007c;
-            w_u16(uv0 + 2, first);
-            w_u16(uv1 + 2, second);
-            w_u32(0x1f800078, third);
+            G3ClipProject(intersections[1], intersections[2], intersections[2] + 4, vertex0);
+            first = ReadLe16((uv_workspace + 0x1e));
+            second = ReadLe16((uv_workspace + 0xa));
+            third = (flags & 1) != 0 ? normals.original[0] : 0;
+            uv0 = (uv_workspace + 0x4); uv1 = (uv_workspace + 0x8); uv2 = (uv_workspace + 0x18);
+            WriteLe16(uv0 + 2, first);
+            WriteLe16(uv1 + 2, second);
+            normals.selected[2] = third;
             break;
         }
-        packet = G3Function800199B0(packet, order_table, flags, material, 2, uv0, uv1, uv2);
+        packet = G3Function800199B0(packet, order_table, flags, material, 2, G3ClipUVView(uv0, uv0 + 0x30), G3ClipUVView(uv1, uv1 + 0x30), G3ClipUVView(uv2, uv2 + 0x30), normals);
         face += 12;
     }
     return packet;
@@ -817,34 +843,6 @@ uint32 G3Function80085D40(uint32 cursor_pointer, uint32 kind, uint32 data_pointe
     }
 }
 
-/* Native SDK adapter retains the original GP1 command-class return */
-uint32 G3SetDisplayMask80086314(uint32 enabled)
-{
-    SetDispMask((sint32)enabled);
-    return 3;
-}
-
-/* Map the complete guest packet at the native SDK boundary */
-void G3DrawPrimitive80086784(uint32 primitive)
-{
-    uint32 words = r_u8(primitive + 3);
-    DrawPrim(psx_addr(primitive, (words + 1) * 4));
-}
-
-/* Preserve the guest environment identity across the native pointer ABI */
-uint32 G3PutDrawEnv80086850(uint32 environment)
-{
-    PutDrawEnv((DRAWENV *)psx_addr(environment, 92));
-    return environment;
-}
-
-/* Keep the original display object at the native SDK boundary */
-uint32 G3PutDispEnv80086910(uint32 environment)
-{
-    PutDispEnv((DISPENV *)psx_addr(environment, 20));
-    return environment;
-}
-
 /* The shared renderer follows the guest links from this first tag */
 void G3Function800867E0(uint32 table)
 {
@@ -854,7 +852,7 @@ void G3Function800867E0(uint32 table)
 /* Adapt the proven game callback to the native interrupt signature */
 void G3DrawCompleteCallback(void)
 {
-    G3OnDrawComplete8002DDA8();
+    game_progress.OnDrawComplete();
 }
 
 /* Keep the original sentinel through the existing native SDK adapter */
@@ -903,8 +901,8 @@ void G3ExitCritical8008A03C(void)
 /* Adapt the proven VBlank handler to the native callback signature */
 void G3VBlankCallback(void)
 {
-    G3OnVSync8002DD34();
-    G3OnAudioField();
+    game_progress.OnVBlank();
+    audio_field_clock.OnField();
 }
 
 /* Let the public API reject names longer than its twenty-byte limit */
@@ -963,16 +961,6 @@ void G3SetReverbDepth8008C098(uint32 left, uint32 right)
     attribute.depth.left = (sint16)(left & 0xffff);
     attribute.depth.right = (sint16)(right & 0xffff);
     SpuSetReverbDepth(&attribute);
-}
-
-uint32 G3Function8008BCA8(uint32 matrix, uint32 translation)
-{
-    VECTOR vector = {0};
-    vector.vx = r_s32(translation);
-    vector.vy = r_s32(translation + 4);
-    vector.vz = r_s32(translation + 8);
-    TransMatrix((MATRIX *)psx_addr(matrix, 32), &vector);
-    return matrix;
 }
 
 uint32 G3Function8008C6D4(uint32 voice, uint32 attack, uint32 decay, uint32 sustain, uint32 release, uint32 level, uint32 attack_mode, uint32 sustain_mode, uint32 release_mode)
@@ -1078,53 +1066,8 @@ uint32 G3SdkConcat8008BFE8(uint32 destination, uint32 source)
     return destination;
 }
 
-uint32 G3SdkSprintf80088A1C(uint32 destination, uint32 format, uint32 value)
+static char *G3FormatStringIntegerPattern(const char *pattern, const char *text, uint32 value)
 {
-    return sprintfPSX(destination, format, value);
-}
-
-uint32 G3SdkSprintfNoValues80088A1C(uint32 destination, uint32 format)
-{
-    const char *pattern = G3MapGuestCStringForCrt(format);
-    if (strchr(pattern, '%') != 0)
-        abort();
-    size_t bytes = strlen(pattern);
-    char *output = (char *)psx_addr(destination, bytes + 1);
-    return (uint32)snprintf(output, bytes + 1, pattern);
-}
-
-uint32 G3SdkSprintfTwoIntegers80088A1C(uint32 destination, uint32 format, uint32 first, uint32 second, uint32 *last_field_address)
-{
-    const char *pattern = G3MapGuestCStringForCrt(format);
-    const char *conversion = pattern;
-    const char *last_conversion = 0;
-    uint32 conversions = 0;
-    while ((conversion = strchr(conversion, '%')) != 0)
-    {
-        if (conversion[1] != 'd' || ++conversions > 2)
-            abort();
-        last_conversion = conversion;
-        conversion += 2;
-    }
-    if (conversions != 2)
-        abort();
-    char first_digits[12], second_digits[12];
-    int first_count = snprintf(first_digits, sizeof(first_digits), "%d", (int)(sint32)first);
-    int second_count = snprintf(second_digits, sizeof(second_digits), "%d", (int)(sint32)second);
-    if (first_count < 0 || second_count < 0)
-        abort();
-    size_t bytes = strlen(pattern) - 4 + (size_t)first_count + (size_t)second_count;
-    char *output = (char *)psx_addr(destination, bytes + 1);
-    uint32 result = (uint32)snprintf(output, bytes + 1, pattern, (int)(sint32)first, (int)(sint32)second);
-    if (last_field_address != 0)
-        *last_field_address = destination + (uint32)(last_conversion - pattern - 2 + first_count);
-    return result;
-}
-
-uint32 G3SdkSprintfStringInteger80088A1C(uint32 destination, uint32 format, uint32 string, uint32 value)
-{
-    const char *pattern = G3MapGuestCStringForCrt(format);
-    const char *text = G3MapGuestCStringForCrt(string);
     const char *string_conversion = strchr(pattern, '%');
     if (string_conversion == 0 || string_conversion[1] != 's')
         abort();
@@ -1140,134 +1083,49 @@ uint32 G3SdkSprintfStringInteger80088A1C(uint32 destination, uint32 format, uint
     if (digit_count < 0)
         abort();
     size_t bytes = strlen(pattern) - 2 - integer_marker_bytes + strlen(text) + (size_t)digit_count;
-    char *output = (char *)psx_addr(destination, bytes + 1);
-    if (long_decimal)
-        return (uint32)snprintf(output, bytes + 1, pattern, text, (long)(sint32)value);
-    return (uint32)snprintf(output, bytes + 1, pattern, text, (int)(sint32)value);
-}
-
-uint32 G3SdkSprintfFourStrings80088A1C(uint32 destination, uint32 format, uint32 first, uint32 second, uint32 third, uint32 fourth)
-{
-    const char *pattern = G3MapGuestCStringForCrt(format);
-    const char *conversion = pattern;
-    uint32 conversions = 0;
-    while ((conversion = strchr(conversion, '%')) != 0)
-    {
-        if (conversion[1] != 's' || ++conversions > 4)
-            abort();
-        conversion += 2;
-    }
-    if (conversions != 4)
+    char *output = (char *)malloc(bytes + 1);
+    if (output == 0)
         abort();
-    const char *first_text = G3MapGuestCStringForCrt(first);
-    const char *second_text = G3MapGuestCStringForCrt(second);
-    const char *third_text = G3MapGuestCStringForCrt(third);
-    const char *fourth_text = G3MapGuestCStringForCrt(fourth);
-    size_t bytes = strlen(pattern) - 8 + strlen(first_text) + strlen(second_text) + strlen(third_text) + strlen(fourth_text);
-    char *output = (char *)psx_addr(destination, bytes + 1);
-    return (uint32)snprintf(output, bytes + 1, pattern, first_text, second_text, third_text, fourth_text);
+    if (long_decimal)
+        snprintf(output, bytes + 1, pattern, text, (long)(sint32)value);
+    else
+        snprintf(output, bytes + 1, pattern, text, (int)(sint32)value);
+    return output;
 }
 
-uint32 G3Function8003A150(uint32 minutes, uint32 seconds, uint32 ticks, uint32 guest_stack)
+char *G3FormatStringIntegerFragment(const uint8 *prefix, uint32 prefix_bytes, uint32 tail_address, const uint8 *string, uint32 value)
 {
-    FUNCTION_MARKER(0x8003a150, "SLUS_008.06");
-    uint32 previous_ticks = r_u32(0x8009db58);
-    uint32 frame = guest_stack - 0x78;
-    if (ticks != previous_ticks)
-    {
-        uint32 game = r_u32(0x80097048);
-        uint32 flags = r_u32(game + 0x6834);
-        w_u32(0x8009db58, ticks);
-        w_u32(game + 0x6834, flags | 0x1000000);
-    }
-    if ((sint32)seconds >= 60)
-    {
-        uint32 whole_minutes = (uint32)((sint32)seconds / 60);
-        minutes += whole_minutes;
-        seconds -= whole_minutes * 60;
-    }
-    uint32 game = r_u32(0x80097048);
-    uint32 row = r_u32(game + 0x69ec);
-    uint32 position = 0xe6 - row * 40;
-    w_u32(game + 0x69ec, row + 1);
-    G3Function80021A74(400);
-    uint32 y = (uint32)(sint32)(sint16)(position & 0xffff);
-    G3Function80022E90(0xfffffffe, y);
-    uint32 last_field_address;
-    G3SdkSprintfTwoIntegers80088A1C(frame + 0x10, 0x8009db5c, minutes, seconds + 100, &last_field_address);
-    sint32 phase = (sint32)ticks % 30;
-    w_u8(frame + 0x11, phase < 15 ? 0x2e : 0x20);
-    G3TextMeasureOperands operands;
-    /* Preserve the proved terminator, exhausted count and final field */
-    G3Function80020CF4(frame + 0x10, 0, 0xffffffff, last_field_address, frame, &operands);
-    if (phase < 15)
-    {
-        uint32 dot_y = (uint32)(sint32)(sint16)((position - 15) & 0xffff);
-        G3Function80022E90(40, dot_y);
-        G3Function80020CF4(0x8009db64, dot_y, operands.second_glyph, operands.third_glyph, frame, 0);
-    }
-    return G3Function80021A74(320);
+    if (memchr(prefix, 0, prefix_bytes) != 0)
+        return G3FormatStringIntegerPattern((const char *)prefix, (const char *)string, value);
+    const char *tail = G3MapGuestCStringForCrt(tail_address);
+    size_t tail_bytes = strlen(tail);
+    if (tail_bytes > (size_t)-1 - prefix_bytes - 1)
+        abort();
+    char *pattern = (char *)malloc(prefix_bytes + tail_bytes + 1);
+    if (pattern == 0)
+        abort();
+    memcpy(pattern, prefix, prefix_bytes);
+    memcpy(pattern + prefix_bytes, tail, tail_bytes + 1);
+    char *result = G3FormatStringIntegerPattern(pattern, (const char *)string, value);
+    free(pattern);
+    return result;
 }
 
-uint32 G3Function8006D4D0(uint32 object, uint32 game, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x8006d4d0, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x48;
-    uint32 flags = r_u32(object + 0x10);
-    uint32 level = r_u16(game + 0x68b4);
-    w_u32(object + 0x10, flags | 0x800);
-    G3TextMeasureOperands operands;
-    G3Function8006D020(game, frame, &operands);
-    if (level - 0xb >= 5 && level - 0x14 >= 3)
-    {
-        G3Function80022E30(0xd8, 0x8f);
-        uint32 current_game = r_u32(0x80097048);
-        uint32 count = r_u32(current_game + 0x6820);
-        G3Function80020CBC(0x800a01fc, count, operands.second_glyph, operands.third_glyph, frame, &operands);
-        G3Function80022E30(0xf6, 0x8f);
-        G3Function80020CBC(0x800a0200, 0x8f, operands.second_glyph, operands.third_glyph, frame, &operands);
-        w_u32(frame + 0x10, 0xffffffff);
-        w_u32(frame + 0x28, 0x1000);
-        w_u32(frame + 0x2c, 0x1000);
-        w_u32(frame + 0x20, 0x79);
-        w_u32(frame + 0x1c, 0x100);
-        w_u16(frame + 0x24, 1);
-        uint32 resource = r_u32(0x80098764);
-        w_u32(frame + 0x14, 0);
-        w_u16(frame + 0x26, 0);
-        uint32 animation = r_u16(0x800a2a72);
-        w_u16(0x800a2a72, animation + 1);
-        w_u32(frame + 0x18, (uint32)(sint32)(sint16)animation);
-        G3Function800214EC(frame + 0x10, resource, 0, 0);
-        w_u16(frame + 0x24, 0);
-        w_u32(frame + 0x14, 1);
-        G3Function800214EC(frame + 0x10, resource, &operands.second_glyph, &operands.third_glyph);
-        G3Function80022E30(0x139, 0xbe);
-        current_game = r_u32(0x80097048);
-        count = r_u32(current_game + 0x6824);
-        G3Function80020CBC(0x800a01fc, count, operands.second_glyph, operands.third_glyph, frame, &operands);
-        G3Function80022E30(0xbf, 0xbe);
-        current_game = r_u32(0x80097048);
-        count = r_u32(current_game + 0x6828);
-        G3Function80020CBC(0x800a01fc, count, operands.second_glyph, operands.third_glyph, frame, 0);
-    }
-    G3Function8006D3F8();
-    G3Function8006D188(game, frame);
-    G3Function8006D4C8();
-    uint32 text = G3Function80065D38(0xb2);
-    return G3Function80023448(text, 0xd4, 0, 0, frame, 0);
-}
+
+
+
+
+
 
 uint32 G3ArchiveSector80064D8C(uint32 filename)
 {
     FUNCTION_MARKER(0x80064d8c, "SLUS_008.06");
     uint32 index = G3FindArchiveFile800654AC(filename);
-    uint32 count = r_u32(0x800ad1a8);
+    uint32 count = archive_directory.count;
     if (index == count)
         return 0;
-    uint32 entry = 0x800ad1a8 + index * 24;
-    uint32 offset = r_u32(entry + 0x14);
-    uint32 base = r_u32(0x800ad1ac);
+    uint32 offset = archive_directory.entries[index].file_offset;
+    uint32 base = archive_directory.sector_base;
     return base + (uint32)((sint32)offset >> 11);
 }
 
@@ -1412,38 +1270,30 @@ void G3AnimateVisibleStreams8005B0F0(uint32 scene, uint32 camera)
     } while ((sint32)stream < (sint32)end);
 }
 
-void G3Function80026CAC(uint32 game, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x80026cac, "SLUS_008.06");
-    uint32 scene = r_u32(game + 0x48);
-    uint32 camera = r_u32(game + 0x4c);
-    w_u32(game + 0x6598, 1);
-    G3AnimateVisibleStreams8005B0F0(scene, camera);
-    w_u32(game + 0x6598, 1);
-}
 
-uint32 G3Function800194C4(uint32 source, uint32 vertices, uint32 model, uint32 scene, uint32 matrices, uint32 guest_stack)
+uint32 G3Function800194C4(uint32 source, uint32 vertices, uint32 model, const uint8 *scene, uint32 matrices, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x800194c4, "SLUS_008.06");
-    sint32 count = r_s16(model + 6);
+    sint32 count = level_resources.Model(model).segment_count;
     if (count <= 0)
         return 0;
-    uint32 lighting_enabled = r_u32(0x8009d918);
-    matrices = r_u32(guest_stack + 0x10);
-    uint32 segment = r_u32(model + 0x18);
-    uint32 lighting = 0;
+    uint32 lighting_enabled = game_progress.renderer_lighting_enabled;
+    uint32 segment = level_resources.Model(model).segments;
+    uint8 *lighting = 0;
     if (lighting_enabled != 0)
-        lighting = r_u32(0x800a2188);
-    uint32 first = r_u32(scene);
-    uint32 second = r_u32(scene + 4);
-    w_u32(0x1f800000, first);
-    w_u32(0x1f800004, second);
-    first = r_u32(scene + 8);
-    second = r_u32(scene + 0x0c);
-    uint32 third = r_u32(scene + 0x10);
-    w_u32(0x1f800008, first);
-    w_u32(0x1f80000c, second);
-    w_u32(0x1f800010, third);
+        lighting = game_progress.level_allocations.normal_buffer;
+    uint32 first = ReadLe32(scene);
+    uint32 second = ReadLe32(scene + 4);
+    uint32 base_matrix[5];
+    base_matrix[0] = first;
+    base_matrix[1] = second;
+    first = ReadLe32(scene + 8);
+    second = ReadLe32(scene + 0x0c);
+    uint32 third = ReadLe32(scene + 0x10);
+    base_matrix[2] = first;
+    base_matrix[3] = second;
+    base_matrix[4] = third;
+    uint8 rotated_matrix[20] = {0};
     do
     {
         uint32 range = r_u32(segment + 8);
@@ -1452,13 +1302,13 @@ uint32 G3Function800194C4(uint32 source, uint32 vertices, uint32 model, uint32 s
         {
             uint32 end = source + ((uint32)last_index << 3);
             uint32 input = source + ((range & 0xffff) << 3);
-            first = r_u32(0x1f800000);
-            second = r_u32(0x1f800004);
+            first = base_matrix[0];
+            second = base_matrix[1];
             xport_gte_write_control(0, first);
             xport_gte_write_control(1, second);
-            first = r_u32(0x1f800008);
-            second = r_u32(0x1f80000c);
-            third = r_u32(0x1f800010);
+            first = base_matrix[2];
+            second = base_matrix[3];
+            third = base_matrix[4];
             xport_gte_write_control(2, first);
             xport_gte_write_control(3, second);
             xport_gte_write_control(4, third);
@@ -1474,13 +1324,13 @@ uint32 G3Function800194C4(uint32 source, uint32 vertices, uint32 model, uint32 s
                 x = xport_gte_read_data(9);
                 y = xport_gte_read_data(10);
                 z = xport_gte_read_data(11);
-                w_u16(0x1f800014 + column * 2, x);
-                w_u16(0x1f80001a + column * 2, y);
-                w_u16(0x1f800020 + column * 2, z);
+                WriteLe16(rotated_matrix + column * 2, x);
+                WriteLe16(rotated_matrix + 6 + column * 2, y);
+                WriteLe16(rotated_matrix + 12 + column * 2, z);
             }
-            first = r_u32(scene + 0x14);
-            second = r_u32(scene + 0x18);
-            third = r_u32(scene + 0x1c);
+            first = ReadLe32(scene + 0x14);
+            second = ReadLe32(scene + 0x18);
+            third = ReadLe32(scene + 0x1c);
             xport_gte_write_control(5, first);
             xport_gte_write_control(6, second);
             xport_gte_write_control(7, third);
@@ -1495,13 +1345,13 @@ uint32 G3Function800194C4(uint32 source, uint32 vertices, uint32 model, uint32 s
             xport_gte_write_control(5, first);
             xport_gte_write_control(6, second);
             xport_gte_write_control(7, third);
-            first = r_u32(0x1f800014);
-            second = r_u32(0x1f800018);
+            first = ReadLe32(rotated_matrix);
+            second = ReadLe32(rotated_matrix + 4);
             xport_gte_write_control(0, first);
             xport_gte_write_control(1, second);
-            first = r_u32(0x1f80001c);
-            second = r_u32(0x1f800020);
-            third = r_u32(0x1f800024);
+            first = ReadLe32(rotated_matrix + 8);
+            second = ReadLe32(rotated_matrix + 12);
+            third = ReadLe32(rotated_matrix + 16);
             xport_gte_write_control(2, first);
             xport_gte_write_control(3, second);
             xport_gte_write_control(4, third);
@@ -1556,12 +1406,12 @@ uint32 G3Function800194C4(uint32 source, uint32 vertices, uint32 model, uint32 s
                     for (uint32 vertex = 0; vertex < 3; ++vertex)
                     {
                         uint32 normal = 0x80098838 + (indices[vertex] << 3);
-                        xport_gte_write_data(0, r_u32(normal));
-                        xport_gte_write_data(1, r_u32(normal + 4));
+                        xport_gte_write_data(0, indices[vertex] < 244 ? ReadLe32((const uint8 *)g3_normal_vectors[indices[vertex]]) : r_u32(normal));
+                        xport_gte_write_data(1, indices[vertex] < 244 ? ReadLe32((const uint8 *)g3_normal_vectors[indices[vertex]] + 4) : r_u32(normal + 4));
                         xport_gte_execute(0x486012);
-                        w_u32(lighting + vertex * 12, xport_gte_read_data(9));
-                        w_u32(lighting + vertex * 12 + 4, xport_gte_read_data(10));
-                        w_u32(lighting + vertex * 12 + 8, xport_gte_read_data(11));
+                        WriteLe32(lighting + vertex * 12, xport_gte_read_data(9));
+                        WriteLe32(lighting + vertex * 12 + 4, xport_gte_read_data(10));
+                        WriteLe32(lighting + vertex * 12 + 8, xport_gte_read_data(11));
                     }
                     lighting += 36;
                 }
@@ -1580,14 +1430,15 @@ uint32 G3Function800194C4(uint32 source, uint32 vertices, uint32 model, uint32 s
                 vertices += 8;
                 if (lighting_enabled != 0)
                 {
-                    uint32 normal = 0x80098838 + ((uint32)r_s16(input - 2) << 3);
-                    xport_gte_write_data(0, r_u32(normal));
-                    xport_gte_write_data(1, r_u32(normal + 4));
+                    uint32 normal_index = (uint32)r_s16(input - 2);
+                    uint32 normal = 0x80098838 + (normal_index << 3);
+                    xport_gte_write_data(0, normal_index < 244 ? ReadLe32((const uint8 *)g3_normal_vectors[normal_index]) : r_u32(normal));
+                    xport_gte_write_data(1, normal_index < 244 ? ReadLe32((const uint8 *)g3_normal_vectors[normal_index] + 4) : r_u32(normal + 4));
                     lighting += 12;
                     xport_gte_execute(0x486012);
-                    w_u32(lighting - 12, xport_gte_read_data(9));
-                    w_u32(lighting - 8, xport_gte_read_data(10));
-                    w_u32(lighting - 4, xport_gte_read_data(11));
+                    WriteLe32(lighting - 12, xport_gte_read_data(9));
+                    WriteLe32(lighting - 8, xport_gte_read_data(10));
+                    WriteLe32(lighting - 4, xport_gte_read_data(11));
                 }
                 if ((sint32)input <= (sint32)end)
                 {
@@ -1601,14 +1452,15 @@ uint32 G3Function800194C4(uint32 source, uint32 vertices, uint32 model, uint32 s
                     vertices += 8;
                     if (lighting_enabled != 0)
                     {
-                        uint32 normal = 0x80098838 + ((uint32)r_s16(input + 6) << 3);
-                        xport_gte_write_data(0, r_u32(normal));
-                        xport_gte_write_data(1, r_u32(normal + 4));
+                        uint32 normal_index = (uint32)r_s16(input + 6);
+                        uint32 normal = 0x80098838 + (normal_index << 3);
+                        xport_gte_write_data(0, normal_index < 244 ? ReadLe32((const uint8 *)g3_normal_vectors[normal_index]) : r_u32(normal));
+                        xport_gte_write_data(1, normal_index < 244 ? ReadLe32((const uint8 *)g3_normal_vectors[normal_index] + 4) : r_u32(normal + 4));
                         lighting += 12;
                         xport_gte_execute(0x486012);
-                        w_u32(lighting - 12, xport_gte_read_data(9));
-                        w_u32(lighting - 8, xport_gte_read_data(10));
-                        w_u32(lighting - 4, xport_gte_read_data(11));
+                        WriteLe32(lighting - 12, xport_gte_read_data(9));
+                        WriteLe32(lighting - 8, xport_gte_read_data(10));
+                        WriteLe32(lighting - 4, xport_gte_read_data(11));
                     }
                 }
             }
@@ -1624,26 +1476,21 @@ uint32 G3Function80063C6C(uint32 model, uint32 vertices, uint32 packets, uint32 
 {
     FUNCTION_MARKER(0x80063c6c, "SLUS_008.06");
     w_u32(0x1f800064, guest_stack);
-    uint32 game = r_u32(0x80097048);
-    uint32 table_bytes = r_u32(game + 0x28);
+    uint32 game = game_progress.game_root_address;
+    uint32 table_bytes = game_progress.ordering_bucket_count;
     uint32 limit = r_u32(packets + 8);
-    uint32 winding = r_u32(game);
-    uint32 palette_mode = r_u32(game + 0x14);
-    uint32 depth_shift = r_u32(game + 0x2c);
+    uint32 winding = game_progress.reverse_winding;
+    uint32 palette_mode = game_progress.palette_mode;
+    uint32 depth_shift = game_progress.depth_bucket_shift;
     table_bytes <<= 2;
     limit -= 0x30;
-    w_u32(0x1f800000, winding);
-    w_u32(0x1f80002c, palette_mode);
-    w_u32(0x1f800040, depth_shift);
-    w_u32(0x1f80003c, table_bytes);
-    w_u32(0x1f800068, limit);
     uint32 cursor = r_u32(packets + 4);
-    sint32 count = r_s16(model + 4);
-    uint32 source = r_u32(model + 8);
+    sint32 count = level_resources.Model(model).face_count;
+    uint32 source = level_resources.Model(model).vertices;
     uint32 palette = r_u32(model + 0x0c);
     if (count == 0)
         return cursor;
-    uint32 triangle = r_u32(model + 0x14);
+    uint32 triangle = level_resources.Model(model).faces;
     uint32 end = triangle + (uint32)count * 12;
     do
     {
@@ -1660,8 +1507,7 @@ uint32 G3Function80063C6C(uint32 model, uint32 vertices, uint32 packets, uint32 
             xport_gte_write_data(14, r_u32(projected[2]));
             uint32 third_uv = 0x1000200;
             xport_gte_execute(0x1400006);
-            uint32 remaining = cursor - r_u32(0x1f800068);
-            winding = r_u32(0x1f800000);
+            uint32 remaining = cursor - limit;
             if ((sint32)remaining >= 0)
                 return cursor;
             uint32 area = xport_gte_read_data(24);
@@ -1707,7 +1553,6 @@ uint32 G3Function80063C6C(uint32 model, uint32 vertices, uint32 packets, uint32 
                 depth_third = xport_gte_read_data(19);
                 if ((sint32)depth_first >= (sint32)depth_second)
                     depth_second = depth_first;
-                depth_shift = r_u32(0x1f800040);
                 if ((sint32)depth_second >= (sint32)depth_third)
                     depth_third = depth_second;
                 texture = r_u32(triangle + 8);
@@ -1718,12 +1563,11 @@ uint32 G3Function80063C6C(uint32 model, uint32 vertices, uint32 packets, uint32 
                 third_uv = r_u32(texture + 8);
                 bucket += (uint32)((sint32)third_uv >> 24) << 3;
             }
-            table_bytes = r_u32(0x1f80003c);
             if ((sint32)bucket < 0 || (sint32)bucket >= (sint32)table_bytes)
                 break;
             bool textured = (flags & 2) != 0;
             bool smooth = (flags & 1) != 0;
-            if (textured && smooth && r_u32(0x1f80002c) != 0)
+            if (textured && smooth && palette_mode != 0)
             {
                 uint32 indices_first = r_u32(triangle);
                 uint32 indices_second = r_u32(triangle + 4);
@@ -1760,21 +1604,26 @@ uint32 G3Function80063C6C(uint32 model, uint32 vertices, uint32 packets, uint32 
                     uint32 normal_first = (uint32)r_s16(source + ((packed_first & 0xffff) << 3) + 6);
                     uint32 normal_second = (uint32)r_s16(source + ((packed_first >> 16) << 3) + 6);
                     uint32 normal_third = (uint32)r_s16(source + ((packed_second & 0xffff) << 3) + 6);
+                    uint32 first_index = normal_first;
+                    uint32 second_index = normal_second;
+                    uint32 third_index = normal_third;
                     normal_first = 0x80098838 + (normal_first << 3);
                     normal_second = 0x80098838 + (normal_second << 3);
                     normal_third = 0x80098838 + (normal_third << 3);
-                    xport_gte_write_data(0, r_u32(normal_first));
-                    xport_gte_write_data(1, r_u32(normal_first + 4));
-                    xport_gte_write_data(2, r_u32(normal_second));
-                    xport_gte_write_data(3, r_u32(normal_second + 4));
-                    xport_gte_write_data(4, r_u32(normal_third));
-                    xport_gte_write_data(5, r_u32(normal_third + 4));
+                    xport_gte_write_data(0, first_index < 244 ? ReadLe32((const uint8 *)g3_normal_vectors[first_index]) : r_u32(normal_first));
+                    xport_gte_write_data(1, first_index < 244 ? ReadLe32((const uint8 *)g3_normal_vectors[first_index] + 4) : r_u32(normal_first + 4));
+                    xport_gte_write_data(2, second_index < 244 ? ReadLe32((const uint8 *)g3_normal_vectors[second_index]) : r_u32(normal_second));
+                    xport_gte_write_data(3, second_index < 244 ? ReadLe32((const uint8 *)g3_normal_vectors[second_index] + 4) : r_u32(normal_second + 4));
+                    xport_gte_write_data(4, third_index < 244 ? ReadLe32((const uint8 *)g3_normal_vectors[third_index]) : r_u32(normal_third));
+                    xport_gte_write_data(5, third_index < 244 ? ReadLe32((const uint8 *)g3_normal_vectors[third_index] + 4) : r_u32(normal_third + 4));
                 }
                 else
                 {
-                    uint32 normal = 0x80098838 + ((packed_second >> 13) & 0x7f8);
-                    xport_gte_write_data(0, r_u32(normal));
-                    xport_gte_write_data(1, r_u32(normal + 4));
+                    uint32 normal_offset = (packed_second >> 13) & 0x7f8;
+                    uint32 normal = 0x80098838 + normal_offset;
+                    uint32 normal_index = normal_offset >> 3;
+                    xport_gte_write_data(0, normal_index < 244 ? ReadLe32((const uint8 *)g3_normal_vectors[normal_index]) : r_u32(normal));
+                    xport_gte_write_data(1, normal_index < 244 ? ReadLe32((const uint8 *)g3_normal_vectors[normal_index] + 4) : r_u32(normal + 4));
                 }
                 xport_gte_write_data(6, textured ? r_u32(texture + 0x0c) : texture);
                 xport_gte_execute(smooth ? 0xf80416 : 0xe80413);
@@ -1802,7 +1651,7 @@ uint32 G3Function80063C6C(uint32 model, uint32 vertices, uint32 packets, uint32 
                 }
                 break;
             }
-            uint32 environment_enabled = r_u32(0x1f800060);
+            uint32 environment_enabled = game_progress.environment_mapping.enabled;
             bool environment = (flags & 0x10) != 0 && environment_enabled != 0;
             if (!environment || (flags & 0x20) != 0)
             {
@@ -1865,18 +1714,18 @@ uint32 G3Function80063C6C(uint32 model, uint32 vertices, uint32 packets, uint32 
             uint32 header = r_u32(link);
             w_u32(cursor, header | (smooth ? 0x09000000 : 0x07000000));
             w_u32(link, cursor & 0xffffff);
-            uint32 environment_source = r_u32(0x1f80005c);
-            uint32 offset_u = r_u32(0x1f800044);
-            uint32 scale_u = r_u32(0x1f80004c);
-            uint32 scale_v = r_u32(0x1f800050);
-            uint32 offset_v = r_u32(0x1f800048);
-            uint32 texture_word = r_u32(0x1f800054);
+            const uint8 *environment_source = game_progress.environment_mapping.normals;
+            uint32 offset_u = game_progress.environment_mapping.offset_u;
+            uint32 scale_u = game_progress.environment_mapping.scale_u;
+            uint32 scale_v = game_progress.environment_mapping.scale_v;
+            uint32 offset_v = game_progress.environment_mapping.offset_v;
+            uint32 texture_word = game_progress.environment_mapping.palette;
             for (uint32 vertex = 0; vertex < 3; ++vertex)
             {
                 uint32 relative = projected[vertex] - vertices;
-                uint32 coordinate = relative + (relative >> 1) + environment_source;
-                uint32 u = r_u32(coordinate);
-                uint32 v = r_u32(coordinate + 4);
+                const uint8 *coordinate = environment_source + relative + (relative >> 1);
+                uint32 u = ReadLe32(coordinate);
+                uint32 v = ReadLe32(coordinate + 4);
                 u = ((uint32)((sint32)(u * scale_u) >> 13) + offset_u) & 0xff;
                 v = ((uint32)((sint32)(v * scale_v) >> 13) + offset_v) & 0xff;
                 uint32 uv = u | (v << 8);
@@ -1886,7 +1735,7 @@ uint32 G3Function80063C6C(uint32 model, uint32 vertices, uint32 packets, uint32 
                 w_u32(cursor + uv_offset, uv);
                 if (vertex == 0)
                 {
-                    texture_word = r_u32(0x1f800058);
+                    texture_word = game_progress.environment_mapping.page;
                     if ((flags & 0xc0) != 0)
                     {
                         texture_word |= (((flags & 0xc0) >> 6) - 1) << 21;
@@ -1901,37 +1750,34 @@ uint32 G3Function80063C6C(uint32 model, uint32 vertices, uint32 packets, uint32 
     return cursor;
 }
 
-sint32 G3NativeSaveGame(uint32 state, uint32 guest_stack)
+sint32 G3NativeSaveGame(uint32 guest_stack)
 {
     uint32 frame = guest_stack - 0x100;
-    uint32 record = frame + 0x10;
-    uint32 payload = record + 4;
-    G3Function8006B58C(state, payload, frame);
-    uint32 checksum = G3CardChecksum80067C48(payload, 0xe0);
-    w_u16(record, 1);
-    w_u16(record + 2, checksum);
-    return G3NativeWriteSlot(state, record);
+    SaveRecord record;
+    record.payload.Capture(frame);
+    record.present = 1;
+    record.checksum = (uint16)record.Checksum();
+    uint32 selected = save_session.selected_slot;
+    SaveSlots slots;
+    return slots.Write(selected, record);
 }
 
-sint32 G3NativeLoadGame(uint32 state, uint32 guest_stack)
+sint32 G3NativeLoadGame(uint32 guest_stack)
 {
     uint32 frame = guest_stack - 0x100;
-    uint32 record = frame + 0x10;
-    sint32 status = G3NativeReadSlot(state, record);
+    SaveRecord record;
+    uint32 selected = save_session.selected_slot;
+    SaveSlots slots;
+    sint32 status = slots.Read(selected, record);
     if (status != 1)
         return status;
-    uint32 payload = record + 4;
-    uint32 checksum = G3CardChecksum80067C48(payload, 0xe0);
-    if ((checksum & 0xffff) != r_u16(record + 2) || r_u32(payload + 0xdc) != 0xabacabcd)
-        return -2;
-    return G3Function8006B3A0(state, payload, 0, frame) != 0 ? 1 : -2;
+    return record.payload.Restore(0, frame) != 0 ? 1 : -2;
 }
 
-uint32 G3NativeSaveResultPage(uint32 context, uint32 callback, uint32 incoming_third_glyph, uint32 guest_stack)
+uint32 G3NativeSaveResultPage(uint32 context, SaveMenuRowCallback callback, uint32 incoming_third_glyph, uint32 guest_stack)
 {
     uint32 frame = guest_stack - 0x80;
-    uint32 state = G3Function8006A600(context);
-    sint32 result = r_s32(state + 0x40);
+    sint32 result = (sint32)save_session.result;
     const char *message;
     if (result == 1)
         message = "Game saved";
@@ -1940,51 +1786,47 @@ uint32 G3NativeSaveResultPage(uint32 context, uint32 callback, uint32 incoming_t
     else if (result == -2)
         message = "Saved game is invalid";
     else
-        message = r_u32(state + 0xc) == 2 ? "Load failed" : "Save failed";
-    size_t bytes = strlen(message) + 1;
-    memcpy(psx_addr(frame + 0x10, bytes), message, bytes);
-    G3Function8006AAD4(context, frame + 0x10, incoming_third_glyph, frame);
-    uint32 text = G3Function80065D38(result == 1 ? 0x2c : 8);
-    uint32 value = G3Function80069A4C(context, 0, text, callback, frame);
-    return G3Function80069BC8(context, 0, 0, 1, value, frame);
+        message = save_session.mode == 2 ? "Load failed" : "Save failed";
+    G3Function8006AAD4(context, (const uint8 *)message, frame + 0x10, incoming_third_glyph, frame);
+    uint32 value = save_menu_layout.AddRow(context, 0, G3NativeText(result == 1 ? 0x2c : 8), callback, frame);
+    return save_menu_layout.Navigate(context, 0, 0, 1, value, frame);
 }
 
 void G3ResetMenuText(uint32 guest_stack)
 {
     w_u32(guest_stack, 0x800a0054);
     w_u32(guest_stack, 0x800a0054);
-    G3Function80023030(0x800a0054, 1, guest_stack + 4, 0, guest_stack - 0x18, 0);
+    G3Function80023030((const uint8 *)"$", 0x800a0054, 1, guest_stack + 4, 0, guest_stack - 0x18, 0);
 }
 
-uint32 G3Function80012DC0(uint32 game, uint32 guest_stack)
+void G3Function80012DC0(uint32 game, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x80012dc0, "SLUS_008.06");
-    uint32 player = r_u32(0x8009efc4);
+    uint32 player = player_lifecycle.object_address;
     uint32 frame = guest_stack - 0x38;
-    sint32 mode = r_s16(game + 0x6780);
+    sint32 mode = (sint32)(sint16)game_progress.session_mode;
     uint32 data = r_u32(player + 0x24);
     if (mode != 0)
         return player;
-    G3Function80035AD4(frame);
-    uint32 flags = r_u32(game + 0xe8);
-    player = r_u32(0x8009efc4);
-    w_u32(game + 0xe8, flags | 0x10);
+    voice_stream.Update(frame);
+    uint32 flags = game_progress.main_flags;
+    player = player_lifecycle.object_address;
+    game_progress.main_flags = flags | 0x10;
     flags = r_u32(player + 0x10);
     w_u32(player + 0x10, flags | 0x100);
     G3Function80012A28(frame);
     w_u32(frame + 0x10, frame + 0x24);
     G3Function800283E8(game, frame + 0x18, frame + 0x1c, frame + 0x20, frame);
-    if (r_u32(0x800a04f0) != 0 && (r_u32(game + 0x9c) & 0x4000) != 0)
+    if (game_progress.pause_menu_ready != 0 && (game_progress.raw_controls[0].pressed & 0x4000) != 0)
     {
-        uint32 state = r_u32(game + 0x67e8);
-        if (G3Function800689AC(state) == 0)
+        if (save_session.MenuActive() == 0)
         {
-            uint32 result = r_u32(game + 0x6834) | 0x200000;
-            w_u32(game + 0x6834, result);
+            uint32 result = game_progress.game_flags | 0x200000;
+            game_progress.game_flags = result;
             return result;
         }
     }
-    player = r_u32(0x8009efc4);
+    player = player_lifecycle.object_address;
     uint32 activity = r_u32(player + 0x154);
     bool menu = activity == 1;
     if (!menu && activity == 0x80000000)
@@ -1997,30 +1839,29 @@ uint32 G3Function80012DC0(uint32 game, uint32 guest_stack)
                 menu = G3DispatchStateEvent(callback, linked, game, 0x7f2, 0, frame) != 0;
         }
     }
-    if (menu && r_s32(0x800a058c) < 16)
+    if (menu && (sint32)game_progress.controller_missing_count < 16)
     {
         uint32 context = r_u32(game + 0x67e4);
         G3Function80069B48(context, 1, frame);
     }
     else
     {
-        G3Function80012D38(game, frame);
+        DrawPauseBackdrop(game);
         G3Function80021A74(0x21c);
-        uint32 text = G3Function80065D38(0x2e);
-        G3Function800234A0(text, 0x50, 0, 0, frame, 0);
+        G3Function800234A0(G3NativeText(0x2e), 0x50, 0, 0, frame, 0);
     }
-    uint32 value = r_u32(game + 0x6818);
-    w_u32(0x800a04f0, 1);
-    G3Function80047EE4(0, value);
-    value = (uint32)r_s16(game + 0x681c);
-    G3Function80047EE4(7, value);
-    value = r_u32(game + 0x6820);
-    G3Function80047EE4(1, value);
-    value = r_u32(game + 0x6828);
-    G3Function80047EE4(2, value);
-    value = r_u32(game + 0x6824);
-    G3Function80047EE4(4, value);
-    value = r_u32(game + 0x682c);
-    G3Function80047EE4(3, value);
-    return G3Function80012DA0(frame);
+    uint32 value = game_progress.lives;
+    game_progress.pause_menu_ready = 1;
+    game_progress.hud.Show(0, value);
+    value = (uint32)(sint32)(sint16)game_progress.health_current;
+    game_progress.hud.Show(7, value);
+    value = game_progress.level_item_count;
+    game_progress.hud.Show(1, value);
+    value = game_progress.item_count_b;
+    game_progress.hud.Show(2, value);
+    value = game_progress.item_count_a;
+    game_progress.hud.Show(4, value);
+    value = game_progress.item_count_c;
+    game_progress.hud.Show(3, value);
+    G3Function80012DA0(frame);
 }

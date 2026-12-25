@@ -2,9 +2,31 @@
 #include "psx.h"
 #include "psx_spu.h"
 #include "game_functions.h"
+#include "script_suspension.h"
+#include "controller_input.h"
+#include "voice_stream.h"
+#include "archive_directory.h"
+#include "level_code_registry.h"
+#include "archive_queue.h"
 #include <stdio.h>
 #include <string.h>
 #include <limits.h>
+
+#include "game_text_strings.inc"
+
+const uint8 *G3NativeText(uint32 token)
+{
+    if (token >= sizeof(g3_native_texts) / sizeof(g3_native_texts[0]))
+        return 0;
+    return (const uint8 *)g3_native_texts[token];
+}
+
+uint32 G3OriginalTextAddress(uint32 token)
+{
+    if (token >= sizeof(g3_original_text_addresses) / sizeof(g3_original_text_addresses[0]))
+        return 0;
+    return g3_original_text_addresses[token];
+}
 
 uint32 G3ClearBss80019440(void)
 {
@@ -16,65 +38,17 @@ uint32 G3ClearBss80019440(void)
         w_u32(address, 0);
         address += 4;
     } while (address < 0x800b339c);
+    const G3ObjectLinks empty_links = {{0, 0}, true, 0, 0};
+    player_lifecycle.default_links = empty_links;
+    game_progress.Initialize();
+    script_suspension.ClearVariables();
+    script_suspension.ClearAuxiliaryVariables();
+    script_suspension.ClearThresholdSlots();
+    script_suspension.ClearTextSlots();
+    script_suspension.ClearTimedSlots();
+    controller_vibration.ClearDeviceState();
+    collision_state.ResetContacts();
     return address;
-}
-
-sint32 G3MemPackInit80048130(void)
-{
-    FUNCTION_MARKER(0x80048130, "SLUS_008.06");
-    G3LevelCodeRegistryReset();
-    uint32 free_bytes = 0x801fc000 - 0x800b339c;
-
-    w_u32(0x800a2958, 0x800b339c);
-    w_u32(0x800a295c, free_bytes);
-    w_u32(0x800a2960, 0);
-    w_u32(0x800a2964, 0x800b339c);
-    w_u32(0x800a2968, free_bytes);
-    {
-#ifndef NDEBUG
-        return printf("MemPack init: %d free bytes\n", (sint32)free_bytes);
-#else
-        return 33;
-#endif
-    }
-}
-
-uint32 G3ConsolePut80094E58(uint32 character)
-{
-    uint32 count;
-    uint32 column;
-
-    FUNCTION_MARKER(0x80094e58, "SLUS_008.06");
-    if ((character & 0xff) == 9)
-    {
-        do
-        {
-            G3ConsolePut80094E58(32);
-            column = r_u32(0x8009cba0) & 7;
-        } while (column != 0);
-        return column;
-    }
-    if ((character & 0xff) == 10)
-    {
-        G3ConsolePut80094E58(13);
-        w_u32(0x8009cba0, 0);
-    }
-    else if ((r_u8(0x8009a48d + (character & 0xff)) & 0x97) != 0)
-    {
-        column = r_u32(0x8009cba0);
-        w_u32(0x8009cba0, column + 1);
-    }
-    count = r_u32(0x8009cba4);
-    if ((sint32)count >= 32)
-    {
-        writePSX(1, psx_addr(0x800b3324, count), count);
-        w_u32(0x8009cba4, 0);
-    }
-    count = r_u32(0x8009cba4);
-    w_u8(0x800b3324 + count, character);
-    count += 1;
-    w_u32(0x8009cba4, count);
-    return count;
 }
 
 void G3ConsoleFlush80094F54(void)
@@ -90,41 +64,34 @@ void G3ConsoleFlush80094F54(void)
     }
 }
 
-uint32 G3CdClearPending80064DE8(void)
-{
-    FUNCTION_MARKER(0x80064de8, "SLUS_008.06");
-    uint32 pending = r_u32(0x800ad170);
-    if (pending != 0)
-        w_u32(0x800ad170, 0);
-    return pending;
-}
 
-uint32 G3InitializeState8002DA58(uint32 state)
+
+uint32 G3InitializeState8002DA58(G3MainState *state)
 {
     FUNCTION_MARKER(0x8002da58, "SLUS_008.06");
-    w_u32(state, 1);
-    w_u32(state + 4, 0);
-    w_u32(state + 8, 0xffffffff);
-    w_u32(state + 0x10, 0);
-    w_u32(state + 0x0c, 0);
-    w_u32(state + 0x18, 0);
+    state->current = 1;
+    state->previous = 0;
+    state->choice = 0xffffffff;
+    state->pending = 0;
+    state->previous_choice = 0;
+    state->exit_requested = 0;
     return 0xffffffff;
 }
 
-uint32 G3InitializeLevel8002DA7C(uint32 configuration, uint32 game, uint32 guest_stack)
+uint32 G3InitializeLevel8002DA7C(uint32 game, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x8002da7c, "SLUS_008.06");
     /* The original overwrites A0 before its first use */
     uint32 frame = guest_stack - 0x18;
-    uint32 flags = r_u32(game + 0xe8);
-    w_u32(game + 0xe8, flags | 0x40000);
-    uint32 level = G3LoadLevel80027348(0x800100e8, 0x800100ec, game, frame);
-    w_u16(game + 0x68b4, level);
-    w_u8(game + 0x68fb, 1);
-    w_u8(game + 0x68e3, 1);
-    w_u32(game + 0x68f0, 0xffffffff);
-    flags = r_u32(game + 0xe8) | 0x80000;
-    w_u32(game + 0xe8, flags);
+    uint32 flags = game_progress.main_flags;
+    game_progress.main_flags = flags | 0x40000;
+    uint32 level = G3LoadLevel80027348((const uint8 *)"fly", (const uint8 *)"fly77", game, frame);
+    game_progress.current_level = (uint16)(level);
+    game_progress.level_start_flag = (uint8)(1);
+    game_progress.script_level_values[5] = (game_progress.script_level_values[5] & 0x00ffffffu) | 0x01000000u;
+    game_progress.level_entry_state = 0xffffffff;
+    flags = game_progress.main_flags | 0x80000;
+    game_progress.main_flags = flags;
     return flags;
 }
 
@@ -134,406 +101,64 @@ uint32 G3EventCallback8002EBE0(void)
     return 0;
 }
 
-uint32 G3MemPackPush8004829C(void)
-{
-    FUNCTION_MARKER(0x8004829c, "SLUS_008.06");
-    uint32 depth = r_u32(0x800a2960);
-    if ((sint32)depth >= 32)
-        return 0;
-    uint32 value = r_u32(0x800a2964 + (depth << 3));
-    w_u32(0x800a2964 + ((depth + 1) << 3), value);
-    depth = r_u32(0x800a2960);
-    value = r_u32(0x800a2968 + (depth << 3));
-    w_u32(0x800a2968 + ((depth + 1) << 3), value);
-    depth = r_u32(0x800a2960) + 1;
-    w_u32(0x800a2960, depth);
-    return depth;
-}
-
-uint32 G3MemPackPop80048320(void)
-{
-    FUNCTION_MARKER(0x80048320, "SLUS_008.06");
-    uint32 depth = r_u32(0x800a2960);
-    uint32 result = depth - 1;
-    if (depth != 0)
-    {
-        w_u32(0x800a2960, result);
-        G3LevelCodePop(depth);
-    }
-    return result;
-}
-
-uint32 G3MemPackAllocate80048190(uint32 bytes)
-{
-    FUNCTION_MARKER(0x80048190, "SLUS_008.06");
-    /* SRA by two followed by SLL by two clears the low two bits */
-    uint32 rounded = (bytes + 3) & 0xfffffffc;
-    uint32 depth = r_u32(0x800a2960);
-    uint32 allocation = r_u32(0x800a2964 + (depth << 3));
-    w_u32(0x800a2964 + (depth << 3), allocation + rounded);
-    depth = r_u32(0x800a2960);
-    uint32 remaining = r_u32(0x800a2968 + (depth << 3));
-    w_u32(0x800a2968 + (depth << 3), remaining - rounded);
-    depth = r_u32(0x800a2960);
-    remaining = r_u32(0x800a2968 + (depth << 3));
-    if ((sint32)remaining < 0)
-        {
-#ifndef NDEBUG
-        printf("ERROR: MemPack - out of memory by %d bytes\n", (sint32)(0 - remaining));
-#endif
-        }
-    w_u32(0x800a2a64, rounded);
-    G3LevelCodeInvalidateSpan(allocation, rounded);
-    return allocation;
-}
-
 uint32 G3Main8002EBE8(uint32 guest_stack)
 {
     FUNCTION_MARKER(0x8002ebe8, "SLUS_008.06");
     uint32 frame = guest_stack - 0x38;
-    G3InitializeStatics8008AED8();
-    uint32 first = r_u32(0x800101ac);
-    uint32 second = r_u32(0x800101b0);
-    uint32 third = r_u32(0x800101b4);
-    w_u32(frame + 0x10, first);
-    w_u32(frame + 0x14, second);
-    w_u32(frame + 0x18, third);
-    first = r_u32(0x800101b8);
-    second = r_u32(0x800101bc);
-    uint32 terminator = r_u8(0x800101c0);
-    w_u32(frame + 0x1c, first);
-    w_u32(frame + 0x20, second);
-    w_u8(frame + 0x24, terminator);
     G3ClearBss80019440();
-    w_u8(0x8009704c, 0);
     sint32 event = OpenEvent(0xf0000010, 0x1000, 0x1000, G3NativeMainEvent);
     EnableEvent(event);
-    G3MemPackInit80048130();
-    G3BigfileInitialize80064900(0x800101c4, frame);
-    w_u16(0x800aa66a, 0xff);
-    w_u16(0x800aa668, 0xff);
-    w_u32(0x800a3e9c, 0);
+    game_progress.mempack.Init();
+    G3BigfileInitialize80064900("\\BIGFILE.DAT;1");
+    game_progress.previous_level = 0xff;
+    game_progress.current_level = 0xff;
+    game_progress.main_flags = 0;
     w_u32(0x800a3dfc, 0);
-    w_u32(0x800a3e08, 0);
-    w_u32(0x800a3e0c, 0);
-    w_u32(0x800aa5cc, 5);
-    G3InitializeLevel8002DA7C(frame + 0x10, 0x800a3db4, frame);
+    game_progress.display_buffer = 0;
+    game_progress.render_buffer = 0;
+    game_progress.lives = 5;
+    G3InitializeLevel8002DA7C(0x800a3db4, frame);
     w_u32(0x800aa594, 0);
-    G3InitializeState8002DA58(0x800aa7b0);
+    G3InitializeState8002DA58(&game_progress.main_state);
     uint32 exiting;
     do
     {
-        uint32 state = r_u32(0x800aa7b0);
-        uint32 handler = r_u32(0x80097714 + (state << 3));
-        G3DispatchMainState(handler, 0x800aa7b0, frame);
-        exiting = r_u32(0x800aa7c8);
-        w_u32(0x800aa7b4, state);
+        uint32 state = game_progress.main_state.current;
+        uint32 handler_address = 0x80097714 + (state << 3);
+        if (handler_address >= 0x80097714 && handler_address <= 0x80097754 && ((handler_address - 0x80097714) & 7) == 0)
+            main_state_targets.Invoke((handler_address - 0x80097714) >> 3, &game_progress.main_state, frame);
+        else
+        {
+            uint32 handler = script_suspension.ReadVariable((handler_address - 0x800a0760) >> 2);
+            G3DispatchMainState(handler, &game_progress.main_state, frame);
+        }
+        exiting = game_progress.main_state.exit_requested;
+        game_progress.main_state.previous = state;
     } while (exiting == 0);
     G3Shutdown8002EDC0(frame);
     return 0;
 }
 
-static char g3_bigfile_path[260];
-
-static bool G3ReadBigfileRequest(uint32 request)
-{
-    uint64 offset = (uint64)r_u32(request + 0x0c) * 0x800;
-    uint64 bytes = (uint64)r_u32(request + 0x10) * 0x800;
-    if (g3_bigfile_path[0] == 0 || offset > LONG_MAX || bytes > 0xffffffff)
-    {
-        {
-#ifndef NDEBUG
-        fprintf(stderr, "BIGFILE read has an invalid path or range\n");
-#endif
-        }
-        return false;
-    }
-    FILE *file = xport_fopen(g3_bigfile_path, "rb");
-    if (file == 0)
-    {
-        {
-#ifndef NDEBUG
-        fprintf(stderr, "BIGFILE open failed: %s\n", g3_bigfile_path);
-#endif
-        }
-        return false;
-    }
-    long length = -1;
-    bool valid = fseek(file, 0, SEEK_END) == 0;
-    if (valid)
-        length = ftell(file);
-    valid = valid && length >= 0 && offset <= (uint64)length && bytes <= (uint64)length - offset;
-    if (valid)
-        valid = fseek(file, (long)offset, SEEK_SET) == 0;
-    size_t received = 0;
-    if (valid && bytes != 0)
-    {
-        uint32 buffer = r_u32(request + 4);
-        received = xport_fread(psx_addr(buffer, (size_t)bytes), 1, (size_t)bytes, file);
-        valid = received == (size_t)bytes;
-#if !defined(XPORT_XCRT)
-        valid = valid && ferror(file) == 0;
-#endif
-    }
-    if (fclose(file) != 0)
-        valid = false;
-    if (!valid)
-        {
-#ifndef NDEBUG
-        fprintf(stderr, "BIGFILE seek/range/read failed: %s, sector %u, sectors %u, received %u\n", g3_bigfile_path, r_u32(request + 0x0c), r_u32(request + 0x10), (uint32)received);
-#endif
-        }
-    return valid;
-}
-
-uint32 G3QueueRead800652C8(uint32 sector_offset, uint32 input, uint32 output, uint32 sectors, uint32 option_1c, uint32 option_18, uint32 option_20)
-{
-    FUNCTION_MARKER(0x800652c8, "SLUS_008.06");
-    uint32 index = r_u32(0x800ad16c);
-    uint32 request = 0x800ad0d4 + ((index << 3) + index) * 4;
-    while (r_u32(request + 0x14) != 0)
-        G3CdPump80064F44();
-    // CdlLOC bytes are unused by the native file boundary
-    w_u32(request, 0);
-    w_u32(request + 0x10, sectors);
-    w_u32(request + 4, input);
-    w_u32(request + 8, output);
-    w_u32(request + 0x0c, sector_offset);
-    w_u32(request + 0x14, 1);
-    w_u32(request + 0x1c, option_1c);
-    w_u32(request + 0x18, option_18);
-    w_u32(request + 0x20, option_20);
-    index = r_u32(0x800ad16c);
-    w_u32(0x800ad16c, (index + 1) & 3);
-    G3CdPump80064F44();
-    return index;
-}
-
-uint32 G3BigfileInitialize80064900(uint32 filename, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x80064900, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x50;
-    g3_bigfile_path[0] = 0;
-    char path[260] = "DATA/";
-    uint32 input = r_u8(filename) == '\\' ? 1 : 0;
-    uint32 output = 5;
-    for (;; ++input)
-    {
-        uint32 value = r_u8(filename + input);
-        if (value == 0 || value == ';')
-            break;
-        if (output + 1 >= sizeof(path))
-            {
-#ifndef NDEBUG
-        return (uint32)printf("BIGFILE path is too long\n");
-#else
-        return 25;
-#endif
-    }
-        path[output++] = value == '\\' ? '/' : (char)value;
-    }
-    path[output] = 0;
-    size_t file_bytes = 0;
-    if (!xport_file_size(path, &file_bytes))
-        {
-#ifndef NDEBUG
-        return (uint32)printf("CD ERROR: bigfile '%s' not found\n", path);
-#else
-        return (uint32)strlen(path) + 31;
-#endif
-    }
-    if (file_bytes < 0x2000)
-        {
-#ifndef NDEBUG
-        return (uint32)printf("BIGFILE directory is truncated: %s\n", path);
-#else
-        return (uint32)strlen(path) + 33;
-#endif
-    }
-    memcpy(g3_bigfile_path, path, output + 1);
-    w_u32(0x800ad174, 0);
-    w_u32(0x800ad170, 0);
-    // Archive offsets are relative to the extracted file
-    w_u32(0x800ad1ac, 0);
-    uint32 request = 0x800ad0d4;
-    for (uint32 index = 0; index < 4; ++index)
-    {
-        w_u32(request + 0x14, 0);
-        request += 0x24;
-    }
-    w_u32(0x800ad164, 0x800ad0d4);
-    w_u32(0x800ad168, 0);
-    w_u32(0x800ad16c, 0);
-    G3MemPackPush8004829C();
-    uint32 buffer = G3MemPackAllocate80048190(0x2000);
-    w_u32(frame + 0x10, 0);
-    w_u32(frame + 0x14, 0);
-    w_u32(frame + 0x18, 0);
-    uint32 queued = G3QueueRead800652C8(0, buffer, buffer, 4, 0, 0, 0);
-    request = 0x800ad0d4 + ((queued << 3) + queued) * 4;
-    while (r_u32(request + 0x14) != 0)
-        G3CdPump80064F44();
-    G3MemPackPop80048320();
-    uint32 entries = r_u32(buffer);
-    if (entries > (0x2000 - 4) / 24)
-        {
-#ifndef NDEBUG
-        return (uint32)printf("BIGFILE directory count exceeds its read buffer\n");
-#else
-        return 48;
-#endif
-    }
-    uint32 bytes = ((entries << 1) + entries) << 3;
-    w_u32(0x800ad1a8, entries);
-    return memmovePSX(0x800ad1b0, buffer + 4, (sint32)bytes);
-}
 
 
 
-uint32 G3CdChecksum80064EA8(uint32 request, uint32 sectors)
-{
-    FUNCTION_MARKER(0x80064ea8, "SLUS_008.06");
-    uint32 mode = r_u32(request + 0x1c);
-    uint32 count;
-    uint32 stride;
-    if (mode == 1)
-    {
-        count = sectors << 9;
-        stride = 4;
-    }
-    else if (mode == 2)
-    {
-        count = sectors;
-        stride = 0x800;
-    }
-    else
-        return 2;
-    if ((sint32)count <= 0)
-        return 2;
-    uint32 index = 0;
-    do
-    {
-        ++index;
-        uint32 cursor = r_u32(0x800ad1a4);
-        uint32 sum = r_u32(0x800ad1a0);
-        uint32 word = r_u32(cursor);
-        w_u32(0x800ad1a4, cursor + stride);
-        w_u32(0x800ad1a0, sum + word);
-    } while ((sint32)index < (sint32)count);
-    return 0;
-}
 
-uint32 G3CdPump80064F44(void)
-{
-    FUNCTION_MARKER(0x80064f44, "SLUS_008.06");
-    uint32 request = r_u32(0x800ad164);
-    if (r_u32(request + 0x14) == 3)
-    {
-        uint32 total = r_u32(request + 0x10);
-        if (r_u32(0x800ad180) != total)
-            return 0;
-        uint32 sectors = r_u32(0x800ad17c);
-        if (sectors != 0)
-        {
-            uint32 cursor = r_u32(0x800ad178);
-            w_u32(0x800ad17c, 0);
-            w_u32(0x800ad178, cursor + (sectors << 11));
-            if (r_u32(request + 0x1c) != 0)
-                G3CdChecksum80064EA8(request, sectors);
-            if (r_u32(request + 0x20) != 0)
-            {
-                uint32 pending = r_u32(0x800ad198);
-                uint32 limit = r_u32(0x800ad19c);
-                uint32 bytes = (sectors << 11) + pending;
-                if ((sint32)limit < (sint32)bytes)
-                    bytes = limit;
-                uint32 residue = G3UnpackStream80065554(bytes, 4);
-                limit = r_u32(0x800ad19c);
-                w_u32(0x800ad198, residue);
-                w_u32(0x800ad19c, limit + residue - bytes);
-            }
-        }
-        uint32 pending = r_u32(0x800ad198);
-        if (pending != 0)
-            w_u32(0x800ad198, G3UnpackStream80065554(pending, 1));
-        bool checksum_ok = true;
-        if (r_u32(request + 0x1c) != 0)
-        {
-            uint32 sum = r_u32(0x800ad1a0);
-            checksum_ok = sum == r_u32(request + 0x18);
-        }
-        if (checksum_ok)
-        {
-            w_u32(request + 0x14, 0);
-            uint32 index = r_u32(0x800ad168);
-            w_u32(0x800ad174, 0);
-            index = (index + 1) & 3;
-            request = 0x800ad0d4 + ((index << 3) + index) * 4;
-            w_u32(0x800ad168, index);
-            w_u32(0x800ad164, request);
-        }
-        else
-        {
-            {
-#ifndef NDEBUG
-            printf("CD ERROR: checksum error\n");
-#endif
-            }
-            w_u32(request + 0x14, 4);
-        }
-    }
-    else if (r_u32(request + 0x14) == 1)
-    {
-        w_u32(request + 0x14, 3);
-        w_u32(0x800ad180, 0);
-        uint32 sectors = r_u32(request + 0x10);
-        uint32 buffer = r_u32(request + 4);
-        w_u32(0x800ad174, sectors == 0 ? 0 : buffer + (sectors << 11) - 4);
-        if (r_u32(request + 0x20) != 0)
-        {
-            buffer = r_u32(request + 4);
-            w_u32(0x800ad188, buffer);
-            uint32 output = r_u32(request + 8);
-            w_u32(0x800ad190, 0);
-            w_u32(0x800ad198, 0);
-            w_u32(0x800ad18c, output);
-            uint32 bytes = r_u32(request + 0x20);
-            w_u32(0x800ad19c, bytes);
-        }
-        w_u32(0x800ad1a0, 0);
-        buffer = r_u32(request + 4);
-        w_u32(0x800ad1a4, buffer);
-        sectors = r_u32(request + 0x10);
-        w_u32(0x800ad17c, sectors);
-        w_u32(0x800ad170, 1);
-        w_u32(0x800ad178, buffer + 0x7fc);
-        G3CdClearPending80064DE8();
-        // Publish received sectors only after the complete file range arrives
-        if (G3ReadBigfileRequest(request))
-            w_u32(0x800ad180, r_u32(request + 0x10));
-        else
-            w_u32(request + 0x14, 4);
-    }
-    if (r_u32(request + 0x14) == 4)
-    {
-        {
-#ifndef NDEBUG
-        printf("CD ERROR: seek/read/checksum error\n");
-#endif
-        }
-        w_u32(request + 0x14, 1);
-        return 1;
-    }
-    return r_u32(request + 0x14) == 3 ? 0 : 0x800b0000;
-}
 
-uint32 G3ElapsedMicroseconds8003A3E4(uint32 timestamp)
+
+
+
+
+
+
+
+
+uint32 G3GameClock::ElapsedMicroseconds(uint32 timestamp)
 {
     FUNCTION_MARKER(0x8003a3e4, "SLUS_008.06");
-    if (r_u32(0x8009db68) == 0)
+    if (this->initialized == 0)
         return 0;
     uint32 low = G3ReadRootCounter800895D4(0xf2000000) & 0xffff;
-    uint32 high = r_u32(0x80096b74) & 0xffff;
+    uint32 high = this->high & 0xffff;
     uint32 old_high = timestamp >> 16;
     uint32 high_delta;
     if (high < old_high)
@@ -558,270 +183,82 @@ uint32 G3ElapsedMicroseconds8003A3E4(uint32 timestamp)
     return (uint32)(product >> 38);
 }
 
-uint32 G3UnpackStream80065554(uint32 bytes, uint32 margin)
-{
-    FUNCTION_MARKER(0x80065554, "SLUS_008.06");
-    uint32 input = r_u32(0x800ad188);
-    uint32 output = r_u32(0x800ad18c);
-    uint32 bits = r_u32(0x800ad190);
-    uint32 flags = r_u32(0x800ad194);
-    uint32 end = input + bytes;
-    uint32 limit = end - margin;
-    if (limit >= input)
-    {
-        do
-        {
-            if (bits == 0)
-            {
-                uint32 low = r_u8(input);
-                ++input;
-                uint32 high = r_u8(input);
-                ++input;
-                bits = 16;
-                flags = low | (high << 8);
-            }
-            if ((flags & 1) != 0)
-            {
-                uint32 header = r_u8(input);
-                ++input;
-                uint32 low_offset = r_u8(input);
-                ++input;
-                uint32 distance = ((header & 0xf0) << 4) + low_offset;
-                uint32 source = output - distance;
-                uint32 copies = (header & 0x0f) + 1;
-                do
-                {
-                    uint32 value = r_u8(source);
-                    ++source;
-                    w_u8(output, value);
-                    ++output;
-                    --copies;
-                } while (copies != 0);
-            }
-            else
-            {
-                uint32 value = r_u8(input);
-                ++input;
-                w_u8(output, value);
-                ++output;
-            }
-            flags >>= 1;
-            --bits;
-        } while (limit >= input);
-    }
-    uint32 residue = end - input;
-    w_u32(0x800ad188, input);
-    w_u32(0x800ad18c, output);
-    w_u32(0x800ad190, bits);
-    w_u32(0x800ad194, flags);
-    if ((sint32)residue < 0)
-        return 0;
-    return residue;
-}
 
-void G3SetRandomState80027F9C(uint32 state)
-{
-    FUNCTION_MARKER(0x80027f9c, "SLUS_008.06");
-    w_u32(0x8009d824, state);
-}
 
-uint32 G3PresentDisplay8002DAEC(void)
-{
-    FUNCTION_MARKER(0x8002daec, "SLUS_008.06");
-    uint32 game = r_u32(0x80097048);
-    uint32 index = r_u32(game + 0x54);
-    uint32 offset = ((((index << 1) + index) << 3) - index) << 2;
-    G3PutDrawEnv80086850(0x800a3cd4 + offset);
-    G3DrawPrimitive80086784(0x800a3da4);
-    (uint32)DrawSync(0);
-    game = r_u32(0x80097048);
-    index = r_u32(game + 0x54);
-    offset = ((index << 2) + index) << 2;
-    G3PutDispEnv80086910(0x800a3cac + offset);
-    return G3SetDisplayMask80086314(1);
-}
 
-uint32 G3InitializeDisplay8002DB7C(uint32 width, uint32 height)
-{
-    FUNCTION_MARKER(0x8002db7c, "SLUS_008.06");
-    ResetGraph(0);
-    SetGraphDebug(0);
-    SetDefDrawEnv((DRAWENV *)psx_addr(0x800a3cd4, 28), 0, 0, (sint32)width, (sint32)height);
-    SetDefDispEnv((DISPENV *)psx_addr(0x800a3cac, 20), 0, 0, (sint32)width, (sint32)height);
-    SetDefDrawEnv((DRAWENV *)psx_addr(0x800a3d30, 28), 0, 0x100, (sint32)width, (sint32)height);
-    SetDefDispEnv((DISPENV *)psx_addr(0x800a3cc0, 20), 0, 0x100, (sint32)width, (sint32)height);
-    w_u8(0x800a3d46, 1);
-    w_u8(0x800a3cea, 1);
-    w_u8(0x800a3d47, 1);
-    w_u8(0x800a3ceb, 1);
-    w_u8(0x800a3d48, 0);
-    w_u8(0x800a3cec, 0);
-    w_u8(0x800a3d97, 3);
-    w_u8(0x800a3d9b, 2);
-    w_u16(0x800a3d9c, 0);
-    w_u16(0x800a3d9e, 0);
-    w_u16(0x800a3da0, 0x200);
-    w_u16(0x800a3da2, 0xf0);
-    w_u8(0x800a3d98, 0);
-    w_u8(0x800a3d99, 0);
-    w_u8(0x800a3d9a, 0);
-    w_u8(0x800a3da7, 3);
-    w_u8(0x800a3dab, 0x60);
-    w_u16(0x800a3dac, 0);
-    w_u16(0x800a3dae, 0);
-    w_u16(0x800a3db0, 0x200);
-    w_u16(0x800a3db2, 0xf0);
-    w_u8(0x800a3da8, 0);
-    w_u8(0x800a3da9, 0);
-    w_u8(0x800a3daa, 0);
-    return G3PresentDisplay8002DAEC();
-}
-
-uint32 G3StateStartup8002E220(uint32 state, uint32 guest_stack)
+uint32 G3StateStartup8002E220(G3MainState *state, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x8002e220, "SLUS_008.06");
     uint32 frame = guest_stack - 0x38;
-    for (uint32 group = 0; group < 2; ++group)
-    {
-        uint32 words[3];
-        uint32 first_word = group == 0 ? 0 : 3;
-        uint32 count = group == 0 ? 3 : 2;
-        for (uint32 index = 0; index < count; ++index)
-        {
-            uint32 source = 0x80010104 + (first_word + index) * 4;
-            uint32 upper = r_u32((source + 3) & ~uint32(3));
-            uint32 lower = r_u32(source & ~uint32(3));
-            uint32 shift = (source & 3) << 3;
-            words[index] = shift == 0 ? lower : (upper << (32 - shift)) | (lower >> shift);
-        }
-        uint32 tail = 0;
-        if (group != 0)
-            tail = (uint32)(sint32)r_s8(0x80010118);
-        for (uint32 index = 0; index < count; ++index)
-        {
-            uint32 destination = frame + 0x10 + (first_word + index) * 4;
-            uint32 high_address = destination + 3;
-            uint32 high_byte = high_address & 3;
-            uint32 preserve = high_byte == 3 ? 0 : uint32(0xffffffff) << ((high_byte + 1) << 3);
-            uint32 previous = r_u32(high_address & ~uint32(3));
-            w_u32(high_address & ~uint32(3), (previous & preserve) | (words[index] >> ((3 - high_byte) << 3)));
-            uint32 low_byte = destination & 3;
-            preserve = low_byte == 0 ? 0 : uint32(0xffffffff) >> ((4 - low_byte) << 3);
-            previous = r_u32(destination & ~uint32(3));
-            w_u32(destination & ~uint32(3), (previous & preserve) | (words[index] << (low_byte << 3)));
-        }
-        if (group != 0)
-            w_u8(frame + 0x24, tail);
-    }
-    uint32 first = (uint32)(sint32)r_s8(0x80010119);
-    uint32 second = (uint32)(sint32)r_s8(0x8001011a);
-    w_u8(frame + 0x25, first);
-    w_u8(frame + 0x26, second);
-    G3InitializeDisplay8002DB7C(0x200, 0xf0);
+    game_progress.frame_buffers.InitializeDisplay(0x200, 0xf0);
     InitGeom();
     SetGeomOffset(0x100, 0x78);
     SetGeomScreen(0x140);
-    G3InitializeClock8002DCC4();
-    G3Function80020A04();
-    uint32 object = G3LoadObject8002C760(frame + 0x10, frame);
-    uint32 owner = r_u32(0x8009efc4);
+    game_progress.clock.Start();
+    game_text_state.Initialize();
+    uint32 object = G3LoadObjectByNativeName((const uint8 *)"\\g3\\object\\gex\\gex.drm", frame).address;
+    uint32 owner = player_lifecycle.object_address;
     w_u32(owner + 0x1c, object);
     VSyncCallback(G3VBlankCallback);
     DrawSyncCallback(G3DrawCompleteCallback);
     G3Function80028498();
-    uint32 game = r_u32(0x80097048);
-    if ((r_u32(game + 0x69b8) & 0x1000) == 0)
+    uint32 game = game_progress.game_root_address;
+    if ((game_progress.system_flags & 0x1000) == 0)
     {
-        G3Function8003EB30(frame);
-        G3Function80035348();
+        audio_state.StartGameAudio();
+        voice_stream.InitializePlayback();
     }
-    game = r_u32(0x80097048);
+    game = game_progress.game_root_address;
     G3Function8002E15C(game);
-    G3SetRandomState80027F9C(0);
-    w_u32(state + 8, 0);
-    w_u32(state, 6);
+    game_random.Seed(0);
+    state->choice = 0;
+    state->current = 6;
     return 6;
 }
 
-uint32 G3InitializeClock8002DCC4(void)
+uint32 G3GameClock::Start()
 {
     FUNCTION_MARKER(0x8002dcc4, "SLUS_008.06");
     G3EnterCritical8008A05C();
     sint32 event = OpenEvent(0xf2000000, 2, 0x1000, G3NativeClockEvent);
-    w_u32(0x800a3d90, (uint32)event);
+    this->event = (uint32)event;
     EnableEvent(event);
     G3SetRootCounter80089538(0xf2000000, 0xffff, 0x1001);
     G3StartRootCounter8008960C(0xf2000000);
     G3ExitCritical8008A03C();
-    w_u32(0x8009db68, 1);
+    this->initialized = 1;
     return 1;
 }
 
-uint32 G3OnVSync8002DD34(void)
-{
-    FUNCTION_MARKER(0x8002dd34, "SLUS_008.06");
-    uint32 game = r_u32(0x80097048);
-    uint32 frames = r_u32(game + 0x150);
-    w_u32(game + 0x150, frames + 1);
-    uint32 ticks = r_u32(game + 0x154);
-    uint32 environment = r_u32(game + 0x13c);
-    uint32 result = ticks + 1;
-    w_u32(game + 0x154, result);
-    if (environment != 0)
-    {
-        frames = r_u32(game + 0x150);
-        result = frames < 2;
-        if (result == 0)
-        {
-            G3PutDispEnv80086910(environment);
-            game = r_u32(0x80097048);
-            w_u32(game + 0x13c, 0);
-            w_u32(game + 0x150, 0);
-            result = game;
-        }
-    }
-    return result;
-}
 
-uint32 G3OnDrawComplete8002DDA8(void)
-{
-    FUNCTION_MARKER(0x8002dda8, "SLUS_008.06");
-    uint32 game = r_u32(0x80097048);
-    uint32 destination = r_u32(game + 0x140);
-    if (destination == 0)
-        return 0;
-    uint32 timestamp = r_u32(game + 0x144);
-    uint32 elapsed = G3ElapsedDrawTime8003A2F8(timestamp);
-    game = r_u32(0x80097048);
-    destination = r_u32(game + 0x140);
-    w_u32(destination, elapsed);
-    game = r_u32(0x80097048);
-    uint32 index = r_u32(game + 0x54);
-    w_u32(game + 0x140, 0);
-    uint32 offset = ((index << 2) + index) << 2;
-    uint32 base = r_u32(game + 0x148);
-    w_u32(game + 0x13c, base + offset);
-    return offset;
-}
 
-void G3OnRootCounter8001947C(void)
+void G3GameClock::OnCounter()
 {
     FUNCTION_MARKER(0x8001947c, "SLUS_008.06");
-    uint32 high = r_u32(0x80096b74);
+    uint32 high = this->high;
     if (high == 0x7fffffff)
     {
         xport_mips_overflow_exception(0x80019498);
         return;
     }
-    w_u32(0x80096b74, (high + 1) & 0xffff);
+    this->high = (high + 1) & 0xffff;
 }
 
-uint32 G3ElapsedDrawTime8003A2F8(uint32 timestamp)
+void G3GameClock::Stop()
+{
+    G3StopRootCounter8008963C(0xf2000000);
+    uint32 handle = this->event;
+    DisableEvent((sint32)handle);
+    handle = this->event;
+    CloseEvent((sint32)handle);
+}
+
+uint32 G3GameClock::ElapsedDrawTime(uint32 timestamp)
 {
     FUNCTION_MARKER(0x8003a2f8, "SLUS_008.06");
     uint32 low = G3ReadRootCounter800895D4(0xf2000000) & 0xffff;
     uint32 old_high = timestamp >> 16;
-    uint32 high = r_u32(0x80096b74) & 0xffff;
+    uint32 high = this->high & 0xffff;
     uint32 high_delta;
     if (high < old_high)
         high_delta = high + 0x10000 - old_high;
@@ -847,7 +284,7 @@ uint32 G3ElapsedDrawTime8003A2F8(uint32 timestamp)
         uint64 product = (uint64)ticks * 0x10624dd3;
         result = (uint32)(product >> 38);
     }
-    if (r_u32(0x8009db68) == 0)
+    if (this->initialized == 0)
         return 0;
     return result;
 }
@@ -856,25 +293,19 @@ uint32 G3Function8002E15C(uint32 game)
 {
     FUNCTION_MARKER(0x8002e15c, "SLUS_008.06");
     uint32 context_bytes = G3GetSaveContextSize800697D0();
-    uint32 card_bytes = G3GetMemoryCardSize8006898C();
-    G3MemPackPush8004829C();
-    uint32 context = G3MemPackAllocate80048190(context_bytes);
-    uint32 card = G3MemPackAllocate80048190(card_bytes);
-    if (context != 0 && card != 0)
+    game_progress.mempack.Push();
+    uint32 context = game_progress.mempack.Allocate(context_bytes);
+    if (context != 0)
     {
         w_u32(game + 0x67e4, context);
-        w_u32(game + 0x67e8, card);
+        w_u32(game + 0x67e8, 0);
         G3InitializeSaveContext800697D8(context, game);
-        G3InitializeMemoryCard80068A7C(card, game);
-        uint32 bytes = G3GetSaveBufferSize80068B48(card);
-        uint32 buffer = G3MemPackAllocate80048190(bytes);
-        if (buffer != 0)
-        {
-            G3BindSaveBuffer80068B88(card, buffer);
-            return buffer;
-        }
+        save_session.game = game;
+        save_session.active = 0;
+        save_session.Reset();
+        return context;
     }
-    uint32 result = G3MemPackPop80048320();
+    uint32 result = game_progress.mempack.Pop();
     w_u32(game + 0x67e8, 0);
     w_u32(game + 0x67e4, 0);
     return result;
@@ -897,8 +328,8 @@ uint32 G3InitializeSaveContext800697D8(uint32 context, uint32 game)
     FUNCTION_MARKER(0x800697d8, "SLUS_008.06");
     if (context != 0)
     {
-        w_u32(context, game);
-        w_u32(context + 4, 0xffffffff);
+        save_menu_layout.game = game;
+        save_menu_layout.page_index = 0xffffffff;
     }
     return 0xffffffff;
 }
@@ -964,10 +395,7 @@ uint32 G3ResetMemoryCard80068A60(uint32 card)
 {
     FUNCTION_MARKER(0x80068a60, "SLUS_008.06");
     w_u32(card + 8, 0);
-    w_u32(card + 0x0c, 0);
-    w_u32(card + 0x38, 0xffffffff);
-    w_u32(card + 0x3c, 0);
-    w_u32(card + 0x40, 0);
+    save_session.Reset();
     return 0xffffffff;
 }
 
@@ -985,10 +413,10 @@ uint32 G3InitializeMemoryCard80068A7C(uint32 card, uint32 game)
     uint32 serial = r_u32(0x8009ffa0);
     uint32 option4 = r_u32(0x8009ffa4);
     G3ConfigureCardCore80066EDC(core, title, serial, option4, option5, option6, 0x800a0034, 0x8009ffb4, bytes, 0x8006b3a0, 0x8006b58c, 0x8006b77c, card, option14);
-    w_u32(card + 0x48, game);
+    save_session.game = game;
     w_u32(card, core);
     w_u32(card + 4, 0);
-    w_u32(card + 0x30, 0);
+    save_session.active = 0;
     return G3ResetMemoryCard80068A60(card);
 }
 
@@ -1088,6 +516,26 @@ uint32 G3EncodeCardTitle80068920(uint32 source, uint32 destination)
     return 0;
 }
 
+struct G3SaveTitleCharacterRange
+{
+    uint16 base;
+    uint8 first;
+};
+
+static const uint16 g3_save_title_special[33] = {
+    0x8140, 0x8149, 0x8168, 0x8194, 0x8190, 0x8193, 0x8195, 0x8166,
+    0x8169, 0x816a, 0x8196, 0x817b, 0x8143, 0x817c, 0x8144, 0x815e,
+    0x8146, 0x8147, 0x8171, 0x8181, 0x8172, 0x8148, 0x8197, 0x816d,
+    0x818f, 0x816e, 0x814f, 0x8151, 0x8165, 0x816f, 0x8162, 0x8170,
+    0x8150,
+};
+
+static const G3SaveTitleCharacterRange g3_save_title_ranges[3] = {
+    {0x824f, 0x30},
+    {0x8260, 0x41},
+    {0x8281, 0x61},
+};
+
 uint32 G3CardCharacter8006883C(uint32 character)
 {
     FUNCTION_MARKER(0x8006883c, "SLUS_008.06");
@@ -1111,10 +559,9 @@ uint32 G3CardCharacter8006883C(uint32 character)
     else
         offset = 0x3f;
     if (offset != 0)
-        return r_u16(0x80099de8 + ((character - (offset + 0x1f)) << 1));
-    uint32 table = 0x8009ff6c + (group << 2);
-    uint32 base = r_u16(table);
-    uint32 first = r_u8(table + 2);
+        return g3_save_title_special[character - (offset + 0x1f)];
+    uint32 base = g3_save_title_ranges[group].base;
+    uint32 first = g3_save_title_ranges[group].first;
     return (base + character - first) & 0xffff;
 }
 
@@ -1202,21 +649,28 @@ uint32 G3WriteCardHeader80067A50(uint32 header, uint32 buffer)
     return 0;
 }
 
-uint32 G3CardChecksum80067C48(uint32 buffer, uint32 bytes)
+uint32 SaveChecksum(const uint8 *buffer, uint32 bytes)
 {
-    FUNCTION_MARKER(0x80067c48, "SLUS_008.06");
     uint32 sum = 0;
     if ((sint32)bytes > 0)
     {
         uint32 index = 0;
         do
         {
-            uint32 value = r_u8(buffer + index);
+            uint32 value = buffer[index];
             ++index;
             sum += value;
         } while ((sint32)index < (sint32)bytes);
     }
     return ((sum & 0xffff) ^ 0x8000) - 0x8000;
+}
+
+uint32 G3CardChecksum80067C48(uint32 buffer, uint32 bytes)
+{
+    FUNCTION_MARKER(0x80067c48, "SLUS_008.06");
+    if ((sint32)bytes <= 0)
+        return 0;
+    return SaveChecksum((const uint8 *)psx_addr(buffer, bytes), bytes);
 }
 
 uint32 G3ValidateCardData80067D34(uint32 data, uint32 buffer)
@@ -1232,644 +686,278 @@ uint32 G3ValidateCardData80067D34(uint32 data, uint32 buffer)
     return r_u16(buffer);
 }
 
-uint32 G3StateRun8002E370(uint32 state, uint32 incoming_second_glyph, uint32 incoming_third_glyph, uint32 guest_stack)
+uint32 G3StateRun8002E370(G3MainState *state, uint32 incoming_second_glyph, uint32 incoming_third_glyph, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x8002e370, "SLUS_008.06");
     uint32 frame = guest_stack - 0x20;
-    uint32 game = r_u32(0x80097048);
+    uint32 game = game_progress.game_root_address;
     G3Function80027B20(game, incoming_second_glyph, incoming_third_glyph, frame);
-    G3Function80035AD4(frame);
-    game = r_u32(0x80097048);
-    if (r_s16(game + 0x6780) == 0)
+    voice_stream.Update(frame);
+    game = game_progress.game_root_address;
+    if ((sint32)(sint16)game_progress.session_mode == 0)
         return 0;
-    sint32 mode = r_s16(game + 0x6786);
+    sint32 mode = (sint32)(sint16)game_progress.play_mode;
     if (mode != 0 && mode != 8 && mode != 9)
         return 9;
-    game = r_u32(0x80097048);
-    w_u16(game + 0x6786, 0);
-    G3Function8002DE88(game, frame);
-    G3Function8003EF1C();
-    G3MemPackPop80048320();
-    game = r_u32(0x80097048);
-    if (r_s16(game + 0x6780) == 2)
+    game = game_progress.game_root_address;
+    game_progress.play_mode = (uint16)(0);
+    game_progress.frame_buffers.FadeScreen(frame);
+    audio_state.ResetLevelAudio();
+    game_progress.mempack.Pop();
+    game = game_progress.game_root_address;
+    if ((sint32)(sint16)game_progress.session_mode == 2)
     {
-        w_u32(state, 6);
-        w_u32(state + 8, 0x10);
+        state->current = 6;
+        state->choice = 0x10;
         return 0x10;
     }
-    w_u32(state, 3);
-    return G3Function8002DFD8(state, game);
+    state->current = 3;
+    return game_progress.SelectTransitionSequence(state, game);
 }
 
-uint32 G3StateWarning8002E7EC(uint32 state, uint32 guest_stack)
+uint32 G3StateWarning8002E7EC(G3MainState *state, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x8002e7ec, "SLUS_008.06");
     uint32 frame = guest_stack - 0x48;
-    for (uint32 group = 0; group < 2; ++group)
-    {
-        uint32 words[3];
-        for (uint32 index = 0; index < 3; ++index)
-        {
-            uint32 source = 0x80010138 + group * 12 + index * 4;
-            uint32 upper = r_u32((source + 3) & ~uint32(3));
-            uint32 lower = r_u32(source & ~uint32(3));
-            uint32 shift = (source & 3) << 3;
-            words[index] = shift == 0 ? lower : (upper << (32 - shift)) | (lower >> shift);
-        }
-        for (uint32 index = 0; index < 3; ++index)
-        {
-            uint32 destination = frame + 0x18 + group * 12 + index * 4;
-            uint32 high_address = destination + 3;
-            uint32 high_byte = high_address & 3;
-            uint32 preserve = high_byte == 3 ? 0 : uint32(0xffffffff) << ((high_byte + 1) << 3);
-            uint32 previous = r_u32(high_address & ~uint32(3));
-            w_u32(high_address & ~uint32(3), (previous & preserve) | (words[index] >> ((3 - high_byte) << 3)));
-            uint32 low_byte = destination & 3;
-            preserve = low_byte == 0 ? 0 : uint32(0xffffffff) >> ((4 - low_byte) << 3);
-            previous = r_u32(destination & ~uint32(3));
-            w_u32(destination & ~uint32(3), (previous & preserve) | (words[index] << (low_byte << 3)));
-        }
-    }
-    uint32 terminator = (uint32)(sint32)r_s8(0x80010150);
-    w_u8(frame + 0x30, terminator);
     (uint32)DrawSync(0);
-    G3MemPackPush8004829C();
-    uint32 game = r_u32(0x80097048);
-    uint32 index = r_u32(game + 0x54);
-    uint32 y = ((index << 4) - index) << 4;
-    uint32 file = G3LoadFile80064A7C(frame + 0x18, frame);
-    w_u32(frame + 0x10, 0);
-    G3Function800656AC(file, 0, y, 0, frame);
-    G3MemPackPop80048320();
-    game = r_u32(0x80097048);
-    w_u32(game + 0x154, 0);
-    w_u32(state, 5);
+    game_progress.mempack.Push();
+    G3LoadedArchiveFile file = G3LoadFileByNativeName((const uint8 *)"\\g3\\game\\psx\\warning.tim", frame);
+    G3UploadTim(file, 0, 0, 0);
+    game_progress.mempack.Pop();
+    game_progress.elapsed_fields = 0;
+    state->current = 5;
     return 5;
 }
 
-uint32 G3StateLoad8002E61C(uint32 state, uint32 guest_stack)
+uint32 G3StateLoad8002E61C(G3MainState *state, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x8002e61c, "SLUS_008.06");
     uint32 frame = guest_stack - 0x40;
-    uint32 pending = r_u32(0x800aa7d4);
-    for (uint32 group = 0; group < 2; ++group)
-    {
-        uint32 words[3];
-        for (uint32 index = 0; index < 3; ++index)
-        {
-            uint32 source = 0x8001011c + group * 12 + index * 4;
-            uint32 upper = r_u32((source + 3) & ~uint32(3));
-            uint32 lower = r_u32(source & ~uint32(3));
-            uint32 shift = (source & 3) << 3;
-            words[index] = shift == 0 ? lower : (upper << (32 - shift)) | (lower >> shift);
-        }
-        for (uint32 index = 0; index < 3; ++index)
-        {
-            uint32 destination = frame + 0x10 + group * 12 + index * 4;
-            uint32 high_address = destination + 3;
-            uint32 high_byte = high_address & 3;
-            uint32 preserve = high_byte == 3 ? 0 : uint32(0xffffffff) << ((high_byte + 1) << 3);
-            uint32 previous = r_u32(high_address & ~uint32(3));
-            w_u32(high_address & ~uint32(3), (previous & preserve) | (words[index] >> ((3 - high_byte) << 3)));
-            uint32 low_byte = destination & 3;
-            preserve = low_byte == 0 ? 0 : uint32(0xffffffff) >> ((4 - low_byte) << 3);
-            previous = r_u32(destination & ~uint32(3));
-            w_u32(destination & ~uint32(3), (previous & preserve) | (words[index] << (low_byte << 3)));
-        }
-    }
-    uint32 terminator = (uint32)(sint32)r_s8(0x80010134);
-    w_u8(frame + 0x28, terminator);
+    uint32 pending = voice_stream.phase;
     if (pending != 0)
     {
         do
         {
-            G3Function80035AD4(frame);
-            pending = r_u32(0x800aa7d4);
+            voice_stream.Update(frame);
+            pending = voice_stream.phase;
         } while (pending != 0);
     }
-    uint32 game = r_u32(0x80097048);
-    if (r_u32(game + 0x48) != 0 && (r_u32(game + 0x69b8) & 0x1000) == 0)
+    uint32 game = game_progress.game_root_address;
+    if (r_u32(game + 0x48) != 0 && (game_progress.system_flags & 0x1000) == 0)
         G3Function8002E43C(frame);
-    if (r_u32(state + 4) == 6)
+    if (state->previous == 6)
     {
-        G3PresentDisplay8002DAEC();
-        G3Function8002E59C(frame + 0x10, frame);
+        game_progress.frame_buffers.PresentDisplay();
+        G3ShowLoadingImage((const uint8 *)"\\g3\\game\\psx\\loading.tim", frame);
     }
     (uint32)DrawSync(0);
-    game = r_u32(0x80097048);
-    w_u32(game + 0x14c, 0);
-    G3MemPackPush8004829C();
-    game = r_u32(0x80097048);
-    if ((r_u32(game + 0x69b8) & 0x1000) == 0)
-        G3Function8003EBE0(game + 0x6690, frame);
-    G3Function80028544(frame);
-    game = r_u32(0x80097048);
-    G3Function80023AC8(game + 0x65f0, game + 0x6640, game, frame);
-    game = r_u32(0x80097048);
+    game = game_progress.game_root_address;
+    game_progress.render_frames = 0;
+    game_progress.mempack.Push();
+    game = game_progress.game_root_address;
+    if ((game_progress.system_flags & 0x1000) == 0)
+        audio_state.LoadLevelAudio(game_progress.level_archive_base, frame);
+    game_progress.replay_input.LoadLevel(frame);
+    game = game_progress.game_root_address;
+    G3Function80023AC8(game_progress.level_drm, game_progress.level_vrm, game, frame);
+    game = game_progress.game_root_address;
     uint32 level = r_u32(game + 0x48);
     uint32 object = r_u32(level + 0xa4);
     G3Function80020A44(object);
-    game = r_u32(0x80097048);
-    if (r_s16(game + 0x6780) == 2)
+    game = game_progress.game_root_address;
+    if ((sint32)(sint16)game_progress.session_mode == 2)
     {
-        uint32 flags = r_u32(game + 0x6834);
-        w_u16(game + 0x6786, 9);
-        w_u32(game + 0x6834, flags | 1);
+        uint32 flags = game_progress.game_flags;
+        game_progress.play_mode = (uint16)(9);
+        game_progress.game_flags = flags | 1;
     }
-    game = r_u32(0x80097048);
-    w_u16(game + 0x6780, 0);
-    w_u32(state, 2);
-    return G3PresentDisplay8002DAEC();
-}
-
-static sint32 G3PlayFullscreenMovie(uint32 movie)
-{
-    // Adapt the original ISO pathname to the extracted DATA tree
-    char path[80] = "DATA/";
-    uint32 input = r_u8(movie) == '\\' ? 1 : 0;
-    uint32 output = 5;
-    for (;; ++input)
-    {
-        uint32 value = r_u8(movie + input);
-        if (value == 0 || value == ';')
-            break;
-        if (output + 1 >= sizeof(path))
-        {
-            {
-#ifndef NDEBUG
-            fprintf(stderr, "Fullscreen movie pathname is too long\n");
-#endif
-            }
-            return -1;
-        }
-        path[output++] = value == '\\' ? '/' : (char)value;
-    }
-    path[output] = 0;
-    switch (xport_fmv_play(path))
-    {
-    case 1:
-        return 0;
-    case 2:
-        return 1;
-    default:
-        {
-#ifndef NDEBUG
-        fprintf(stderr, "Fullscreen movie playback failed: %s\n", path);
-#endif
-        }
-        return -1;
-    }
-}
-
-uint32 G3StateMovie8002E924(uint32 state, uint32 guest_stack)
-{
-    uint32 frame = guest_stack - 0x68;
-    uint32 index = r_u32(state + 8);
-    for (uint32 path = 0; path < 2; ++path)
-    {
-        uint32 source = 0x80010154 + path * 0x20;
-        uint32 destination = frame + 0x10 + path * 0x20;
-        for (uint32 group = 0; group < 2; ++group)
-        {
-            uint32 offset = group * 0x0c;
-            uint32 first = r_u32(source + offset);
-            uint32 second = r_u32(source + offset + 4);
-            uint32 third = r_u32(source + offset + 8);
-            w_u32(destination + offset, first);
-            w_u32(destination + offset + 4, second);
-            w_u32(destination + offset + 8, third);
-        }
-        uint32 first = r_u32(source + 0x18);
-        uint32 second = r_u32(source + 0x1c);
-        w_u32(destination + 0x18, first);
-        w_u32(destination + 0x1c, second);
-    }
-    uint32 movie = 0x80097050 + (((index << 3) + index) << 3);
-    uint32 name_bytes = 0;
-    while (r_u8(movie + name_bytes) != 0)
-        ++name_bytes;
-    ++name_bytes;
-    {
-#ifndef NDEBUG
-    if (index != 0)
-        printf("Playing Movie: \"%s\"\n", (const char *)psx_addr(movie, name_bytes));
-#endif
-    }
-    G3MemPackPush8004829C();
-    if (r_u32(state + 4) == 6)
-    {
-        uint32 bytes = G3FileBytes80064D38(frame + 0x10);
-        G3MemPackAllocate80048190(bytes);
-        bytes = G3FileBytes80064D38(frame + 0x30);
-        G3MemPackAllocate80048190(bytes);
-    }
-    else
-    {
-        uint32 relocations = G3LoadFile80064A7C(frame + 0x10, frame);
-        uint32 code = G3LoadFile80064A7C(frame + 0x30, frame);
-        G3RelocateModule800398BC(relocations, code);
-        uint32 game = r_u32(0x80097048);
-        w_u32(0x800a3d8c, code);
-        w_u32(game + 0x48, 0);
-    }
-    (uint32)DrawSync(0);
-    VSync(0);
-    // Replace the cinema module player through the shared FMV boundary
-    if (index != 0)
-        G3PlayFullscreenMovie(movie);
-    G3MemPackPop80048320();
-    index = r_u32(state + 8);
-    uint32 descriptor = 0x80097050 + (((index << 3) + index) << 3);
-    sint32 next = r_s16(descriptor + 0x46);
-    if (next < 0)
-        w_u32(state, 3);
-    else if (index == 0x10)
-    {
-        uint32 game = r_u32(0x80097048);
-        if (r_s32(game + 0x682c) >= 0x32)
-            w_u32(state + 8, 0x15);
-        else
-            w_u32(state + 8, (uint32)r_s16(0x80097516));
-    }
-    else
-        w_u32(state + 8, (uint32)next);
-    return G3PresentDisplay8002DAEC();
-}
-
-uint32 G3FileBytes80064D38(uint32 filename)
-{
-    FUNCTION_MARKER(0x80064d38, "SLUS_008.06");
-    uint32 index = G3FindArchiveFile800654AC(filename);
-    uint32 count = r_u32(0x800ad1a8);
-    if (index == count)
-        return 0;
-    uint32 offset = ((index << 1) + index) << 3;
-    return r_u32(0x800ad1b4 + offset);
-}
-
-uint32 G3RelocateModule800398BC(uint32 relocations, uint32 code)
-{
-    FUNCTION_MARKER(0x800398bc, "SLUS_008.06");
-    if (r_u32(relocations) == 0xffffffff)
-        return 0xffffffff;
-    uint32 jump_base = (code << 4) >> 6;
-    uint32 entry = r_u32(relocations);
-    relocations += 4;
-    do
-    {
-        uint32 target = code + (entry & 0xfffffffc);
-        switch (entry & 3)
-        {
-        case 0:
-        {
-            uint32 value = r_u32(target);
-            w_u32(target, value + code);
-            break;
-        }
-        case 1:
-        {
-            uint32 addend = r_u32(relocations);
-            relocations += 4;
-            uint32 value = (code + addend + 0x8000) >> 16;
-            w_u16(target, value);
-            break;
-        }
-        case 2:
-        {
-            uint32 value = r_u16(target);
-            w_u16(target, value + code);
-            break;
-        }
-        case 3:
-        {
-            uint32 value = r_u32(target);
-            w_u32(target, value + jump_base);
-            break;
-        }
-        }
-        entry = r_u32(relocations);
-        relocations += 4;
-    } while (entry != 0xffffffff);
-    return 0xffffffff;
-}
-
-uint32 G3ArchiveNameHash80065448(uint32 filename)
-{
-    FUNCTION_MARKER(0x80065448, "SLUS_008.06");
-    uint32 sum = 0;
-    uint32 mixed = 0;
-    uint32 index = 0;
-    uint32 character = r_u8(filename);
-    while (character != 0)
-    {
-        uint32 value = character;
-        if (character - 0x61 < 0x1a)
-            value &= 0xdf;
-        uint32 product = value * index;
-        sum += value;
-        ++filename;
-        ++index;
-        character = r_u8(filename);
-        mixed ^= product;
-    }
-    return (index << 24) | (sum << 12) | mixed;
-}
-
-uint32 G3FindArchiveFile800654AC(uint32 filename)
-{
-    FUNCTION_MARKER(0x800654ac, "SLUS_008.06");
-    uint32 hash = G3ArchiveNameHash80065448(filename);
-    uint32 low = 0;
-    uint32 high = r_u32(0x800ad1a8);
-    if ((sint32)high >= 0)
-    {
-        do
-        {
-            uint32 sum = low + high;
-            uint32 middle = (sum >> 1) | (sum & 0x80000000);
-            uint32 offset = ((middle << 1) + middle) << 3;
-            uint32 candidate = r_u32(0x800ad1b0 + offset);
-            if ((sint32)hash < (sint32)candidate)
-                high = middle - 1;
-            else
-            {
-                low = middle + 1;
-                if ((sint32)candidate >= (sint32)hash)
-                    return middle;
-            }
-        } while ((sint32)high >= (sint32)low);
-    }
-    uint32 path_bytes = 0;
-    while (r_u8(filename + path_bytes) != 0)
-        ++path_bytes;
-    ++path_bytes;
-    {
-#ifndef NDEBUG
-    printf("CD ERROR: file %s not in bigfile\n", (const char *)psx_addr(filename, path_bytes));
-#endif
-    }
-    return r_u32(0x800ad1a8);
-}
-
-uint32 G3LoadFile80064A7C(uint32 filename, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x80064a7c, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x40;
-    while (r_u32(0x800aa7d4) != 0)
-        G3Function80035AD4(frame);
-    uint32 index = G3FindArchiveFile800654AC(filename);
-    uint32 offset = ((index << 1) + index) << 3;
-    uint32 entry = 0x800ad1b0 + offset;
-    uint32 file_bytes = r_u32(entry + 4);
-    uint32 packed_bytes = r_u32(entry + 8);
-    uint32 sectors = (uint32)((sint32)(file_bytes + 0x7ff) >> 11);
-    uint32 read_sectors;
-    if (packed_bytes != 0)
-    {
-        ++sectors;
-        read_sectors = (uint32)((sint32)(packed_bytes + 0x7ff) >> 11);
-    }
-    else
-        read_sectors = sectors;
-    uint32 allocated_bytes = sectors << 11;
-    uint32 output = G3MemPackAllocate80048190(allocated_bytes);
-    uint32 input = output + ((sectors - read_sectors) << 11);
-    uint32 path_bytes = 0;
-    while (r_u8(filename + path_bytes) != 0)
-        ++path_bytes;
-    ++path_bytes;
-    {
-#ifndef NDEBUG
-    printf("Loading:%s\n", (const char *)psx_addr(filename, path_bytes));
-#endif
-    }
-    uint32 checksum = r_u32(entry + 0x10);
-    uint32 file_offset = r_u32(entry + 0x0c);
-    uint32 sector_offset = (uint32)((sint32)file_offset >> 11);
-    uint32 request = G3QueueRead800652C8(sector_offset, input, output, read_sectors, 1, checksum, packed_bytes);
-    G3WaitArchiveRead8002C830(request, frame);
-    file_bytes = r_u32(entry + 4);
-    if ((sint32)file_bytes < (sint32)allocated_bytes)
-        G3MemPackRelease80048248(allocated_bytes - file_bytes);
-    return output;
-}
-
-uint32 G3MemPackRelease80048248(uint32 bytes)
-{
-    FUNCTION_MARKER(0x80048248, "SLUS_008.06");
-    uint32 depth = r_u32(0x800a2960);
-    uint32 cursor = r_u32(0x800a2964 + (depth << 3));
-    uint32 rounded = bytes & 0xfffffffc;
-    w_u32(0x800a2964 + (depth << 3), cursor - rounded);
-    depth = r_u32(0x800a2960);
-    uint32 remaining = r_u32(0x800a2968 + (depth << 3));
-    remaining += rounded;
-    w_u32(0x800a2968 + (depth << 3), remaining);
-    G3LevelCodeInvalidateSpan(cursor - rounded, rounded);
-    return remaining;
+    game = game_progress.game_root_address;
+    game_progress.session_mode = (uint16)(0);
+    state->current = 2;
+    return game_progress.frame_buffers.PresentDisplay();
 }
 
 uint32 G3WaitArchiveRead8002C830(uint32 request, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x8002c830, "SLUS_008.06");
     uint32 frame = guest_stack - 0x38;
-    uint32 game = r_u32(0x80097048);
-    uint32 flags = r_u32(game + 0x6834);
-    w_u32(game + 0x6834, flags | 0x8000);
+    uint32 game = game_progress.game_root_address;
+    uint32 flags = game_progress.game_flags;
+    game_progress.game_flags = flags | 0x8000;
     uint32 level = r_u32(game + 0x48);
-    uint32 saved_count = r_u32(game + 0x28);
+    uint32 saved_count = game_progress.ordering_bucket_count;
     if (level != 0)
     {
-        uint32 old_base = r_u32(0x8009d6a4);
+        uint32 old_base = game_text_state.font_resource_address;
         if (old_base != 0x801e4ad0)
         {
             G3Function8002D814(0x801e4ad0, old_base, 0x7530);
-            game = r_u32(0x80097048);
-            w_u32(0x8009d6a4, 0x801e4ad0);
-            w_u32(0x800a0c7c, 0x801f4000);
-            w_u32(0x800a0c80, 0x801ec000);
+            game = game_progress.game_root_address;
+            game_text_state.font_resource_address = 0x801e4ad0;
+            game_progress.frame_buffers.packet_pages[0] = 0x801f4000;
+            game_progress.frame_buffers.packet_pages[1] = 0x801ec000;
             w_u32(0x801f4008, 0x801fbfdc);
             w_u32(0x801ec008, 0x801f3fdc);
-            w_u32(game + 0x68f0, 0);
-            w_u8(0x800a3d98, 0);
-            w_u8(0x800a3d99, 0);
-            w_u8(0x800a3d9a, 0);
+            game_progress.level_entry_state = 0;
+            game_progress.frame_buffers.SetBackgroundColor(0, 0, 0);
         }
     }
     bool waiting = true;
     if (request != 0xffffffff)
-        waiting = G3Function80065650(request) != 0;
+        waiting = archive_queue.RequestStatus(request) != 0;
     while (waiting)
     {
         waiting = false;
         if (request != 0xffffffff)
         {
-            G3CdPump80064F44();
-            waiting = G3Function80065650(request) != 0;
+            archive_queue.Pump();
+            waiting = archive_queue.RequestStatus(request) != 0;
         }
-        game = r_u32(0x80097048);
+        game = game_progress.game_root_address;
         level = r_u32(game + 0x48);
-        if (level == 0 || r_u32(0x8009d6a4) != 0x801e4ad0)
+        if (level == 0 || game_text_state.font_resource_address != 0x801e4ad0)
         {
-            game = r_u32(0x80097048);
-            w_u32(game + 0x68f0, 0xffffffff);
+            game = game_progress.game_root_address;
+            game_progress.level_entry_state = 0xffffffff;
         }
         else
         {
-            uint32 index = r_u32(game + 0x58);
-            w_u32(game + 0x28, 0xc00);
+            uint32 index = game_progress.render_buffer;
+            game_progress.ordering_bucket_count = 0xc00;
             index = 1 - index;
             uint32 packet = 0x801ccad0 + (((index << 1) + index) << 12);
-            w_u32(game + 0x58, index);
-            w_u32(game + 0x38, packet);
-            uint32 buffer = r_u32(0x800a0c7c + (index << 2));
-            w_u32(game + 0x68, buffer);
-            w_u32(buffer + 4, buffer + 0x0c);
-            buffer = r_u32(game + 0x68);
-            w_u32(buffer, 0);
-            uint32 previous_level = r_u16(game + 0x68b6);
+            game_progress.render_buffer = index;
+            game_progress.frame_buffers.active_order_table = packet;
+            game_progress.frame_buffers.SelectPacketPage(index);
+            uint32 previous_level = game_progress.previous_level;
             bool draw_text = previous_level - 0x17 >= 4;
             if (!draw_text)
             {
-                uint32 current_level = r_u16(game + 0x68b4);
+                uint32 current_level = game_progress.current_level;
                 draw_text = current_level - 0x17 < 4 || current_level == 0x1b;
                 if (!draw_text)
-                    draw_text = r_u32(game + 0x68f0) != 0;
+                    draw_text = game_progress.level_entry_state != 0;
             }
             if (draw_text)
             {
-                game = r_u32(0x80097048);
-                uint32 mode = r_u32(game + 0x6818);
+                game = game_progress.game_root_address;
+                uint32 mode = game_progress.lives;
                 G3Function80021A74(0x140);
-                uint32 text = G3Function80065D38(mode == 0 ? 0x43 : 0x25);
-                G3Function800234A0(text, 0x78, 0, 0, frame, 0);
+                G3Function800234A0(G3NativeText(mode == 0 ? 0x43 : 0x25), 0x78, 0, 0, frame, 0);
             }
             G3Function800866D8(packet, 0xc00);
             (uint32)DrawSync(0);
-            game = r_u32(0x80097048);
-            uint32 frames = r_u32(game + 0x14c);
+            game = game_progress.game_root_address;
+            uint32 frames = game_progress.render_frames;
             if (frames - 1 < 2)
             {
-                previous_level = r_u16(game + 0x68b6);
+                previous_level = game_progress.previous_level;
                 bool special_transition = false;
                 bool show_level = true;
                 if (previous_level - 0x17 < 4)
                 {
-                    uint32 current_level = r_u16(game + 0x68b4);
+                    uint32 current_level = game_progress.current_level;
                     if (current_level - 0x17 >= 4)
                     {
                         show_level = false;
                         if (current_level != 0x1b)
                         {
-                            G3Function8002D0D4(frame);
+                            DrawLevelObjectives(frame);
                             special_transition = true;
                         }
                     }
                 }
                 if (show_level)
                 {
-                    game = r_u32(0x80097048);
-                    uint32 current_level = r_u16(game + 0x68b4);
-                    if (current_level != 0x1b && r_u32(game + 0x6818) != 0)
+                    game = game_progress.game_root_address;
+                    uint32 current_level = game_progress.current_level;
+                    if (current_level != 0x1b && game_progress.lives != 0)
                     {
-                        current_level = r_u16(game + 0x68b4);
-                        uint32 text = G3Function80038F18(current_level, 0);
-                        G3Function80023448(text, 0xa0, 0, 0, frame, 0);
+                        current_level = game_progress.current_level;
+                        uint32 text_address;
+                        const uint8 *text = G3Function80038F18(current_level, 0, &text_address);
+                        G3Function80023448(text, text_address, 0xa0, 0, 0, frame, 0);
                     }
                 }
                 if (!special_transition)
                 {
-                    game = r_u32(0x80097048);
-                    w_u32(game + 0x68f0, 0xffffffff);
+                    game = game_progress.game_root_address;
+                    game_progress.level_entry_state = 0xffffffff;
                 }
-                w_u16(0x800a3da2, 0x100);
+                game_progress.frame_buffers.background->h = 0x100;
             }
             else if (frames >= 3)
             {
-                previous_level = r_u16(game + 0x68b6);
+                previous_level = game_progress.previous_level;
                 bool special_transition = false;
                 if (previous_level - 0x17 < 4)
                 {
-                    uint32 current_level = r_u16(game + 0x68b4);
-                    if (current_level - 0x17 >= 4 && current_level != 0x1b && r_u32(game + 0x68f0) == 0)
+                    uint32 current_level = game_progress.current_level;
+                    if (current_level - 0x17 >= 4 && current_level != 0x1b && game_progress.level_entry_state == 0)
                     {
-                        w_u16(0x800a3da2, 2);
-                        G3Function8002D588(0, 0, frame);
+                        game_progress.frame_buffers.background->h = 2;
+                        level_selection.Update(0, 0, frame);
                         special_transition = true;
                     }
                 }
                 if (!special_transition)
                 {
-                    game = r_u32(0x80097048);
-                    sint32 status = r_s32(game + 0x68f0);
+                    game = game_progress.game_root_address;
+                    sint32 status = (sint32)game_progress.level_entry_state;
                     if (status > 0)
                     {
-                        w_u16(0x800a3da2, 0x100);
-                        w_u16(0x800a3da0, 0x200);
+                        game_progress.frame_buffers.background->h = 0x100;
+                        game_progress.frame_buffers.background->w = 0x200;
                     }
                     else
-                        w_u16(0x800a3da2, 0xa0);
+                        game_progress.frame_buffers.background->h = 0xa0;
                 }
             }
-            game = r_u32(0x80097048);
-            index = r_u32(game + 0x58);
-            w_u16(0x800a3d9e, index << 8);
+            game = game_progress.game_root_address;
+            index = game_progress.render_buffer;
+            game_progress.frame_buffers.background->p[0].y = (sint16)(index << 8);
             uint32 tag = r_u32(packet + 0x2ffc);
-            w_u32(0x800a3d94, (tag & 0x00ffffff) | 0x03000000);
-            w_u32(packet + 0x2ffc, 0x000a3d94);
-            G3Function80022E00(frame);
+            game_progress.frame_buffers.background->tag = (tag & 0x00ffffff) | 0x03000000;
+            w_u32(packet + 0x2ffc, FrameBuffers::fill_address & 0xffffff);
+            game_text_state.Render(frame);
             uint32 busy;
             do
             {
-                game = r_u32(0x80097048);
-                uint32 pending = r_u32(game + 0x140);
-                busy = G3Function800194B8(pending);
+                uint32 pending = game_progress.frame_buffers.draw_time_destination;
+                busy = ReadPendingFrameValue(pending);
                 if (busy != 0)
                     psx_native_poll_events();
             } while (busy != 0);
-            game = r_u32(0x80097048);
-            index = r_u32(game + 0x58);
-            uint32 environment_offset = (((((index << 1) + index) << 3) - index) << 2);
-            G3PutDrawEnv80086850(0x800a3cd4 + environment_offset);
+            game = game_progress.game_root_address;
+            index = game_progress.render_buffer;
+            PutDrawEnv(&game_progress.frame_buffers.DrawPage(index));
             do
             {
-                game = r_u32(0x80097048);
-                uint32 pending = r_u32(game + 0x13c);
-                busy = G3Function800194B8(pending);
+                uint32 pending = game_progress.frame_buffers.pending_display_environment;
+                busy = ReadPendingFrameValue(pending);
                 if (busy != 0)
                     psx_native_poll_events();
             } while (busy != 0);
-            game = r_u32(0x80097048);
-            uint32 display_index = r_u32(game + 0x54);
-            w_u32(game + 0x140, game + 0x6570);
-            w_u32(game + 0x54, 1 - display_index);
+            game = game_progress.game_root_address;
+            uint32 display_index = game_progress.display_buffer;
+            game_progress.frame_buffers.draw_time_destination = game + 0x6570;
+            game_progress.display_buffer = 1 - display_index;
             G3Function800867E0(packet + 0x2ffc);
-            game = r_u32(0x80097048);
-            frames = r_u32(game + 0x14c);
-            w_u32(game + 0x14c, frames + 1);
+            game = game_progress.game_root_address;
+            frames = game_progress.render_frames;
+            game_progress.render_frames = frames + 1;
         }
     }
     (uint32)DrawSync(0);
-    game = r_u32(0x80097048);
-    w_u32(game + 0x28, saved_count);
-    w_u16(0x800a3da2, 0xf0);
-    flags = r_u32(game + 0x6834) & 0xffff7fff;
-    w_u32(game + 0x6834, flags);
+    game = game_progress.game_root_address;
+    game_progress.ordering_bucket_count = saved_count;
+    game_progress.frame_buffers.background->h = 0xf0;
+    flags = game_progress.game_flags & 0xffff7fff;
+    game_progress.game_flags = flags;
     return flags;
 }
 
-uint32 G3Function80065650(uint32 request)
-{
-    FUNCTION_MARKER(0x80065650, "SLUS_008.06");
-    uint32 offset = ((request << 3) + request) << 2;
-    return r_u32(0x800ad0d4 + offset + 0x14);
-}
 
-uint32 G3Function800194B8(uint32 value)
-{
-    FUNCTION_MARKER(0x800194b8, "SLUS_008.06");
-    return value;
-}
 
 uint32 G3Function8002D814(uint32 destination, uint32 source, uint32 bytes)
 {
@@ -1946,143 +1034,13 @@ uint32 G3Function80021A74(uint32 width)
 {
     FUNCTION_MARKER(0x80021a74, "SLUS_008.06");
     uint32 signed_width = (uint32)(sint32)(sint16)(width & 0xffff);
-    return G3Function80020C48(0x7c, signed_width, 0, 0, 1);
+    return game_text_state.Enqueue(0x7c, signed_width, 0, 0, 1);
 }
 
 uint32 G3Function80065D38(uint32 token)
 {
     FUNCTION_MARKER(0x80065d38, "SLUS_008.06");
     return r_u32(0x80099a18 + (token << 2));
-}
-
-uint32 G3Function80020C48(uint32 command, uint32 x, uint32 y, uint32 option, uint32 enabled)
-{
-    FUNCTION_MARKER(0x80020c48, "SLUS_008.06");
-    uint32 count = r_u32(0x800a3c64);
-    uint32 offset = count << 3;
-    uint32 entry = 0x800a2c44 + offset;
-    if ((sint32)count >= 0x1ff)
-        return offset;
-    if ((command & 0xff) == 0x40)
-    {
-        w_u16(entry, x & 0xff);
-        w_u16(entry + 2, y & 0xff);
-        w_u8(entry + 4, command);
-    }
-    else
-    {
-        w_u16(entry, x);
-        w_u16(entry + 2, y);
-        w_u8(entry + 4, command);
-        w_u8(entry + 5, option);
-        w_u8(entry + 6, enabled);
-    }
-    count = r_u32(0x800a3c64);
-    ++count;
-    w_u32(0x800a3c64, count);
-    return count;
-}
-
-uint32 G3Function80022E00(uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x80022e00, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x18;
-    G3Function80022CAC(frame);
-    G3Function80022BE4(frame);
-    return G3Function80022DEC();
-}
-
-uint32 G3Function80022DEC(void)
-{
-    FUNCTION_MARKER(0x80022dec, "SLUS_008.06");
-    uint32 saved_count = r_u32(0x800a3c68);
-    w_u32(0x800a3c64, saved_count);
-    return 0x800a2c44;
-}
-
-uint32 G3Function80022BE4(uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x80022be4, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x20;
-    uint32 count = r_u32(0x800a3c64);
-    w_u32(0x800a3c54, 0x0a);
-    w_u32(0x800a3c58, 0x10);
-    if (count == 0)
-        return 0x10;
-    uint32 index = count - 1;
-    if ((sint32)index < 0)
-        return 0x10;
-    uint32 result = index << 3;
-    do
-    {
-        uint32 entry = 0x800a2c44 + result;
-        uint32 command = r_u8(entry + 4);
-        if (command != 0x20)
-        {
-            if (command == 0x40)
-            {
-                --index;
-                uint32 previous_y = (uint32)(sint32)r_s16(entry - 6);
-                uint32 previous_x = (uint32)(sint32)r_s16(entry - 8);
-                uint32 current_y = (uint32)(sint32)r_s16(entry + 2);
-                uint32 x = previous_x + (previous_y << 8);
-                uint32 current_x = (uint32)(sint32)r_s16(entry);
-                uint32 y = current_x + (current_y << 8);
-                G3Function800213A8(x, y, 0);
-            }
-            else if ((r_u8(entry + 6) & 1) == 0)
-                G3Function80020D2C(entry, frame);
-        }
-        --index;
-        result = index << 3;
-    } while ((sint32)index >= 0);
-    return result;
-}
-
-void G3Function80022CAC(uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x80022cac, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x28;
-    uint32 game = r_u32(0x80097048);
-    uint32 configuration = r_u32(game + 0x4c);
-    uint32 width = r_u32(configuration + 0x90);
-    if (width != 0x140)
-        SetGeomScreen(0x140);
-    SetBackColor(0x20, 0x20, 0x20);
-    uint32 count = r_u32(0x800a3c64);
-    w_u32(0x800a3c5c, 0x28);
-    w_u32(0x800a3c60, 0x1e);
-    if ((sint32)count > 0)
-    {
-        uint32 index = 0;
-        uint32 entry = 0x800a2c44;
-        do
-        {
-            uint32 command = r_u8(entry + 4);
-            if (command != 0x20)
-            {
-                if (command == 0x7c)
-                {
-                    sint32 value = r_s16(entry);
-                    w_u32(0x8009d62c, (uint32)value);
-                }
-                else if (command != 0x40 && (r_u8(entry + 6) & 1) != 0)
-                {
-                    G3Function80020D2C(entry, frame);
-                    w_u8(entry + 4, 0x20);
-                }
-            }
-            entry += 8;
-            count = r_u32(0x800a3c64);
-            ++index;
-        } while ((sint32)index < (sint32)count);
-    }
-    game = r_u32(0x80097048);
-    configuration = r_u32(game + 0x4c);
-    width = r_u32(configuration + 0x90);
-    if (width != 0x140)
-        SetGeomScreen((sint32)width);
-    G3Function8002B484();
 }
 
 void G3Function8002B484(void)
@@ -2094,65 +1052,14 @@ void G3Function8002B484(void)
     SetBackColor(red >> 1, green >> 1, blue >> 1);
 }
 
-uint32 G3Function80020D2C(uint32 entry, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x80020d2c, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x28;
-    uint32 flags = r_u8(entry + 6);
-    uint32 character = r_u8(entry + 4);
-    uint32 x = (uint32)(sint32)r_s16(entry);
-    uint32 y = (uint32)(sint32)r_s16(entry + 2);
-    uint32 saved_mode = r_u32(0x8009d628);
-    if ((flags & 1) == 0 || r_u32(0x8009d6a4) == 0)
-        return G3Function800210F4(character, x, y);
-    w_u32(0x8009d628, (flags >> 1) & 1);
-    uint32 letter = (character - 0x41) & 0xff;
-    uint32 result;
-    if (letter >= 0x1a)
-    {
-        uint32 color = r_u8(entry + 5);
-        result = G3Function80022408(character, x, y, color, frame);
-    }
-    else if (letter == 0)
-    {
-        uint32 glyph = r_u8(0x80096b98);
-        uint32 height = (uint32)(sint32)r_s16(0x80096b9a);
-        uint32 color = r_u8(entry + 5);
-        G3Function80022408(glyph, x, y - height, color, frame);
-        glyph = r_u8(0x80096b99);
-        height = (uint32)(sint32)r_s16(0x80096b9a);
-        color = r_u8(entry + 5);
-        result = G3Function80022408(glyph, x, y + 0x0f - height, color, frame);
-    }
-    else
-    {
-        uint32 mapping = 0x80096b98 + (letter << 2);
-        uint32 glyph = r_u8(mapping);
-        uint32 color = r_u8(entry + 5);
-        G3Function80022408(glyph, x, y, color, frame);
-        sint32 second_glyph = r_s8(mapping + 1);
-        if (second_glyph < 0)
-            result = (uint32)second_glyph;
-        else
-        {
-            glyph = r_u8(mapping + 1);
-            uint32 height = (uint32)(sint32)r_s16(mapping + 2);
-            color = r_u8(entry + 5);
-            result = G3Function80022408(glyph, x, y + height, color, frame);
-        }
-    }
-    w_u32(0x8009d628, saved_mode);
-    return result;
-}
-
 uint32 G3Function80022E30(uint32 x, uint32 y)
 {
     FUNCTION_MARKER(0x80022e30, "SLUS_008.06");
     sint32 signed_x = (sint16)(x & 0xffff);
     if (signed_x > 0)
-        w_u32(0x800a3c54, (uint32)signed_x);
+        game_text_state.normal_x = (uint32)signed_x;
     sint32 signed_y = (sint16)(y & 0xffff);
     if (signed_y > 0)
-        w_u32(0x800a3c58, (uint32)signed_y);
+        game_text_state.normal_y = (uint32)signed_y;
     return 0x800a0000;
 }

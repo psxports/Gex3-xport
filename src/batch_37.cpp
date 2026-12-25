@@ -1,6 +1,7 @@
 #include "xport.h"
 #include "psx.h"
 #include "game_functions.h"
+#include "script_suspension.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,11 +21,11 @@ void G3BirdWander(uint32 object, uint32 guest_stack)
     if (r_s16(state + 0xc) != 0)
     {
         w_u16(state + 0xc, 0);
-        sint32 random = (sint32)G3SdkRandom80027FA8();
+        sint32 random = (sint32)game_random.Next();
         sint32 remainder = random == (sint32)0x80000000 && half_x == -1 ? 0 : random % half_x;
         uint32 minimum = r_u16(state + 0x38);
         w_u16(state + 4, minimum + (uint32)(half_x / 2) + (uint32)remainder);
-        random = (sint32)G3SdkRandom80027FA8();
+        random = (sint32)game_random.Next();
         remainder = random == (sint32)0x80000000 && half_y == -1 ? 0 : random % half_y;
         minimum = r_u16(state + 0x3a);
         w_u16(state + 6, minimum + (uint32)(half_y / 2) + (uint32)remainder);
@@ -32,8 +33,8 @@ void G3BirdWander(uint32 object, uint32 guest_stack)
     }
     uint32 speed = (uint32)r_s16(state + 0x24);
     w_u32(frame + 0x10, 0x100);
-    G3BirdMoveTo(object, speed, 0xc0, state + 4, 0x100, frame);
-    w_u16(state + 0xc, G3BirdNear(object, state + 4, 0x100));
+    G3BirdMoveTo(object, speed, 0xc0, (const uint8 *)psx_addr(state + 4, 6), 0x100, frame);
+    w_u16(state + 0xc, G3BirdNear(object, (const uint8 *)psx_addr(state + 4, 6), 0x100));
 }
 
 void G3BirdIdle(uint32 object, uint32 guest_stack)
@@ -61,7 +62,7 @@ void G3BirdRetreat(uint32 object, uint32 module_base, uint32 guest_stack)
     uint32 direction = r_s16(state + 0x1a) == 2 ? 1 : 0xffffffff;
     if (G3BirdAttackRange(object, frame) != 0 && r_s16(state + 0xe) == 0)
     {
-        uint32 player = r_u32(0x8009efc4);
+        uint32 player = player_lifecycle.object_address;
         w_u16(state + 0x12, 3);
         {
             uint32 source = player + 0x58;
@@ -88,9 +89,9 @@ void G3BirdRetreat(uint32 object, uint32 module_base, uint32 guest_stack)
     {
         uint32 variant = (uint32)r_s16(state + 0x1a);
         uint32 phase = (uint32)r_s16(state + 0x18);
-        uint32 row = G3BirdTable(variant, 1, phase, module_base);
+        G3AnimationRowView row = G3BirdTable(variant, 1, phase, module_base);
         uint32 descriptor = r_u32(object + 0x1c);
-        uint32 index = (uint32)r_s16(row);
+        uint32 index = (uint32)row.Signed(0);
         uint32 table = r_u32(descriptor + 0x10);
         uint32 animation = r_u32(table + index * 4);
         sint32 length = r_s16(animation + 2);
@@ -132,7 +133,7 @@ void G3BirdRetreat(uint32 object, uint32 module_base, uint32 guest_stack)
         product *= direction;
         delta = (sint32)product / 4096;
         uint32 player = 0;
-        if (next == 3) player = r_u32(0x8009efc4);
+        if (next == 3) player = player_lifecycle.object_address;
         uint32 y = r_u16(object + 0x5a);
         uint32 z = r_u16(object + 0x5c);
         w_u16(object + 0x5a, y + (uint32)delta);
@@ -160,7 +161,7 @@ void G3BirdPursue(uint32 object, uint32 guest_stack)
     if (bounded != 0 && G3BirdHomeRange(object) == 0)
     {
         uint32 attachment = r_u32(object + 0x20);
-        if (G3BirdNear(object, attachment + 0x10, 0x100) != 0)
+        if (G3BirdNear(object, (const uint8 *)psx_addr(attachment + 0x10, 6), 0x100) != 0)
         {
             w_u16(state + 0x12, 1);
             w_u16(state + 0x14, 0);
@@ -170,7 +171,7 @@ void G3BirdPursue(uint32 object, uint32 guest_stack)
             uint32 speed = (uint32)r_s16(state + 0xa);
             attachment = r_u32(object + 0x20);
             w_u32(frame + 0x10, 0);
-            G3BirdMoveTo(object, speed, 0x100, attachment + 0x10, 0, frame);
+            G3BirdMoveTo(object, speed, 0x100, (const uint8 *)psx_addr(attachment + 0x10, 6), 0, frame);
         }
         return;
     }
@@ -182,7 +183,7 @@ void G3BirdPursue(uint32 object, uint32 guest_stack)
             w_u16(state + 0x12, 1);
             w_u16(state + 0x14, 3);
         }
-        uint32 player = r_u32(0x8009efc4);
+        uint32 player = player_lifecycle.object_address;
         {
             uint32 source = player + 0x58;
             uint32 destination = state + 4;
@@ -205,34 +206,20 @@ void G3BirdPursue(uint32 object, uint32 guest_stack)
     }
     if (path != 0)
     {
+        PathCursor cursor;
+        for (uint32 i = 0; i < 2; ++i)
+            WriteLe16(cursor.bytes + i * 2, (uint16)r_u16(state + i * 2));
+        if (previous_arrived != 0) AdvancePathCursor(path, cursor.bytes);
+        uint8 target_sample[8];
+        for (uint32 i = 0; i < 3; ++i)
+            WriteLe16(target_sample + i * 2, (uint16)r_u16(frame + 0x20 + i * 2));
+        InterpolatePath(path, cursor.bytes, target_sample, frame);
         {
-            uint32 source = state;
-            uint32 destination = frame + 0x18;
-            uint32 high_address = source + 3;
-            uint32 high_lane = high_address & 3;
-            uint32 lane = source & 3;
-            uint32 high = r_masked_u32(high_address & 0xfffffffc, (1 << (high_lane + 1)) - 1);
-            uint32 low = r_masked_u32(source & 0xfffffffc, (15 << lane) & 15);
-            uint32 keep = lane == 0 ? 0 : 0xffffffff << ((4 - lane) * 8);
-            uint32 value = ((high << ((3 - high_lane) * 8)) & keep) | (low >> (lane * 8));
-            high_address = destination + 3;
-            high_lane = high_address & 3;
-            lane = destination & 3;
-            w_masked_u32(high_address & 0xfffffffc, value >> ((3 - high_lane) * 8), (1 << (high_lane + 1)) - 1);
-            w_masked_u32(destination & 0xfffffffc, value << (lane * 8), (15 << lane) & 15);
-        }
-        if (previous_arrived != 0) G3Function80041230(path, frame + 0x18, frame);
-        G3Function80041008(path, frame + 0x18, frame + 0x20, frame);
-        {
-            uint32 source = frame + 0x18;
             uint32 destination = state;
-            uint32 high_address = source + 3;
-            uint32 high_lane = high_address & 3;
-            uint32 lane = source & 3;
-            uint32 high = r_masked_u32(high_address & 0xfffffffc, (1 << (high_lane + 1)) - 1);
-            uint32 low = r_masked_u32(source & 0xfffffffc, (15 << lane) & 15);
-            uint32 keep = lane == 0 ? 0 : 0xffffffff << ((4 - lane) * 8);
-            uint32 value = ((high << ((3 - high_lane) * 8)) & keep) | (low >> (lane * 8));
+            uint32 value = (uint32)ReadLe16(cursor.bytes) | ((uint32)ReadLe16(cursor.bytes + 2) << 16);
+            uint32 high_address;
+            uint32 high_lane;
+            uint32 lane;
             high_address = destination + 3;
             high_lane = high_address & 3;
             lane = destination & 3;
@@ -241,8 +228,8 @@ void G3BirdPursue(uint32 object, uint32 guest_stack)
         }
         uint32 speed = (uint32)r_s16(state + 0xa);
         w_u32(frame + 0x10, 0);
-        G3BirdMoveTo(object, speed, 0x80, frame + 0x20, 0, frame);
-        w_u16(state + 0xc, G3BirdNear(object, frame + 0x20, 0x100));
+        G3BirdMoveTo(object, speed, 0x80, target_sample, 0, frame);
+        w_u16(state + 0xc, G3BirdNear(object, target_sample, 0x100));
     }
 }
 
@@ -272,14 +259,14 @@ void G3BirdAttack(uint32 object, uint32 guest_stack)
     uint32 old_x = r_u16(object + 0x58);
     uint32 old_y = r_u16(object + 0x5a);
     w_u32(frame + 0x10, 0x100);
-    G3BirdMoveTo(object, (uint32)(sint16)speed, 0xc0, state + 4, 0x100, frame);
+    G3BirdMoveTo(object, (uint32)(sint16)speed, 0xc0, (const uint8 *)psx_addr(state + 4, 6), 0x100, frame);
     uint32 new_x = r_u16(object + 0x58);
     uint32 new_y = r_u16(object + 0x5a);
     uint32 delta_x = new_x - old_x;
     uint32 delta_y = new_y - old_y;
     if (r_s16(state + 0x1a) == 2)
     {
-        uint32 player = r_u32(0x8009efc4);
+        uint32 player = player_lifecycle.object_address;
         w_u16(state + 4, r_u16(player + 0x58));
         w_u16(state + 6, r_u16(player + 0x5a));
     }
@@ -292,13 +279,13 @@ void G3BirdAttack(uint32 object, uint32 guest_stack)
         w_u16(object + 0x5c, r_u16(object + 0x5c) + (uint32)delta);
         w_u16(state + 0x16, r_u16(state + 0x16) - 1);
     }
-    uint32 player = r_u32(0x8009efc4);
+    uint32 player = player_lifecycle.object_address;
     uint32 contains = G3BirdContainsXY(object, player + 0x58);
     sint32 variant = r_s16(state + 0x1a);
     w_u16(state + 0xc, contains == 0 ? 1 : 0);
     if (variant != 2)
     {
-        uint32 near = G3BirdNear(object, state + 4, 0x100);
+        uint32 near = G3BirdNear(object, (const uint8 *)psx_addr(state + 4, 6), 0x100);
         uint32 bits = r_u16(state + 0xc);
         w_u16(state + 0xc, bits | near);
     }
@@ -346,7 +333,8 @@ void G3BirdUpdate(uint32 object, uint32 game, uint32 module_base, uint32 guest_s
     if (cooldown != 0) w_u16(state + 0xe, bits - 1);
     G3BirdAnimate(object, module_base, frame);
     uint32 effect = r_u32(state + 0x44);
-    if (effect != 0) w_u16(effect + 0xe, 2);
+    if (effect != 0)
+        particle_trails.SetBirdLifetime(effect, 2);
     switch (r_u32(object + 0x150))
     {
     case 0: G3BirdIdle(object, frame); break;
@@ -358,7 +346,7 @@ void G3BirdUpdate(uint32 object, uint32 game, uint32 module_base, uint32 guest_s
     G3BirdClampBounds(object);
 }
 
-uint32 G3BirdMoveTo(uint32 object, uint32 speed, uint32 turn, uint32 target, uint32 flags, uint32 guest_stack)
+uint32 G3BirdMoveTo(uint32 object, uint32 speed, uint32 turn, const uint8 *target, uint32 flags, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x000011f8, "G3L_38");
     uint32 frame = guest_stack - 0x38;
@@ -371,16 +359,12 @@ uint32 G3BirdMoveTo(uint32 object, uint32 speed, uint32 turn, uint32 target, uin
     {
         w_u32(object + 0x10, r_u32(object + 0x10) & 0xf7ffffff);
         {
-            uint32 source = target;
             uint32 destination = object + 0x58;
-            uint32 high_address = source + 3;
-            uint32 high_lane = high_address & 3;
-            uint32 lane = source & 3;
-            uint32 high = r_masked_u32(high_address & 0xfffffffc, (1 << (high_lane + 1)) - 1);
-            uint32 low = r_masked_u32(source & 0xfffffffc, (15 << lane) & 15);
-            uint32 keep = lane == 0 ? 0 : 0xffffffff << ((4 - lane) * 8);
-            uint32 value = ((high << ((3 - high_lane) * 8)) & keep) | (low >> (lane * 8));
-            uint32 z = (uint32)r_s16(source + 4);
+            uint32 value = (uint32)ReadLe16(target) | ((uint32)ReadLe16(target + 2) << 16);
+            uint32 z = (uint32)(sint16)ReadLe16(target + 4);
+            uint32 high_address;
+            uint32 high_lane;
+            uint32 lane;
             high_address = destination + 3;
             high_lane = high_address & 3;
             lane = destination & 3;
@@ -389,7 +373,7 @@ uint32 G3BirdMoveTo(uint32 object, uint32 speed, uint32 turn, uint32 target, uin
             w_u16(destination + 4, z);
         }
     }
-    if (target != 0 && (flags & 0x100) == 0) G3BirdApproachHeight80036E9C((uint32)(sint16)speed, (uint32)r_s16(target + 4), object);
+    if (target != 0 && (flags & 0x100) == 0) G3BirdApproachHeight80036E9C((uint32)(sint16)speed, (uint32)(sint16)ReadLe16(target + 4), object);
     return result;
 }
 
@@ -401,7 +385,7 @@ uint32 G3BirdTurnTo(uint32 object, uint32 point, uint32 guest_stack)
     sint32 y = r_s16(object + 0x5a);
     sint32 point_y = r_s16(point + 2);
     sint32 point_x = r_s16(point);
-    uint32 angle = G3Function8002F240((uint32)(y - point_y), (uint32)(x - point_x), frame);
+    uint32 angle = G3AngleFromXY((uint32)(y - point_y), (uint32)(x - point_x));
     uint32 target = ((uint32)(sint16)angle + 0x2c00) & 0xfff;
     G3Function80038AA8(object + 0x64, target, 0x80);
     uint32 current = ((uint32)r_s16(object + 0x64) + 0x2000) & 0xfff;
@@ -413,7 +397,7 @@ uint32 G3BirdTurnTo(uint32 object, uint32 point, uint32 guest_stack)
 uint32 G3BirdHomeRange(uint32 object)
 {
     FUNCTION_MARKER(0x00001344, "G3L_38");
-    uint32 player = r_u32(0x8009efc4);
+    uint32 player = player_lifecycle.object_address;
     uint32 attachment = r_u32(object + 0x20);
     sint32 player_x = r_s16(player + 0x58);
     sint32 home_x = r_s16(attachment + 0x10);
@@ -431,7 +415,7 @@ uint32 G3BirdAttackRange(uint32 object, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x0000139c, "G3L_38");
     uint32 frame = guest_stack - 0x20;
-    uint32 player = r_u32(0x8009efc4);
+    uint32 player = player_lifecycle.object_address;
     sint32 object_x = r_s16(object + 0x58);
     sint32 player_x = r_s16(player + 0x58);
     uint32 x = (uint32)(player_x - object_x);
@@ -446,18 +430,18 @@ uint32 G3BirdAttackRange(uint32 object, uint32 guest_stack)
     return (sint32)distance < (sint32)(radius * radius) ? 1 : 0;
 }
 
-uint32 G3BirdNear(uint32 object, uint32 point, uint32 radius)
+uint32 G3BirdNear(uint32 object, const uint8 *point, uint32 radius)
 {
     FUNCTION_MARKER(0x00001434, "G3L_38");
-    uint32 x = (uint32)r_s16(point);
+    uint32 x = (uint32)(sint16)ReadLe16(point);
     sint32 object_x = r_s16(object + 0x58);
     if ((sint32)(x - radius) >= object_x) return 0;
     if (object_x >= (sint32)(x + radius)) return 0;
-    uint32 y = (uint32)r_s16(point + 2);
+    uint32 y = (uint32)(sint16)ReadLe16(point + 2);
     sint32 object_y = r_s16(object + 0x5a);
     if ((sint32)(y - radius) >= object_y) return 0;
     if (object_y >= (sint32)(y + radius)) return 0;
-    uint32 z = (uint32)r_s16(point + 4);
+    uint32 z = (uint32)(sint16)ReadLe16(point + 4);
     sint32 object_z = r_s16(object + 0x5c);
     if ((sint32)(z - radius) >= object_z) return 0;
     return object_z < (sint32)(z + radius) ? 1 : 0;
@@ -515,7 +499,7 @@ void G3BirdCollide(uint32 object, uint32 game, uint32 guest_stack)
     uint32 frame = guest_stack - 0x18;
     uint32 contact = r_u32(object + 0xb0);
     uint32 other = r_u32(contact + 0x14);
-    uint32 player = r_u32(0x8009efc4);
+    uint32 player = player_lifecycle.object_address;
     if (other != player) return;
     uint32 state = object + 0x104;
     if (r_u32(object + 0x150) != 3) return;
@@ -539,43 +523,46 @@ void G3BirdFragments(uint32 object, uint32 guest_stack)
     sint32 remaining = r_s16(state + 0x2e);
     while (remaining > 0)
     {
-        sint32 random = (sint32)G3SdkRandom80027FA8();
+        sint32 random = (sint32)game_random.Next();
         uint32 range_bits = r_u16(state + 0x30);
         sint32 range = (sint16)range_bits;
         sint32 remainder = range == 0 ? random : random == (sint32)0x80000000 && range == -1 ? 0 : random % range;
         uint32 raw_x = (uint32)remainder - (uint32)(range / 2);
-        random = (sint32)G3SdkRandom80027FA8();
+        random = (sint32)game_random.Next();
         range_bits = r_u16(state + 0x30);
         range = (sint16)range_bits;
         remainder = range == 0 ? random : random == (sint32)0x80000000 && range == -1 ? 0 : random % range;
         uint32 raw_y = (uint32)remainder - (uint32)(range / 2);
-        random = (sint32)G3SdkRandom80027FA8();
+        random = (sint32)game_random.Next();
         range_bits = r_u16(state + 0x30);
         range = (sint16)range_bits;
         sint32 half = range / 2;
         remainder = half == 0 ? random : random == (sint32)0x80000000 && half == -1 ? 0 : random % half;
         uint32 raw_z = (uint32)remainder + (uint32)(range / 4);
-        random = (sint32)G3SdkRandom80027FA8();
+        random = (sint32)game_random.Next();
         range = r_s16(state + 0x30);
         sint32 z = (sint16)raw_z;
         remainder = z == 0 ? random : random == (sint32)0x80000000 && z == -1 ? 0 : random % z;
         uint32 scalar = (uint32)remainder * (uint32)(range / 16) + (uint32)(range / 4);
         sint32 x = (sint16)raw_x;
         sint32 y = (sint16)raw_y;
-        w_u16(frame + 0x10, r_u16(object + 0x58) + (uint32)x * 2);
-        w_u16(frame + 0x12, r_u16(object + 0x5a) + (uint32)y * 2);
-        w_u16(frame + 0x14, r_u16(object + 0x5c) + (uint32)z * 2 + 300);
+        SVECTOR effect_position;
+        effect_position.vx = (sint16)(r_u16(object + 0x58) + (uint32)x * 2);
+        effect_position.vy = (sint16)(r_u16(object + 0x5a) + (uint32)y * 2);
+        effect_position.vz = (sint16)(r_u16(object + 0x5c) + (uint32)z * 2 + 300);
         uint32 resource = r_u32(state + 0x34);
         uint32 table = r_u32(resource + 0xc);
-        uint32 pool = r_u32(0x800a27fc);
+        uint32 pool = game_progress.effect_pool_address;
         uint32 mesh = r_u32(table);
-        uint32 effect = G3Function800444E4(frame + 0x10, mesh, pool, (uint32)(sint16)scalar, frame);
+        uint32 effect = SpawnEffectPair((const uint8 *)&effect_position, mesh, pool, (uint32)(sint16)scalar);
         if (effect != 0)
         {
-            uint32 result = G3Function800449F0(effect, (uint32)x, (uint32)y, (uint32)z, effect);
-            result = G3Function80044A40(effect, 0, 0, 0xffffffff, result);
-            G3Function80044878(effect, object + 0x68, &result);
-            G3Function80045920(effect, frame);
+            uint32 result = SetEffectPairVelocity(effect, (uint32)x, (uint32)y, (uint32)z, effect);
+            result = SetEffectPairAcceleration(effect, 0, 0, 0xffffffff, result);
+            sint16 scale_x = r_s16(object + 0x68);
+            sint16 scale_z = r_s16(object + 0x6c);
+            ScaleEffectPair(effect, scale_x, scale_z, &result);
+            RandomizeEffectRotation(effect, frame);
         }
         --remaining;
     }
@@ -594,7 +581,7 @@ void G3BirdDamage(uint32 object, uint32 game, uint32 module_base, uint32 guest_s
     bool destroy = (sint16)health <= 0;
     if (!destroy)
     {
-        uint32 player = r_u32(0x8009efc4);
+        uint32 player = player_lifecycle.object_address;
         destroy = (r_u32(player + 0x134) & 2) != 0;
     }
     if (destroy)
@@ -605,7 +592,7 @@ void G3BirdDamage(uint32 object, uint32 game, uint32 module_base, uint32 guest_s
         uint32 effect = r_u32(state + 0x44);
         if (effect != 0)
         {
-            w_u16(effect + 0xe, 0);
+            particle_trails.SetBirdLifetime(effect, 0);
             w_u32(state + 0x44, 0);
         }
     }
@@ -622,54 +609,13 @@ void G3BirdDamage(uint32 object, uint32 game, uint32 module_base, uint32 guest_s
     G3BirdFragments(object, frame);
 }
 
-void G3BirdPersistentEffect(uint32 object, uint32 module_base, uint32 guest_stack)
+void G3BirdPersistentEffect(uint32 object, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x00001960, "G3L_38");
-    uint32 frame = guest_stack - 0x30;
     uint32 state = object + 0x104;
     if (r_s16(state + 0x1a) != 5) return;
     if (r_u32(state + 0x44) != 0) return;
-    uint32 effect = G3Function800757B0(object, 0, 2, 0x10, frame);
-    w_u32(state + 0x44, effect);
-    if (effect != 0)
-    {
-        {
-            uint32 source = module_base + 0x1a1c;
-            uint32 destination = frame + 0x10;
-            uint32 high_address = source + 3;
-            uint32 high_lane = high_address & 3;
-            uint32 lane = source & 3;
-            uint32 high = r_masked_u32(high_address & 0xfffffffc, (1 << (high_lane + 1)) - 1);
-            uint32 low = r_masked_u32(source & 0xfffffffc, (15 << lane) & 15);
-            uint32 keep = lane == 0 ? 0 : 0xffffffff << ((4 - lane) * 8);
-            uint32 value = ((high << ((3 - high_lane) * 8)) & keep) | (low >> (lane * 8));
-            high_address = destination + 3;
-            high_lane = high_address & 3;
-            lane = destination & 3;
-            w_masked_u32(high_address & 0xfffffffc, value >> ((3 - high_lane) * 8), (1 << (high_lane + 1)) - 1);
-            w_masked_u32(destination & 0xfffffffc, value << (lane * 8), (15 << lane) & 15);
-        }
-        {
-            uint32 source = module_base + 0x1a1c;
-            uint32 destination = frame + 0x18;
-            uint32 high_address = source + 3;
-            uint32 high_lane = high_address & 3;
-            uint32 lane = source & 3;
-            uint32 high = r_masked_u32(high_address & 0xfffffffc, (1 << (high_lane + 1)) - 1);
-            uint32 low = r_masked_u32(source & 0xfffffffc, (15 << lane) & 15);
-            uint32 keep = lane == 0 ? 0 : 0xffffffff << ((4 - lane) * 8);
-            uint32 value = ((high << ((3 - high_lane) * 8)) & keep) | (low >> (lane * 8));
-            high_address = destination + 3;
-            high_lane = high_address & 3;
-            lane = destination & 3;
-            w_masked_u32(high_address & 0xfffffffc, value >> ((3 - high_lane) * 8), (1 << (high_lane + 1)) - 1);
-            w_masked_u32(destination & 0xfffffffc, value << (lane * 8), (15 << lane) & 15);
-        }
-        effect = r_u32(state + 0x44);
-        uint32 result = G3Function8007597C(effect, 2, frame + 0x20, frame, 0);
-        effect = r_u32(state + 0x44);
-        G3Function80075924(effect, frame + 0x10, frame + 0x18, result);
-    }
+    particle_trails.AttachBirdEmitter(object, state);
 }
 
 uint32 G3BoingerEvent(uint32 object, uint32 game, uint32 message, uint32 payload, uint32 guest_stack)
@@ -713,7 +659,7 @@ void G3BoingerInitialize(uint32 object, uint32 guest_stack)
     uint32 frame = guest_stack - 0x30;
     uint32 resource = r_u32(object + 0x1c);
     uint32 data = r_u32(resource + 0x1c);
-    uint32 player = r_u32(0x8009efc4);
+    uint32 player = player_lifecycle.object_address;
     uint32 override_data = r_u32(object + 0x28);
     uint32 player_state = r_u32(player + 0x24);
     uint32 state = object + 0x104;
@@ -760,7 +706,7 @@ void G3BoingerInitialize(uint32 object, uint32 guest_stack)
     w_u32(state + 0x20, r_u32(state + 8) >> 8);
     uint32 intro = r_u32(object + 0x20);
     w_u16(object + 0x6e, 1);
-    uint32 flags = r_u32(intro + 0x18);
+    uint32 flags = level_resources.Placement(intro).flags;
     w_u8(state + 3, (flags & 0x800) != 0 ? 0 : 1);
     (void)frame;
 }
@@ -771,7 +717,7 @@ void G3BoingerUpdate(uint32 object, uint32 game, uint32 guest_stack)
     uint32 frame = guest_stack - 0x28;
     uint32 resource = r_u32(object + 0x1c);
     uint32 animation = r_u16(object + 0x6e);
-    uint32 player = r_u32(0x8009efc4);
+    uint32 player = player_lifecycle.object_address;
     sint32 animation_count = r_s16(resource + 0xa);
     uint32 player_state = r_u32(player + 0x24);
     uint32 state = object + 0x104;
@@ -784,16 +730,16 @@ void G3BoingerUpdate(uint32 object, uint32 game, uint32 guest_stack)
     uint32 mode = r_u32(object + 0x150);
     if (mode == 1)
     {
-        player = r_u32(0x8009efc4);
+        player = player_lifecycle.object_address;
         w_u32(object + 0x150, 0);
         uint32 flags = r_u32(player + 0x154);
         w_u8(state + 2, (flags & 0xa0) != 0 ? 1 : 0);
-        player = r_u32(0x8009efc4);
+        player = player_lifecycle.object_address;
         bool accepted = G3PlayerBounceOverride80078728(player) != 0;
         if (!accepted)
         {
             uint32 selection = r_u8(state + 2);
-            player = r_u32(0x8009efc4);
+            player = player_lifecycle.object_address;
             uint32 speed = r_u32(state + selection * 12 + 0xc);
             uint32 target = r_u32(player + 0xec);
             uint32 result = 0;
@@ -804,14 +750,14 @@ void G3BoingerUpdate(uint32 object, uint32 game, uint32 guest_stack)
         if (!accepted)
             return;
         uint32 selection = r_u8(state + 2);
-        player = r_u32(0x8009efc4);
+        player = player_lifecycle.object_address;
         uint32 target = r_u32(player + 0xec);
         uint32 selected_animation = r_u16(state + selection * 12 + 6);
         if (target != 0)
             G3DispatchStateEvent(target, player, game, 1005, selected_animation, frame);
         selection = r_u8(state + 2);
         uint32 acceleration = r_u32(state + selection * 12 + 8);
-        player = r_u32(0x8009efc4);
+        player = player_lifecycle.object_address;
         uint32 speed = acceleration >> 8;
         w_u32(state + 0x20, speed);
         target = r_u32(player + 0xec);
@@ -829,8 +775,8 @@ void G3BoingerUpdate(uint32 object, uint32 game, uint32 guest_stack)
         w_u32(state + 0x1c, initial_speed);
         if (script != 0)
         {
-            player = r_u32(0x8009efc4);
-            G3Function80018DE0(player, script + 4, frame);
+            player = player_lifecycle.object_address;
+            script_suspension.RunObjectScript(player, script + 4, frame);
         }
         return;
     }
@@ -860,7 +806,7 @@ void G3BoingerUpdate(uint32 object, uint32 game, uint32 guest_stack)
     uint32 selection = r_u8(state + 2);
     uint32 accumulated = r_u32(state + 0x1c);
     uint32 acceleration = r_u32(state + selection * 12 + 8);
-    player = r_u32(0x8009efc4);
+    player = player_lifecycle.object_address;
     accumulated -= acceleration;
     w_u32(state + 0x1c, accumulated);
     uint32 actual_speed = r_u32(player + 0x10c);
@@ -876,12 +822,12 @@ void G3BoingerUpdate(uint32 object, uint32 game, uint32 guest_stack)
             correction += 0xff;
         w_u32(state + 0x20, (uint32)((sint32)correction >> 8));
     }
-    player = r_u32(0x8009efc4);
+    player = player_lifecycle.object_address;
     speed = r_u32(state + 0x20);
     uint32 target = r_u32(player + 0xec);
     G3DispatchStateEvent(target, object, game, 1006, speed, frame);
     selection = r_u8(state + 2);
-    player = r_u32(0x8009efc4);
+    player = player_lifecycle.object_address;
     uint32 selected_animation = r_u16(state + selection * 12 + 6);
     target = r_u32(player + 0xec);
     G3DispatchStateEvent(target, object, game, 1005, selected_animation, frame);
@@ -914,31 +860,31 @@ void G3BoingerConfigure(uint32 object, uint32 payload)
         w_u8(state + 3, r_u8(state + 3) == 0 ? 1 : 0);
     uint32 enabled = r_u8(state + 3);
     uint32 intro = r_u32(object + 0x20);
-    uint32 flags = r_u32(intro + 0x18);
-    w_u32(intro + 0x18, enabled != 0 ? flags & 0xfffff7ff : flags | 0x800);
+    uint32 flags = level_resources.Placement(intro).flags;
+    level_resources.Placement(intro).flags = enabled != 0 ? flags & 0xfffff7ff : flags | 0x800;
 }
 
-uint32 G3BomberEvent(uint32 object, uint32 game, uint32 message, uint32 module_base, uint32 guest_stack)
+uint32 G3BomberEvent(uint32 object, uint32 game, uint32 message, uint32, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x00000000, "G3L_58");
     uint32 frame = guest_stack - 0x18;
     switch (message)
     {
     case 1:
-        G3BomberInitialize(object, module_base, frame);
+        G3BomberInitialize(object, frame);
         return 1;
     case 2:
-        G3BomberUpdate(object, game, module_base, frame);
+        G3BomberUpdate(object, game, frame);
         return 1;
     case 3:
-        G3BomberCollide(object, module_base, frame);
+        G3BomberCollide(object, frame);
         return 1;
     default:
         return 0;
     }
 }
 
-void G3BomberConfigure(uint32 object, uint32 commands, uint32 module_base, uint32 guest_stack)
+void G3BomberConfigure(uint32 object, uint32 commands, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x0000007c, "G3L_58");
     uint32 frame = guest_stack - 0x30;
@@ -951,12 +897,9 @@ void G3BomberConfigure(uint32 object, uint32 commands, uint32 module_base, uint3
         uint32 kind = (uint32)(sint32)(sint16)(r_u16(frame + 0x10) - 1);
         if (kind >= 0xa8)
             continue;
-        uint32 target = r_u32(module_base + 0xef4 + kind * 4) - module_base;
-        switch (target)
+        switch (kind)
         {
-        case 0xac:
-            break;
-        case 0x100:
+        case 0:
         {
             uint32 data = r_u32(frame + 0x14);
             uint32 value = r_u16(data);
@@ -970,18 +913,18 @@ void G3BomberConfigure(uint32 object, uint32 commands, uint32 module_base, uint3
             }
             break;
         }
-        case 0x14c:
-        case 0x2d4:
-        case 0x31c:
-        case 0x350:
+        case 48:
+        case 84:
+        case 166:
+        case 167:
         {
             uint32 data = r_u32(frame + 0x14);
             sint32 scaled = (sint32)((uint32)r_s16(data) << 12);
-            uint32 offset = target == 0x14c ? 0x1e : target == 0x2d4 ? 0x2e : target == 0x31c ? 0x4a : 0x50;
+            uint32 offset = kind == 48 ? 0x1e : kind == 84 ? 0x2e : kind == 166 ? 0x4a : 0x50;
             w_u16(state + offset, (uint32)(scaled / 3600));
             break;
         }
-        case 0x180:
+        case 89:
         {
             uint32 source = r_u32(frame + 0x14);
             uint32 high_address = source + 3;
@@ -1001,15 +944,15 @@ void G3BomberConfigure(uint32 object, uint32 commands, uint32 module_base, uint3
             w_u16(destination + 4, last);
             break;
         }
-        case 0x1e4:
+        case 81:
         {
             uint32 data = r_u32(frame + 0x14);
-            uint32 game = r_u32(0x80097048);
-            uint32 resource = G3FindLevelResource800397B0(data, game);
+            uint32 game = game_progress.game_root_address;
+            uint32 resource = G3FindGameResource(data, game);
             w_u32(state + 0xc, resource);
             break;
         }
-        case 0x214:
+        case 95:
         {
             sint32 size = r_s16(frame + 0x18);
             uint32 data = r_u32(frame + 0x14);
@@ -1017,7 +960,7 @@ void G3BomberConfigure(uint32 object, uint32 commands, uint32 module_base, uint3
             w_u16(state + 0x14, (uint32)(size / 6));
             break;
         }
-        case 0x270:
+        case 149:
         {
             uint32 data = r_u32(frame + 0x14);
             uint32 value = r_u16(data);
@@ -1026,48 +969,43 @@ void G3BomberConfigure(uint32 object, uint32 commands, uint32 module_base, uint3
             w_u16(state + 0x46, value);
             break;
         }
-        case 0x1a8:
-        case 0x1bc:
-        case 0x1d0:
-        case 0x200:
-        case 0x248:
-        case 0x25c:
-        case 0x290:
-        case 0x2a4:
-        case 0x2b8:
-        case 0x308:
+        case 91:
+        case 90:
+        case 117:
+        case 141:
+        case 93:
+        case 60:
+        case 104:
+        case 156:
+        case 136:
+        case 159:
         {
             uint32 data = r_u32(frame + 0x14);
             uint32 value = r_u16(data);
             uint32 offset = 0;
-            switch (target)
+            switch (kind)
             {
-            case 0x1a8: offset = 0x28; break;
-            case 0x1bc: offset = 0x2a; break;
-            case 0x1d0: offset = 0x32; break;
-            case 0x200: offset = 0x3a; break;
-            case 0x248: offset = 0x3e; break;
-            case 0x25c: offset = 0x42; break;
-            case 0x290: offset = 0x48; break;
-            case 0x2a4: offset = 0x2c; break;
-            case 0x2b8: offset = 0x2c; value = 0u - value; break;
-            case 0x308: offset = 0x30; break;
+            case 91: offset = 0x28; break;
+            case 90: offset = 0x2a; break;
+            case 117: offset = 0x32; break;
+            case 141: offset = 0x3a; break;
+            case 93: offset = 0x3e; break;
+            case 60: offset = 0x42; break;
+            case 104: offset = 0x48; break;
+            case 156: offset = 0x2c; break;
+            case 136: offset = 0x2c; value = 0u - value; break;
+            case 159: offset = 0x30; break;
             }
             w_u16(state + offset, value);
             break;
         }
         default:
-            {
-#ifndef NDEBUG
-            fprintf(stderr, "Unresolved Bomber property target %08x\n", (unsigned int)(target + module_base));
-#endif
-            }
-            abort();
+            break;
         }
     }
 }
 
-void G3BomberInitialize(uint32 object, uint32 module_base, uint32 guest_stack)
+void G3BomberInitialize(uint32 object, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x0000039c, "G3L_58");
     uint32 frame = guest_stack - 0x20;
@@ -1099,7 +1037,7 @@ void G3BomberInitialize(uint32 object, uint32 module_base, uint32 guest_stack)
     w_u16(state + 0x4a, 0);
     uint32 resource = r_u32(object + 0x1c);
     uint32 commands = r_u32(resource + 0x1c);
-    G3BomberConfigure(object, commands, module_base, frame);
+    G3BomberConfigure(object, commands, frame);
     commands = r_u32(object + 0x28);
     if (commands != 0)
     {
@@ -1117,7 +1055,7 @@ void G3BomberInitialize(uint32 object, uint32 module_base, uint32 guest_stack)
             w_u32(state + 8, commands);
             commands += 4;
         }
-        G3BomberConfigure(object, commands, module_base, frame);
+        G3BomberConfigure(object, commands, frame);
     }
     w_u32(object + 0x150, 4);
     w_u16(object + 0x6e, 0);
@@ -1154,7 +1092,7 @@ void G3BomberInitialize(uint32 object, uint32 module_base, uint32 guest_stack)
 void G3BomberPredictPoint(uint32 output, uint32 factor)
 {
     FUNCTION_MARKER(0x00000538, "G3L_58");
-    uint32 player = r_u32(0x8009efc4);
+    uint32 player = player_lifecycle.object_address;
     uint32 state = r_u32(player + 0x24);
     uint32 index = (uint32)r_s16(state + 0xe0);
     uint32 table = r_u32(state + 0x2c);
@@ -1165,19 +1103,19 @@ void G3BomberPredictPoint(uint32 output, uint32 factor)
     uint32 distance = (uint32)((sint32)product >> 2);
     uint32 cosine = G3Function8005B470(heading);
     product = distance * cosine;
-    player = r_u32(0x8009efc4);
+    player = player_lifecycle.object_address;
     uint32 x = r_u16(player + 0xdc);
     w_u16(output, x + (uint32)((sint32)product >> 12));
     uint32 sine = G3Function8005B590(heading);
     product = distance * sine;
-    player = r_u32(0x8009efc4);
+    player = player_lifecycle.object_address;
     uint32 y = r_u16(player + 0xde);
     w_u16(output + 2, y + (uint32)((sint32)product >> 12));
     uint32 z = r_u16(player + 0xe0);
     w_u16(output + 4, z);
 }
 
-void G3BomberCollide(uint32 object, uint32 module_base, uint32 guest_stack)
+void G3BomberCollide(uint32 object, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x00000e0c, "G3L_58");
     uint32 frame = guest_stack - 0x28;
@@ -1187,12 +1125,12 @@ void G3BomberCollide(uint32 object, uint32 module_base, uint32 guest_stack)
     G3Function8003C548(contact, frame + 0x10, frame + 0x11);
     uint32 resource = r_u32(other + 0x1c);
     uint32 name = r_u32(resource + 0x20);
-    uint32 expected = r_u32(module_base + 0x11b4);
+    uint32 expected = 0x626b6177;
     uint32 actual = r_u32(name);
     if (actual != expected)
         return;
     actual = r_u32(name + 4);
-    expected = r_u32(module_base + 0x11b8);
+    expected = 0x5f6c6c61;
     if (actual != expected)
         return;
     if (r_u32(other + 0x150) != 2 || r_u32(object + 0x150) == 0)
@@ -1212,7 +1150,7 @@ void G3BomberCollide(uint32 object, uint32 module_base, uint32 guest_stack)
     }
 }
 
-void G3BomberUpdate(uint32 object, uint32 game, uint32 module_base, uint32 guest_stack)
+void G3BomberUpdate(uint32 object, uint32 game, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x00000610, "G3L_58");
     uint32 frame = guest_stack - 0x58;
@@ -1220,11 +1158,10 @@ void G3BomberUpdate(uint32 object, uint32 game, uint32 module_base, uint32 guest
     uint32 state = object + 0x104;
     if (mode >= 8)
         return;
-    uint32 target = r_u32(module_base + 0x1194 + mode * 4) - module_base;
     uint32 flags;
-    switch (target)
+    switch (mode)
     {
-    case 0x668:
+    case 0:
     {
         flags = r_u32(object + 0x14);
         w_u32(object + 0x14, flags & ~0x10u);
@@ -1297,11 +1234,11 @@ void G3BomberUpdate(uint32 object, uint32 game, uint32 module_base, uint32 guest
         }
         return;
     }
-    case 0x7e8:
+    case 1:
     {
         G3Function80029F0C(object, 0xffffffff, frame);
         uint32 timer = r_u16(state + 0x3c);
-        uint32 player = r_u32(0x8009efc4);
+        uint32 player = player_lifecycle.object_address;
         w_u16(state + 0x3c, timer + 1);
         uint32 other = r_u16(player + 0x58);
         uint32 own = r_u16(object + 0x58);
@@ -1322,7 +1259,7 @@ void G3BomberUpdate(uint32 object, uint32 game, uint32 module_base, uint32 guest
         uint32 square_z = z * z;
         w_u16(frame + 0x24, dz);
         uint32 distance = square_x + square_y + square_z;
-        uint32 heading = G3Function8002F240(y, x, frame);
+        uint32 heading = G3AngleFromXY(y, x);
         sint32 radius = r_s32(state + 4);
         if ((sint32)distance >= radius)
         {
@@ -1342,14 +1279,14 @@ void G3BomberUpdate(uint32 object, uint32 game, uint32 module_base, uint32 guest
         w_u16(state + 0x38, 0);
         return;
     }
-    case 0x8ec:
+    case 2:
     {
         flags = r_u32(object + 0x14);
         w_u32(object + 0x14, flags & ~0x10u);
         G3Function80029F0C(object, 0xffffffff, frame);
         if (r_s16(state + 0x38) == 0)
         {
-            uint32 player = r_u32(0x8009efc4);
+            uint32 player = player_lifecycle.object_address;
             uint32 own = r_u16(object + 0x58);
             uint32 other = r_u16(player + 0x58);
             uint32 dx = other - own;
@@ -1361,7 +1298,7 @@ void G3BomberUpdate(uint32 object, uint32 game, uint32 module_base, uint32 guest
             other = r_u16(player + 0x5c);
             own = r_u16(object + 0x5c);
             w_u16(frame + 0x24, other - own);
-            uint32 heading = G3Function8002F240((uint32)(sint32)(sint16)dy, (uint32)(sint32)(sint16)dx, frame);
+            uint32 heading = G3AngleFromXY((uint32)(sint32)(sint16)dy, (uint32)(sint32)(sint16)dx);
             uint32 step = (uint32)r_s16(state + 0x1e);
             G3Function80038AA8(object + 0x64, (uint32)(sint32)(sint16)(heading + 0x400), step);
             sint32 animation_frame = r_s16(object + 0x5e);
@@ -1372,7 +1309,7 @@ void G3BomberUpdate(uint32 object, uint32 game, uint32 module_base, uint32 guest
                 w_u16(state + 0x38, 1);
                 if (resource != 0)
                 {
-                    uint32 projectile = G3Function8002A454(object, resource, frame);
+                    uint32 projectile = G3SpawnResourceObject(object, resource, frame);
                     if (projectile != 0)
                     {
                         uint32 bone = (uint32)r_s16(state + 0x28);
@@ -1409,7 +1346,7 @@ void G3BomberUpdate(uint32 object, uint32 game, uint32 module_base, uint32 guest
                         uint32 projectile_y = (uint32)r_s16(projectile + 0x5a);
                         uint32 target_x = (uint32)r_s16(frame + 0x28);
                         uint32 projectile_x = (uint32)r_s16(projectile + 0x58);
-                        uint32 projectile_heading = G3Function8002F240(target_y - projectile_y, target_x - projectile_x, frame);
+                        uint32 projectile_heading = G3AngleFromXY(target_y - projectile_y, target_x - projectile_x);
                         w_u16(projectile + 0x64, projectile_heading + 0x400);
                         uint32 speed = (uint32)r_s16(state + 0x2c);
                         uint32 gravity = (uint32)r_s16(state + 0x32);
@@ -1451,10 +1388,10 @@ void G3BomberUpdate(uint32 object, uint32 game, uint32 module_base, uint32 guest
         w_u16(state + 0x3c, 0);
         return;
     }
-    case 0xccc:
+    case 4:
     {
         G3Function80029F0C(object, 0xffffffff, frame);
-        uint32 player = r_u32(0x8009efc4);
+        uint32 player = player_lifecycle.object_address;
         uint32 own = r_u16(object + 0x58);
         uint32 other = r_u16(player + 0x58);
         w_u16(frame + 0x20, other - own);
@@ -1481,26 +1418,22 @@ void G3BomberUpdate(uint32 object, uint32 game, uint32 module_base, uint32 guest
         w_u16(object + 0x5e, 0);
         return;
     }
-    case 0xc2c:
-    case 0xd88:
+    case 3:
+    case 5:
         flags = r_u32(object + 0x14);
         w_u32(object + 0x14, flags & ~0x10u);
         G3Function80029F0C(object, 0xffffffff, frame);
         if ((r_u32(object + 0x14) & 0x10) == 0)
             return;
-        if (target == 0xc2c && r_u32(state + 0x10) != 0)
+        if (mode == 3 && r_u32(state + 0x10) != 0)
             goto ChooseNext;
         goto EnterWait;
-    case 0xddc:
+    case 6:
+    case 7:
         G3Function80038798(object, 0, 0, frame);
         return;
     default:
-        {
-#ifndef NDEBUG
-        fprintf(stderr, "Unresolved Bomber update target %08x\n", (unsigned int)(target + module_base));
-#endif
-        }
-        abort();
+        return;
     }
 EnterWait:
     w_u32(object + 0x150, 1);
@@ -1516,7 +1449,7 @@ ChooseNext:
     w_u32(object + 0x150, 0);
     w_u16(object + 0x6e, 2);
     w_u16(object + 0x5e, 0);
-    uint32 random = G3SdkRandom80027FA8();
+    uint32 random = game_random.Next();
     sint32 divisor = r_s16(state + 0x14) - 1;
     uint32 remainder = divisor == 0 ? random : (uint32)((sint64)(sint32)random % divisor);
     uint32 current = r_u16(state + 0x16);
@@ -1530,29 +1463,28 @@ ChooseNext:
     w_u16(state + 0x1c, 0);
 }
 
-uint32 G3BouncerEvent(uint32 object, uint32 game, uint32 message, uint32 payload, uint32 module_base, uint32 guest_stack)
+uint32 G3BouncerEvent(uint32 object, uint32 game, uint32 message, uint32 payload, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x00000000, "G3L_08");
     uint32 frame = guest_stack - 0x18;
     uint32 index = message - 1;
     if (index >= 9)
         return 0;
-    uint32 target = r_u32(module_base + 0xb74 + index * 4);
-    switch (target - module_base)
+    switch (index)
     {
-    case 0x3c:
+    case 0:
         G3BouncerInitialize(object);
         return 1;
-    case 0x4c:
+    case 1:
         G3BouncerUpdate(object, frame);
         return 1;
-    case 0x5c:
+    case 2:
         G3BouncerCollide(object, game, frame);
         return 1;
-    case 0x6c:
+    case 7:
         G3BouncerDamage(object, payload, frame);
         return 1;
-    case 0x7c:
+    case 8:
     {
         uint32 flags = r_u32(object + 0x10);
         uint32 value = r_u16(payload + 8);
@@ -1560,15 +1492,8 @@ uint32 G3BouncerEvent(uint32 object, uint32 game, uint32 message, uint32 payload
         w_u32(object + 0x10, flags | 0x80);
         return 1;
     }
-    case 0x94:
-        return 0;
     default:
-        {
-#ifndef NDEBUG
-        fprintf(stderr, "G3 unresolved bouncer event target %08X\n", (unsigned int)target);
-#endif
-        }
-        abort();
+        return 0;
     }
 }
 
@@ -1693,14 +1618,14 @@ void G3BouncerUpdate(uint32 object, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x00000210, "G3L_08");
     uint32 frame = guest_stack - 0x40;
-    uint32 player = r_u32(0x8009efc4);
+    uint32 player = player_lifecycle.object_address;
     uint32 object_x = (uint32)r_s16(object + 0x58);
     uint32 delta_x = (uint32)r_s16(player + 0x58) - object_x;
     uint32 player_y = (uint32)r_s16(player + 0x5a);
     uint32 delta_y = player_y - (uint32)r_s16(object + 0x5a);
     uint32 distance = delta_x * delta_x + delta_y * delta_y;
     uint32 state = object + 0x104;
-    uint32 heading = G3Function8002F240(delta_y, delta_x, frame);
+    uint32 heading = G3AngleFromXY(delta_y, delta_x);
     uint32 home_yaw = r_u16(state + 0x28);
     sint32 mode = r_s16(state + 0xa);
     uint32 relative = (((heading + 0x400) & 0xfff) - home_yaw) & 0xfff;
@@ -1753,7 +1678,7 @@ void G3BouncerUpdate(uint32 object, uint32 guest_stack)
                     uint32 target_y;
                     if ((sint32)distance <= 0x000f4240)
                     {
-                        player = r_u32(0x8009efc4);
+                        player = player_lifecycle.object_address;
                         target_x = r_u16(player + 0x58);
                         target_y = r_u16(player + 0x5a);
                     }
@@ -1838,7 +1763,7 @@ void G3BouncerUpdate(uint32 object, uint32 guest_stack)
         uint32 sine = G3Function8005B470(angle);
         angle = (uint32)r_s16(state + 0x28) + 0x400;
         uint32 cosine = G3Function8005B590(angle);
-        player = r_u32(0x8009efc4);
+        player = player_lifecycle.object_address;
         uint32 home = (uint32)r_s16(object + 0x88);
         uint32 coordinate = (uint32)r_s16(player + 0x58);
         uint32 dot = sine * (home - coordinate);
@@ -1915,7 +1840,7 @@ void G3BouncerUpdate(uint32 object, uint32 guest_stack)
         uint32 y = r_u16(state + 0x10);
         w_u16(object + 0x5a, y);
     }
-    player = r_u32(0x8009efc4);
+    player = player_lifecycle.object_address;
     uint32 player_mode = r_u32(player + 0x154);
     bool bounce_active = false;
     if ((player_mode == 8 || player_mode == 0x80) && r_u32(player + 0x150) == 0 && r_s16(state + 0xa) > 0)
@@ -1967,25 +1892,17 @@ uint32 G3BrkblokEvent(uint32 object, uint32 game, uint32 message, uint32 payload
     uint32 frame = guest_stack - 0x18;
     uint32 index = message - 1;
     if (index >= 12) return 0;
-    uint32 target = r_u32(module_base + 0x14ac + index * 4) - module_base;
-    switch (target)
+    switch (index)
     {
-    case 0x3c: G3BrkblokRestorePosition(payload); return 1;
-    case 0x4c: G3BrkblokRestorePlacements(game, module_base); return 1;
-    case 0x5c: G3BrkblokInitialize(object, module_base, frame); return 1;
-    case 0x6c: G3BrkblokUpdate(object, game, frame); return 1;
-    case 0x7c: G3BrkblokCollide(object, game, frame); return 1;
-    case 0x8c: G3BrkblokPersist(object); return 1;
-    case 0x9c: G3BrkblokDamage(object, game, payload, module_base, frame); return 1;
-    case 0xac: G3BrkblokCommand(object, payload, module_base, frame); return 1;
-    case 0xbc: return 0;
-    default:
-        {
-#ifndef NDEBUG
-        fprintf(stderr, "Unresolved Brkblok event target %08X\n", target + module_base);
-#endif
-        }
-        abort();
+    case 11: G3BrkblokRestorePosition(payload); return 1;
+    case 10: G3BrkblokRestorePlacements(game); return 1;
+    case 0: G3BrkblokInitialize(object, frame); return 1;
+    case 1: G3BrkblokUpdate(object, game, frame); return 1;
+    case 2: G3BrkblokCollide(object, game, frame); return 1;
+    case 3: G3BrkblokPersist(object); return 1;
+    case 7: G3BrkblokDamage(object, game, payload, module_base, frame); return 1;
+    case 8: G3BrkblokCommand(object, payload, frame); return 1;
+    default: return 0;
     }
 }
 
@@ -2013,7 +1930,7 @@ void G3BrkblokPersist(uint32 object)
     w_u16(destination + 4, last);
 }
 
-void G3BrkblokInitialize(uint32 object, uint32 module_base, uint32 guest_stack)
+void G3BrkblokInitialize(uint32 object, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x00000118, "G3L_47");
     uint32 frame = guest_stack - 0x20;
@@ -2024,29 +1941,30 @@ void G3BrkblokInitialize(uint32 object, uint32 module_base, uint32 guest_stack)
     if (commands == 0) commands = r_u32(object + 0x24);
     if (commands != 0)
     {
-        if (G3Function80085AB0(commands, module_base + 0x14dc, frame) != 0) w_u16(state + 0x12, 0);
+        if (G3FindPropertyValue(commands, (const uint8 *)"unbrkble") != 0) w_u16(state + 0x12, 0);
         else
         {
-            uint32 count = G3Function80085AB0(commands, module_base + 0x14e8, frame);
+            uint32 count = G3FindPropertyValue(commands, (const uint8 *)"numcoll_");
             if (count != 0) w_u16(state + 0x10, r_u16(count));
         }
     }
     uint32 placement = r_u32(object + 0x20);
     if (placement == 0) return;
-    uint32 list = r_u32(placement + 4);
+    uint32 list = level_resources.Placement(placement).group;
     if (list == 0) return;
-    sint32 count = r_s32(list);
+    const G3PlacementGroup group = level_resources.Group(list);
+    sint32 count = (sint32)group.count;
     list += 4;
     uint32 previous = 0;
     for (sint32 index = 0; index < count; ++index)
     {
-        uint32 current = r_u32(list);
+        uint32 current = group.members != 0 ? group.members[index] : r_u32(list);
         placement = r_u32(object + 0x20);
         if (current == placement)
         {
             if (previous != 0)
             {
-                uint32 height = r_u16(previous + 0x14);
+                uint32 height = level_resources.Placement(previous).position[2];
                 uint32 z = r_u16(object + 0x5c);
                 w_u16(state, height - z);
             }

@@ -1,6 +1,11 @@
 #include "game_functions.h"
+#include "script_suspension.h"
+#include "archive_queue.h"
+#include "level_selection.h"
 #include "psx.h"
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 uint32 G3Function80071834(uint32 object, uint32 game, uint32 guest_stack)
 {
@@ -12,22 +17,25 @@ uint32 G3Function80071834(uint32 object, uint32 game, uint32 guest_stack)
         uint32 camera = r_u32(game + 0x4c);
         (void)camera;
         uint32 camera_matrix = G3Function8004D9B0();
-        uint32 state = r_u32(0x800a0284);
+        uint32 state = player_lifecycle.contact_workspace_address;
         uint32 direction = state + 0x14;
-        if (G3Function800715BC(frame + 0x30) != 0)
-            G3Function800500C0(direction, frame + 0x30, game, frame);
-        G3Function8002F718(frame + 0x10);
+        uint8 reference[6];
+        if (player_lifecycle.GetPreviousContactNormal(reference) != 0)
+            G3Function800500C0((const uint8 *)psx_addr(direction, 6), reference, game, frame);
+        MATRIX local_matrix;
+        SetIdentityRotation((uint8 *)&local_matrix);
         uint32 angle = (uint32)r_s16(data + 0xc6);
-        G3Function8005BB6C(angle, frame + 0x10, frame);
-        MulMatrix0((MATRIX *)psx_addr(camera_matrix, 20), (MATRIX *)psx_addr(frame + 0x10, 20), (MATRIX *)psx_addr(frame + 0x10, 20));
-        return G3Function800202A4(frame + 0x10, object + 0x60, 0x15, frame);
+        RotateMatrixRowsZ(angle, (uint8 *)&local_matrix);
+        WriteLe16((uint8 *)&local_matrix + 18, r_u16(frame + 0x22));
+        MulMatrix0((MATRIX *)psx_addr(camera_matrix, 20), &local_matrix, &local_matrix);
+        return G3MatrixToAngles((const uint8 *)&local_matrix, (uint8 *)psx_addr(object + 0x60, 8), 0x15);
     }
-    uint32 state = r_u32(0x800a0284);
+    uint32 state = player_lifecycle.contact_workspace_address;
     uint32 result = r_u32(state + 0xc);
     if (result != 0)
     {
         G3Function800726FC(object, game, data, frame);
-        G3Function80071640(object, frame);
+        G3Function80071640(object);
         result = r_u16(data + 0xc6);
         w_u16(object + 0x64, result);
     }
@@ -38,19 +46,20 @@ uint32 G3Function8007193C(uint32 object, uint32 game, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x8007193c, "SLUS_008.06");
     uint32 frame = guest_stack - 0x60;
+    uint8 directions[3][8];
     uint32 matrix = r_u32(object + 0x30);
     uint32 camera = r_u32(game + 0x4c);
     (void)camera;
     uint32 data = r_u32(object + 0x24);
     uint32 column_x = r_u16(matrix);
-    w_u16(frame + 0x10, column_x);
+    WriteLe16(directions[0] + 0, (uint16)(column_x));
     matrix = r_u32(object + 0x30);
     uint32 column_y = r_u16(matrix + 6);
-    w_u16(frame + 0x12, column_y);
+    WriteLe16(directions[0] + 2, (uint16)(column_y));
     matrix = r_u32(object + 0x30);
-    uint32 state = r_u32(0x800a0284);
+    uint32 state = player_lifecycle.contact_workspace_address;
     uint32 column_z = r_u16(matrix + 0xc);
-    w_u16(frame + 0x14, column_z);
+    WriteLe16(directions[0] + 4, (uint16)(column_z));
     uint32 direction = state + 0x14;
     uint32 direction_x = (uint32)r_s16(direction);
     uint32 dot = (uint32)(sint32)(sint16)column_x * direction_x;
@@ -61,43 +70,43 @@ uint32 G3Function8007193C(uint32 object, uint32 game, uint32 guest_stack)
     dot = (uint32)((sint32)dot >> 12);
     uint32 product = dot * direction_x;
     uint32 x = column_x - (uint32)((sint32)product >> 12);
-    w_u16(frame + 0x10, x);
+    WriteLe16(directions[0] + 0, (uint16)(x));
     component = (uint32)r_s16(direction + 2);
     product = dot * component;
     uint32 y = column_y - (uint32)((sint32)product >> 12);
-    w_u16(frame + 0x12, y);
+    WriteLe16(directions[0] + 2, (uint16)(y));
     component = (uint32)r_s16(direction + 4);
     product = dot * component;
     uint32 z = column_z - (uint32)((sint32)product >> 12);
-    w_u16(frame + 0x14, z);
+    WriteLe16(directions[0] + 4, (uint16)(z));
     bool special_mode = false;
     for (uint32 pass = 0; pass < 3; ++pass)
     {
-        uint32 local = frame + 0x10;
+        uint8 *local = directions[0];
         if (pass == 1)
         {
-            uint32 first_y = (uint32)r_s16(frame + 0x12);
+            uint32 first_y = (uint32)(sint16)ReadLe16(directions[0] + 2);
             component = (uint32)r_s16(direction + 4);
             product = first_y * component;
-            uint32 first_z = (uint32)r_s16(frame + 0x14);
+            uint32 first_z = (uint32)(sint16)ReadLe16(directions[0] + 4);
             component = (uint32)r_s16(direction + 2);
             uint32 difference = product - first_z * component;
-            uint32 first_x = (uint32)r_s16(frame + 0x10);
+            uint32 first_x = (uint32)(sint16)ReadLe16(directions[0] + 0);
             x = (uint32)((sint32)difference >> 12);
-            w_u16(frame + 0x18, x);
+            WriteLe16(directions[1] + 0, (uint16)(x));
             component = (uint32)r_s16(direction + 4);
             product = first_x * component;
             component = (uint32)r_s16(direction);
             difference = product - first_z * component;
             y = 0 - (uint32)((sint32)difference >> 12);
-            w_u16(frame + 0x1a, y);
+            WriteLe16(directions[1] + 2, (uint16)(y));
             component = (uint32)r_s16(direction + 2);
             product = first_x * component;
             component = (uint32)r_s16(direction);
             difference = product - first_y * component;
             z = (uint32)((sint32)difference >> 12);
-            w_u16(frame + 0x1c, z);
-            local = frame + 0x18;
+            WriteLe16(directions[1] + 4, (uint16)(z));
+            local = directions[1];
         }
         else if (pass == 2)
         {
@@ -108,16 +117,16 @@ uint32 G3Function8007193C(uint32 object, uint32 game, uint32 guest_stack)
             component = (uint32)r_s16(direction);
             product = direction_z * component;
             x = 0 - (uint32)((sint32)product >> 12);
-            w_u16(frame + 0x20, x);
+            WriteLe16(directions[2] + 0, (uint16)(x));
             component = (uint32)r_s16(direction + 2);
             product = direction_z * component;
             y = 0 - (uint32)((sint32)product >> 12);
-            w_u16(frame + 0x22, y);
+            WriteLe16(directions[2] + 2, (uint16)(y));
             component = (uint32)r_s16(direction + 4);
             product = direction_z * component;
             z = 0x1000 - (uint32)((sint32)product >> 12);
-            w_u16(frame + 0x24, z);
-            local = frame + 0x20;
+            WriteLe16(directions[2] + 4, (uint16)(z));
+            local = directions[2];
         }
         sint32 absolute_x = (sint16)x;
         sint32 absolute_y = (sint16)y;
@@ -152,45 +161,47 @@ uint32 G3Function8007193C(uint32 object, uint32 game, uint32 guest_stack)
         sint32 length = (30 * maximum + 12 * middle + 9 * minimum) / 8;
         if (length != 0)
         {
-            uint32 numerator = (uint32)r_s16(local) << 14;
+            uint32 numerator = (uint32)(sint16)ReadLe16(local) << 14;
             uint32 normalized_x = (uint32)((sint32)numerator / length);
-            numerator = (uint32)r_s16(local + 2) << 14;
+            numerator = (uint32)(sint16)ReadLe16(local + 2) << 14;
             uint32 normalized_y = (uint32)((sint32)numerator / length);
-            numerator = (uint32)r_s16(local + 4) << 14;
+            numerator = (uint32)(sint16)ReadLe16(local + 4) << 14;
             uint32 normalized_z = (uint32)((sint32)numerator / length);
-            w_u16(local, normalized_x);
-            w_u16(local + 2, normalized_y);
-            w_u16(local + 4, normalized_z);
+            WriteLe16(local, (uint16)(normalized_x));
+            WriteLe16(local + 2, (uint16)(normalized_y));
+            WriteLe16(local + 4, (uint16)(normalized_z));
         }
     }
     uint32 result;
     if (special_mode)
     {
-        uint32 angle = G3Function8002F540(frame + 0x18, frame + 0x20, frame);
+        uint32 angle = G3Function8002F540(directions[1], directions[2], frame);
         result = (uint32)((sint32)(angle << 16) >> 16) + 0x1800;
     }
     else
     {
-        uint32 second_x = r_u16(frame + 0x18);
-        uint32 first_x = r_u16(frame + 0x10);
-        w_u16(frame + 0x2a, second_x);
-        uint32 first_y = r_u16(frame + 0x12);
-        w_u16(frame + 0x28, first_x);
+        MATRIX local_matrix;
+        SVECTOR angles;
+        uint32 second_x = ReadLe16(directions[1] + 0);
+        uint32 first_x = ReadLe16(directions[0] + 0);
+        WriteLe16((uint8 *)&local_matrix + 2, second_x);
+        uint32 first_y = ReadLe16(directions[0] + 2);
+        WriteLe16((uint8 *)&local_matrix + 0, first_x);
         direction_x = r_u16(direction);
-        uint32 second_y = r_u16(frame + 0x1a);
-        w_u16(frame + 0x2e, first_y);
-        w_u16(frame + 0x30, second_y);
-        w_u16(frame + 0x2c, direction_x);
+        uint32 second_y = ReadLe16(directions[1] + 2);
+        WriteLe16((uint8 *)&local_matrix + 6, first_y);
+        WriteLe16((uint8 *)&local_matrix + 8, second_y);
+        WriteLe16((uint8 *)&local_matrix + 4, direction_x);
         uint32 direction_y = r_u16(direction + 2);
-        uint32 first_z = r_u16(frame + 0x14);
-        uint32 second_z = r_u16(frame + 0x1c);
-        w_u16(frame + 0x34, first_z);
-        w_u16(frame + 0x36, second_z);
-        w_u16(frame + 0x32, direction_y);
+        uint32 first_z = ReadLe16(directions[0] + 4);
+        uint32 second_z = ReadLe16(directions[1] + 4);
+        WriteLe16((uint8 *)&local_matrix + 12, first_z);
+        WriteLe16((uint8 *)&local_matrix + 14, second_z);
+        WriteLe16((uint8 *)&local_matrix + 10, direction_y);
         uint32 direction_z = r_u16(direction + 4);
-        w_u16(frame + 0x38, direction_z);
-        G3Function800202A4(frame + 0x28, frame + 0x48, 0x15, frame);
-        result = (uint32)r_s16(frame + 0x4c);
+        WriteLe16((uint8 *)&local_matrix + 16, direction_z);
+        G3MatrixToAngles((const uint8 *)&local_matrix, (uint8 *)&angles, 0x15);
+        result = (uint32)(sint16)ReadLe16((const uint8 *)&angles + 4);
     }
     w_u16(data + 0xc6, result);
     w_u16(data + 0xc8, result);
@@ -206,26 +217,28 @@ uint32 G3Function80070B54(uint32 game, uint32 animations, uint32 guest_stack)
     uint32 level = r_u32(level_pointer);
     uint32 angles_pointer = r_u32(view + 0x24);
     uint32 attempt = 0;
-    G3FillMemory80086094(frame + 0x68, 0, 8);
+    uint8 contact_normal[8] = { 0 };
+    MATRIX local_matrix;
+    WriteLe16((uint8 *)&local_matrix + 18, r_u16(frame + 0x22));
     for (;;)
     {
-        uint32 player = r_u32(0x8009efc4);
-        G3Function8005BD00(player + 0x60, frame + 0x10);
-        uint32 state = r_u32(0x800a0284);
+        uint32 player = player_lifecycle.object_address;
+        BuildRotationMatrix((const uint8 *)psx_addr(player + 0x60, 6), (uint8 *)&local_matrix);
+        uint32 state = player_lifecycle.contact_workspace_address;
         if (r_u32(state + 0xc) != 0)
         {
             uint32 component = r_u16(state + 0x14);
-            w_u16(frame + 0x14, component);
+            WriteLe16((uint8 *)&local_matrix + 4, (uint16)component);
             component = r_u16(state + 0x16);
-            w_u16(frame + 0x1a, component);
+            WriteLe16((uint8 *)&local_matrix + 10, (uint16)component);
             component = r_u16(state + 0x18);
-            w_u16(frame + 0x20, component);
+            WriteLe16((uint8 *)&local_matrix + 16, (uint16)component);
         }
         for (uint32 index = 0; index < 14; ++index)
         {
             uint32 record = animations + index * 0x34;
-            ApplyMatrixSV((MATRIX *)psx_addr(frame + 0x10, 20), (SVECTOR *)psx_addr(record, 8), (SVECTOR *)psx_addr(record + 0x24, 6));
-            player = r_u32(0x8009efc4);
+            ApplyMatrixSV(&local_matrix, (SVECTOR *)psx_addr(record, 8), (SVECTOR *)psx_addr(record + 0x24, 6));
+            player = player_lifecycle.object_address;
             for (uint32 axis = 0; axis < 3; ++axis)
             {
                 uint32 component = r_u16(record + 0x24 + axis * 2);
@@ -233,14 +246,14 @@ uint32 G3Function80070B54(uint32 game, uint32 animations, uint32 guest_stack)
                 w_u16(record + 0x24 + axis * 2, component + position);
             }
         }
-        uint32 column = r_u16(frame + 0x14);
-        state = r_u32(0x800a0284);
+        uint32 column = ReadLe16((const uint8 *)&local_matrix + 4);
+        state = player_lifecycle.contact_workspace_address;
         uint32 origin = r_u16(state + 0x24);
         w_u16(state + 0x24, origin - (uint32)((sint32)(column << 16) >> 21));
-        column = r_u16(frame + 0x1a);
+        column = ReadLe16((const uint8 *)&local_matrix + 10);
         origin = r_u16(state + 0x26);
         w_u16(state + 0x26, origin - (uint32)((sint32)(column << 16) >> 21));
-        column = r_u16(frame + 0x20);
+        column = ReadLe16((const uint8 *)&local_matrix + 16);
         origin = r_u16(state + 0x28);
         w_u16(state + 0x28, origin - (uint32)((sint32)(column << 16) >> 21));
         uint32 flags = r_u32(player + 0x10);
@@ -255,35 +268,35 @@ uint32 G3Function80070B54(uint32 game, uint32 animations, uint32 guest_stack)
             w_u16(record + 0x2e, y);
             w_u16(record + 0x30, z);
         }
-        state = r_u32(0x800a0284);
+        state = player_lifecycle.contact_workspace_address;
         uint32 component = r_u16(state + 0x24);
         w_u32(state + 0xc, 0);
         w_u16(frame + 0x60, component);
         component = r_u16(state + 0x26);
         w_u16(frame + 0x62, component);
         uint32 origin_z = r_u16(state + 0x28);
-        player = r_u32(0x8009efc4);
+        player = player_lifecycle.object_address;
         w_u32(frame + 0x44, state + 0x24);
         w_u32(frame + 0x48, animations + 0x24);
         w_u32(frame + 0x54, 0x7f);
         w_u32(frame + 0x58, player);
         w_u16(frame + 0x64, origin_z);
-        G3Function80061CA4(frame + 0x30, game, frame);
-        G3Function8006F11C(frame + 0x30, frame + 0x68, frame);
+        collision_state.QueryObjectBuckets(frame + 0x30, game, frame);
+        G3Function8006F11C(frame + 0x30, contact_normal, frame);
         uint32 kind = r_u32(frame + 0x30);
         if (kind == 3)
         {
-            state = r_u32(0x800a0284);
+            state = player_lifecycle.contact_workspace_address;
             uint32 face = r_u32(frame + 0x34);
             w_u32(state + 0xc, face);
             face = r_u32(frame + 0x34);
             uint32 normals = r_u32(level + 0x40);
             uint32 normal = (uint32)r_s16(face + 8);
-            G3Function8005F304(normal, normals, state + 0x14, frame);
+            collision_state.DecodeNormal(normal, normals, (uint8 *)psx_addr(state + 0x14, 6));
         }
         else if (kind == 2 || kind == 5)
         {
-            state = r_u32(0x800a0284);
+            state = player_lifecycle.contact_workspace_address;
             uint32 face = kind == 2 ? r_u32(frame + 0x34) : 0x800a0288;
             w_u32(state + 0xc, face);
             uint32 words[2];
@@ -304,14 +317,14 @@ uint32 G3Function80070B54(uint32 game, uint32 animations, uint32 guest_stack)
         }
         else if (kind == 0)
         {
-            state = r_u32(0x800a0284);
+            state = player_lifecycle.contact_workspace_address;
             w_u32(state + 0xc, 0);
             w_u16(state + 0x14, 0);
             w_u16(state + 0x16, 0);
             w_u16(state + 0x18, 0);
         }
         G3Function800708FC(animations, level, frame);
-        state = r_u32(0x800a0284);
+        state = player_lifecycle.contact_workspace_address;
         if (r_u32(state + 0xc) == 0)
         {
             uint32 angles = r_u32(angles_pointer);
@@ -323,12 +336,13 @@ uint32 G3Function80070B54(uint32 game, uint32 animations, uint32 guest_stack)
         }
         else
         {
+            uint8 directions[3][8];
             component = r_u16(state + 0x14);
-            w_u16(frame + 0x70, component);
+            WriteLe16(directions[0], (uint16)component);
             component = r_u16(state + 0x16);
-            w_u16(frame + 0x72, component);
+            WriteLe16(directions[0] + 2, (uint16)component);
             component = r_u16(state + 0x18);
-            w_u16(frame + 0x74, component);
+            WriteLe16(directions[0] + 4, (uint16)component);
             uint32 first_mid[3];
             uint32 second_mid[3];
             for (uint32 axis = 0; axis < 3; ++axis)
@@ -338,13 +352,13 @@ uint32 G3Function80070B54(uint32 game, uint32 animations, uint32 guest_stack)
                 uint32 base = r_u16(animations + 0x190 + axis * 2);
                 uint32 difference = first - second;
                 first_mid[axis] = base + (uint32)((sint32)difference >> 1);
-                w_u16(frame + 0x78 + axis * 2, first_mid[axis]);
+                WriteLe16(directions[1] + axis * 2, (uint16)first_mid[axis]);
             }
             for (uint32 axis = 0; axis < 3; ++axis)
             {
                 origin = r_u16(state + 0x24 + axis * 2);
                 first_mid[axis] -= origin;
-                w_u16(frame + 0x78 + axis * 2, first_mid[axis]);
+                WriteLe16(directions[1] + axis * 2, (uint16)first_mid[axis]);
             }
             for (uint32 axis = 0; axis < 3; ++axis)
             {
@@ -353,20 +367,20 @@ uint32 G3Function80070B54(uint32 game, uint32 animations, uint32 guest_stack)
                 uint32 base = r_u16(animations + 0x1f8 + axis * 2);
                 uint32 difference = first - second;
                 second_mid[axis] = base + (uint32)((sint32)difference >> 1);
-                w_u16(frame + 0x80 + axis * 2, second_mid[axis]);
+                WriteLe16(directions[2] + axis * 2, (uint16)second_mid[axis]);
             }
             for (uint32 axis = 0; axis < 3; ++axis)
             {
                 origin = r_u16(state + 0x24 + axis * 2);
                 second_mid[axis] -= origin;
-                w_u16(frame + 0x80 + axis * 2, second_mid[axis]);
+                WriteLe16(directions[2] + axis * 2, (uint16)second_mid[axis]);
             }
             for (uint32 pass = 0; pass < 2; ++pass)
             {
-                uint32 local = frame + (pass == 0 ? 0x78 : 0x80);
-                sint32 absolute_x = pass == 0 ? (sint16)first_mid[0] : r_s16(local);
-                sint32 absolute_y = pass == 0 ? (sint16)first_mid[1] : r_s16(local + 2);
-                sint32 absolute_z = pass == 0 ? (sint16)first_mid[2] : r_s16(local + 4);
+                uint8 *local = directions[pass + 1];
+                sint32 absolute_x = pass == 0 ? (sint16)first_mid[0] : (sint16)ReadLe16(local);
+                sint32 absolute_y = pass == 0 ? (sint16)first_mid[1] : (sint16)ReadLe16(local + 2);
+                sint32 absolute_z = pass == 0 ? (sint16)first_mid[2] : (sint16)ReadLe16(local + 4);
                 if (absolute_x < 0)
                     absolute_x = -absolute_x;
                 if (absolute_y < 0)
@@ -397,20 +411,20 @@ uint32 G3Function80070B54(uint32 game, uint32 animations, uint32 guest_stack)
                 sint32 length = (30 * maximum + 12 * middle + 9 * minimum) / 8;
                 if (length != 0)
                 {
-                    uint32 numerator = (uint32)r_s16(local) << 14;
+                    uint32 numerator = (uint32)(sint16)ReadLe16(local) << 14;
                     uint32 x = (uint32)((sint32)numerator / length);
-                    numerator = (uint32)r_s16(local + 2) << 14;
+                    numerator = (uint32)(sint16)ReadLe16(local + 2) << 14;
                     uint32 y = (uint32)((sint32)numerator / length);
-                    numerator = (uint32)r_s16(local + 4) << 14;
+                    numerator = (uint32)(sint16)ReadLe16(local + 4) << 14;
                     uint32 z = (uint32)((sint32)numerator / length);
-                    w_u16(local, x);
-                    w_u16(local + 2, y);
-                    w_u16(local + 4, z);
+                    WriteLe16(local, (uint16)(x));
+                    WriteLe16(local + 2, (uint16)(y));
+                    WriteLe16(local + 4, (uint16)(z));
                 }
             }
             if (r_u32(0x80099fc0) != 0 && r_u32(0x80099ff4) != 0)
             {
-                uint32 angle = G3Function8002F540(frame + 0x70, frame + 0x78, frame);
+                uint32 angle = G3Function8002F540(directions[0], directions[1], frame);
                 uint32 angles = r_u32(angles_pointer);
                 w_u16(angles + 8, angle - 0x400);
             }
@@ -421,7 +435,7 @@ uint32 G3Function80070B54(uint32 game, uint32 animations, uint32 guest_stack)
             }
             if (r_u32(0x8009a028) != 0 && r_u32(0x8009a05c) != 0)
             {
-                uint32 angle = G3Function8002F540(frame + 0x70, frame + 0x80, frame);
+                uint32 angle = G3Function8002F540(directions[0], directions[2], frame);
                 uint32 angles = r_u32(angles_pointer);
                 uint32 previous = r_u16(angles + 8);
                 angle -= 0x400;
@@ -430,9 +444,9 @@ uint32 G3Function80070B54(uint32 game, uint32 animations, uint32 guest_stack)
                 w_u16(angles, 0 - angle);
             }
             uint32 angles = r_u32(angles_pointer);
-            state = r_u32(0x800a0284);
+            state = player_lifecycle.contact_workspace_address;
             w_u16(angles + 2, 0);
-            player = r_u32(0x8009efc4);
+            player = player_lifecycle.object_address;
             sint32 target = r_s16(state + 0x24);
             sint32 current = r_s16(player + 0x58);
             sint32 delta = current - target;
@@ -440,15 +454,15 @@ uint32 G3Function80070B54(uint32 game, uint32 animations, uint32 guest_stack)
                 delta = -delta;
             if (delta >= 5)
             {
-                state = r_u32(0x800a0284);
-                player = r_u32(0x8009efc4);
+                state = player_lifecycle.contact_workspace_address;
+                player = player_lifecycle.object_address;
                 component = r_u16(state + 0x24);
                 w_u16(player + 0x58, component);
             }
             for (uint32 axis = 1; axis < 3; ++axis)
             {
-                player = r_u32(0x8009efc4);
-                state = r_u32(0x800a0284);
+                player = player_lifecycle.object_address;
+                state = player_lifecycle.contact_workspace_address;
                 current = r_s16(player + 0x58 + axis * 2);
                 target = r_s16(state + 0x24 + axis * 2);
                 delta = current - target;
@@ -456,16 +470,16 @@ uint32 G3Function80070B54(uint32 game, uint32 animations, uint32 guest_stack)
                     delta = -delta;
                 if (delta >= 5)
                 {
-                    state = r_u32(0x800a0284);
-                    player = r_u32(0x8009efc4);
+                    state = player_lifecycle.contact_workspace_address;
+                    player = player_lifecycle.object_address;
                     component = r_u16(state + 0x24 + axis * 2);
                     w_u16(player + 0x58 + axis * 2, component);
                 }
             }
         }
-        player = r_u32(0x8009efc4);
+        player = player_lifecycle.object_address;
         flags = r_u32(player + 0x10);
-        state = r_u32(0x800a0284);
+        state = player_lifecycle.contact_workspace_address;
         w_u32(player + 0x10, flags & 0xffffffbf);
         uint32 result = r_u32(state + 0xc);
         if (result != 0 || attempt > 0)
@@ -491,9 +505,10 @@ uint32 G3Function800172DC(uint32 context, uint32 command, uint32 guest_stack)
         if ((sint32)value > 0x7fffffbc && (sint32)value <= 0x7ffffffc)
         {
             uint32 offset = (0x7ffffffc - value) << 2;
-            value = r_u32(0x800a0760 + offset);
+            value = script_suspension.ReadVariable(offset >> 2);
         }
-        uint32 target = r_u32(0x8009d354 + (selector << 2));
+        uint32 target_address = 0x8009d354 + (selector << 2);
+        uint32 target = script_suspension.ReadVariable((target_address - 0x800a0760) >> 2);
         key = (uint32)((sint32)(key << 16) >> 16);
         G3DispatchScriptValue(target, key, value, command, selector, frame);
     }
@@ -506,41 +521,14 @@ uint32 G3Function800172DC(uint32 context, uint32 command, uint32 guest_stack)
     return 3;
 }
 
-uint32 G3Function8004ABE8(uint32 command, uint32 context, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x8004abe8, "SLUS_008.06");
-    uint32 audio = r_u32(0x80098ff0);
-    uint32 frame = guest_stack - 0x18;
-    uint32 target = r_u32(audio + 0x554);
-    if (target == 0)
-        return audio;
-    uint32 parameter = r_u8(command + 4);
-    uint32 owner = r_u32(audio + 0x55c);
-    uint32 channel = r_u8(context + 0xf0);
-    uint32 value = r_u8(command + 6);
-    return G3DispatchAudioParameter(target, owner, channel, parameter & 0xf, value, frame);
-}
 
-uint32 G3Function8004B960(uint32 command, uint32 context, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x8004b960, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x18;
-    G3Function80048FA4(context);
-    uint32 channel = r_u8(context + 0xf0);
-    G3Function800496BC(channel);
-    uint32 audio = r_u32(0x80098ff0);
-    uint32 target = r_u32(audio + 0x558);
-    if (target == 0)
-        return audio;
-    uint32 owner = r_u32(audio + 0x560);
-    channel = r_u8(context + 0xf0);
-    return G3DispatchAudioParameter(target, owner, channel, 0, 0x800a0000, frame);
-}
+
+
 
 uint32 G3Function800188E4(uint32 guest_stack)
 {
     FUNCTION_MARKER(0x800188e4, "SLUS_008.06");
-    uint32 game = r_u32(0x80097048);
+    uint32 game = game_progress.game_root_address;
     uint32 frame = guest_stack - 0x18;
     uint32 player = r_u32(game + 0x50);
     uint32 data = r_u32(player + 0x24);
@@ -557,7 +545,7 @@ uint32 G3Function800188E4(uint32 guest_stack)
 uint32 G3Function80018980(uint32 guest_stack)
 {
     FUNCTION_MARKER(0x80018980, "SLUS_008.06");
-    uint32 game = r_u32(0x80097048);
+    uint32 game = game_progress.game_root_address;
     uint32 frame = guest_stack - 0x18;
     uint32 object = G3Function8006C914(game, frame);
     if (object != 0)
@@ -565,7 +553,7 @@ uint32 G3Function80018980(uint32 guest_stack)
         uint32 target = r_u32(object + 0xec);
         if (target != 0)
         {
-            game = r_u32(0x80097048);
+            game = game_progress.game_root_address;
             G3DispatchStateEvent(target, object, game, 0x7ee, 0, frame);
         }
     }
@@ -583,158 +571,75 @@ void G3Function8007AE0C(uint32 object, uint32 game, uint32 state, uint32 control
         if (target != 0)
         {
             G3DispatchStateEvent(target, linked, game, 2, 0, frame);
-            uint32 current_game = r_u32(0x80097048);
-            uint32 flags = r_u32(current_game + 0xe8);
-            w_u32(current_game + 0xe8, flags | 0x08000000);
+            uint32 current_game = game_progress.game_root_address;
+            uint32 flags = game_progress.main_flags;
+            game_progress.main_flags = flags | 0x08000000;
         }
     }
     w_u16(state + 0xe2, 0);
     w_u16(state + 0xe0, 0);
 }
 
-void G3Function8004AA4C(void)
-{
-    FUNCTION_MARKER(0x8004aa4c, "SLUS_008.06");
-}
 
-void G3Function8004AAAC(void)
-{
-    FUNCTION_MARKER(0x8004aaac, "SLUS_008.06");
-}
 
-void G3Function8004ADC4(void)
-{
-    FUNCTION_MARKER(0x8004adc4, "SLUS_008.06");
-}
 
-void G3Function8004ADCC(void)
-{
-    FUNCTION_MARKER(0x8004adcc, "SLUS_008.06");
-}
 
-void G3Function8004AE40(void)
-{
-    FUNCTION_MARKER(0x8004ae40, "SLUS_008.06");
-}
 
-void G3Function8004AF30(void)
-{
-    FUNCTION_MARKER(0x8004af30, "SLUS_008.06");
-}
 
-void G3Function8004AF38(void)
-{
-    FUNCTION_MARKER(0x8004af38, "SLUS_008.06");
-}
 
-void G3Function8004B1A4(void)
-{
-    FUNCTION_MARKER(0x8004b1a4, "SLUS_008.06");
-}
 
-void G3Function8004B1AC(void)
-{
-    FUNCTION_MARKER(0x8004b1ac, "SLUS_008.06");
-}
 
-void G3Function8004B1B4(void)
-{
-    FUNCTION_MARKER(0x8004b1b4, "SLUS_008.06");
-}
 
-void G3Function8004B1BC(void)
-{
-    FUNCTION_MARKER(0x8004b1bc, "SLUS_008.06");
-}
 
-void G3Function8004B1DC(void)
-{
-    FUNCTION_MARKER(0x8004b1dc, "SLUS_008.06");
-}
 
-void G3Function8004B1E4(void)
-{
-    FUNCTION_MARKER(0x8004b1e4, "SLUS_008.06");
-}
 
-void G3Function8004B1EC(void)
-{
-    FUNCTION_MARKER(0x8004b1ec, "SLUS_008.06");
-}
 
-void G3Function8004B1F4(void)
-{
-    FUNCTION_MARKER(0x8004b1f4, "SLUS_008.06");
-}
 
-void G3Function8004B1FC(void)
-{
-    FUNCTION_MARKER(0x8004b1fc, "SLUS_008.06");
-}
 
-void G3Function8004B204(void)
-{
-    FUNCTION_MARKER(0x8004b204, "SLUS_008.06");
-}
 
-void G3Function8004B20C(void)
-{
-    FUNCTION_MARKER(0x8004b20c, "SLUS_008.06");
-}
 
-void G3Function8004B3A0(void)
-{
-    FUNCTION_MARKER(0x8004b3a0, "SLUS_008.06");
-}
 
-void G3Function8004B3DC(void)
-{
-    FUNCTION_MARKER(0x8004b3dc, "SLUS_008.06");
-}
 
-void G3Function8004B3E4(void)
-{
-    FUNCTION_MARKER(0x8004b3e4, "SLUS_008.06");
-}
 
-void G3Function8004B658(void)
-{
-    FUNCTION_MARKER(0x8004b658, "SLUS_008.06");
-}
 
-void G3Function8004B660(void)
-{
-    FUNCTION_MARKER(0x8004b660, "SLUS_008.06");
-}
 
-void G3Function8004B668(void)
-{
-    FUNCTION_MARKER(0x8004b668, "SLUS_008.06");
-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 void G3Shutdown8002EDC0(uint32 guest_stack)
 {
-    uint32 frame = guest_stack - 0x20;
-    uint32 words[2];
-    for (uint32 i = 0; i < 2; ++i)
-    {
-        uint32 source = 0x800101d8 + (i << 2);
-        words[i] = r_masked_u32(source, 15);
-        words[i] = r_masked_u32(source, 15);
-    }
-    for (uint32 i = 0; i < 2; ++i)
-    {
-        uint32 destination = frame + 0x10 + (i << 2);
-        uint32 high_address = destination + 3;
-        uint32 high_lane = high_address & 3;
-        uint32 low_lane = destination & 3;
-        w_masked_u32(high_address & 0xfffffffc, words[i] >> ((3 - high_lane) * 8), (1 << (high_lane + 1)) - 1);
-        w_masked_u32(destination & 0xfffffffc, words[i] << (low_lane * 8), (15 << low_lane) & 15);
-    }
-    G3Function8003EF1C();
+    (void)guest_stack;
+    PSX_RECT clear_rectangle;
+    clear_rectangle.x = 0;
+    clear_rectangle.y = 0;
+    clear_rectangle.w = 1024;
+    clear_rectangle.h = 512;
+    audio_state.ResetLevelAudio();
     G3Function8003ECE0();
     SetDispMask(0);
-    ClearImage((PSX_RECT *)psx_addr(frame + 0x10, 8), 0, 0, 0);
+    ClearImage(&clear_rectangle, 0, 0, 0);
     DrawSync(0);
     {
 #ifndef NDEBUG
@@ -745,6 +650,7 @@ void G3Shutdown8002EDC0(uint32 guest_stack)
     G3Function80028524();
     VSync(5);
     StopCallback();
+    game_progress.replay_input.Initialize();
     {
 #ifndef NDEBUG
     printf("--->DEMO: Bye!\n");
@@ -753,105 +659,35 @@ void G3Shutdown8002EDC0(uint32 guest_stack)
 }
 
 /* Native SDK pointer adapter */
-uint32 G3LoadImage800865C0(uint32 rectangle, uint32 pixels)
-{
-    PSX_RECT *native_rectangle = (PSX_RECT *)psx_addr(rectangle, 8);
-    sint32 width = native_rectangle->w;
-    sint32 height = native_rectangle->h;
-    uint32 bytes = 0;
-    if (width > 0 && height > 0)
-    {
-        uint32 count = (uint32)width * (uint32)height;
-        bytes = ((count + 1) / 2) * 4;
-    }
-    return (uint32)LoadImagePSX(native_rectangle, (uint32 *)psx_addr(pixels, bytes));
-}
 
-uint32 G3Function80045A28(uint32 position, uint32 velocity, uint32 lifetime, uint32 red, uint32 creation_gate, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x80045a28, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x28;
-    if (creation_gate != 0)
-        return creation_gate;
-    uint32 pool = r_u32(0x800a27fc);
-    uint32 storage = G3Function800415CC(pool, frame);
-    if (storage == 0)
-        return 0x1000;
-    w_u32(storage + 0x0c, 0x1000);
-    pool = r_u32(0x800a27fc);
-    w_u32(storage + 0x1c, 0x1000);
-    w_u32(storage + 0x14, 0x1000);
-    w_u32(storage + 0x18, 0);
-    w_u32(storage + 0x10, 0);
-    uint32 effect = G3Function8004161C(pool, frame);
-    if (effect == 0)
-        return 0x10000;
-    uint32 anchor = r_u32(0x800a27fc) + 0x11c10;
-    uint32 flags = r_u32(effect + 0x0c);
-    w_u32(effect + 0x0c, flags | 0x20000);
-    for (uint32 group = 0; group < 3; ++group)
-    {
-        uint32 input = group == 0 ? velocity : position;
-        uint32 output = effect + 0x24 + (group << 3);
-        uint32 words[2];
-        for (uint32 word = 0; word < 2; ++word)
-        {
-            uint32 source = input + (word << 2);
-            uint32 high_address = source + 3;
-            uint32 high_lane = high_address & 3;
-            uint32 low_lane = source & 3;
-            uint32 high = r_masked_u32(high_address & 0xfffffffc, (1 << (high_lane + 1)) - 1);
-            uint32 low = r_masked_u32(source & 0xfffffffc, (15 << low_lane) & 15);
-            uint32 upper = high << ((3 - high_lane) * 8);
-            uint32 preserve = low_lane == 0 ? 0 : uint32(0xffffffff) << ((4 - low_lane) * 8);
-            words[word] = (upper & preserve) | (low >> (low_lane * 8));
-        }
-        for (uint32 word = 0; word < 2; ++word)
-        {
-            uint32 destination = output + (word << 2);
-            uint32 high_address = destination + 3;
-            uint32 high_lane = high_address & 3;
-            uint32 low_lane = destination & 3;
-            w_masked_u32(high_address & 0xfffffffc, words[word] >> ((3 - high_lane) * 8), (1 << (high_lane + 1)) - 1);
-            w_masked_u32(destination & 0xfffffffc, words[word] << (low_lane * 8), (15 << low_lane) & 15);
-        }
-    }
-    uint32 blue = r_u32(guest_stack + 0x14);
-    uint32 green = r_u32(guest_stack + 0x10);
-    w_u32(effect + 0x14, storage);
-    w_u16(effect + 0x22, lifetime);
-    uint32 color = (blue << 16) + (green << 8) + red;
-    w_u32(effect + 0x18, color);
-    w_u32(effect + 0x10, 0x800459d8);
-    return G3Function80045B74(anchor, effect);
-}
+
+
 
 /* Extracted-file backend initialization boundary */
 uint32 G3ReinitializeFileIo80064894(void)
 {
-    w_u32(0x800ad174, 0);
-    w_u32(0x800ad170, 0);
+    archive_queue.receive_pending = 0;
     return 1;
 }
 
-uint32 G3Function8006A6C4(uint32 game, uint32 y, uint32 text, uint32 incoming_third_glyph, uint32 guest_stack, G3TextMeasureOperands *operands)
+uint32 G3Function8006A6C4(uint32 game, uint32 y, const uint8 *text, uint32 text_address, uint32 incoming_third_glyph, uint32 guest_stack, G3TextMeasureOperands *operands)
 {
     FUNCTION_MARKER(0x8006a6c4, "SLUS_008.06");
     uint32 frame = guest_stack - 0x20;
     G3TextMeasureOperands measured;
     measured.first_glyph = y;
-    measured.second_glyph = text;
+    measured.second_glyph = text_address;
     measured.third_glyph = incoming_third_glyph;
-    uint32 width = G3Function80022FD0(text, &measured);
+    uint32 width = MeasureTextWidth(text, &measured);
     uint32 centered = (0x200 - width) << 15;
     uint32 x = (uint32)((sint32)centered >> 16);
     uint32 signed_y = (uint32)((sint32)(y << 16) >> 16);
     G3Function80022E30(x, signed_y);
-    G3Function80020CBC(text, signed_y, measured.second_glyph, measured.third_glyph, frame, operands);
+    G3TextPrintNarrowNative(text, (uint32)strlen((const char *)text) + 1, text_address, signed_y, measured.second_glyph, measured.third_glyph, frame, operands);
     return width;
 }
 
-uint32 G3Function800234A0(uint32 text, uint32 position, uint32 incoming_second_glyph, uint32 incoming_third_glyph, uint32 guest_stack, G3TextMeasureOperands *operands)
+uint32 G3Function800234A0(const uint8 *text, uint32 position, uint32 incoming_second_glyph, uint32 incoming_third_glyph, uint32 guest_stack, G3TextMeasureOperands *operands)
 {
     FUNCTION_MARKER(0x800234a0, "SLUS_008.06");
     uint32 frame = guest_stack - 0x60;
@@ -859,52 +695,49 @@ uint32 G3Function800234A0(uint32 text, uint32 position, uint32 incoming_second_g
     G3TextMeasureOperands current;
     current.second_glyph = incoming_second_glyph;
     current.third_glyph = incoming_third_glyph;
-    G3CopyString8008935C(frame + 0x10, text);
-    uint32 line = frame + 0x10;
+    uint32 text_length = text != 0 ? (uint32)strlen((const char *)text) : 0;
+    char *buffer = (char *)calloc((size_t)text_length + 4, 1);
+    if (buffer == 0)
+        abort();
+    if (text != 0)
+        memcpy(buffer, text, text_length + 1);
+    char *line = buffer;
     uint32 terminator;
     do
     {
-        uint32 character = r_u8(line);
-        uint32 end = line;
-        if (character != 0)
-        {
-            character = r_u8(end);
-            for (;;)
-            {
-                if (character == 0x0a)
-                    break;
-                ++end;
-                character = r_u8(end);
-                if (character == 0)
-                    break;
-            }
-        }
-        terminator = r_u8(end);
-        w_u8(end, 0);
-        uint32 first = r_u8(line);
-        uint32 content = line;
+        char *end = line;
+        while (*end != 0 && *end != '\n')
+            ++end;
+        terminator = (uint8)*end;
+        *end = 0;
+        uint32 first = (uint8)*line;
+        char *content = line;
         if (first == '#')
         {
-            color = r_u8(line + 1);
+            color = (uint8)line[1];
             content = line + 2;
         }
-        uint32 length = G3StringLength8008929C(content);
+        uint32 length = (uint32)strlen(content);
         uint32 spacing = (length - 1) * 42;
         uint32 centered = (0x200 - spacing) << 15;
         uint32 x = (uint32)((sint32)centered >> 16);
         uint32 y = (uint32)((sint32)(position << 16) >> 16);
         G3Function80022E90(x, y);
         current.first_glyph = y;
+        uint32 line_address = frame + 0x10 + (uint32)(line - buffer);
         if (color == '1' || color == '2')
         {
-            uint32 format = color == '1' ? 0x8009d658 : 0x8009d660;
-            G3Function80020CF4(format, content, current.second_glyph, current.third_glyph, frame, &current);
+            uint32 format_address = color == '1' ? 0x8009d658 : 0x8009d660;
+            const uint8 *format = (const uint8 *)(color == '1' ? "#1%s" : "#2%s");
+            uint32 content_address = frame + 0x10 + (uint32)(content - buffer);
+            G3TextPrintWideNativeString(format, format_address, (const uint8 *)content, content_address, current.second_glyph, current.third_glyph, frame, &current);
         }
         else if (color == 0)
-            G3Function80020CF4(line, y, current.second_glyph, current.third_glyph, frame, &current);
+            G3TextPrintWideNative((const uint8 *)line, line_address, y, current.second_glyph, current.third_glyph, frame, &current);
         line = end + 1;
         position += 0x26;
     } while (terminator != 0);
+    free(buffer);
     if (operands != 0)
         *operands = current;
     return 0;
@@ -914,7 +747,7 @@ uint32 G3Function80069B48(uint32 context, uint32 incoming_v0, uint32 guest_stack
 {
     FUNCTION_MARKER(0x80069b48, "SLUS_008.06");
     uint32 frame = guest_stack - 0x20;
-    sint32 index = r_s32(context + 4);
+    sint32 index = (sint32)save_menu_layout.page_index;
     if (context == 0)
         return incoming_v0;
     if (index < 0)
@@ -922,15 +755,15 @@ uint32 G3Function80069B48(uint32 context, uint32 incoming_v0, uint32 guest_stack
     uint32 offset = (uint32)index << 4;
     if (index >= 8)
         return 0;
-    uint32 entry = context + offset + 8;
-    G3Function80069A1C(context, 1);
+    SaveMenuPage &entry = save_menu_layout.pages[index];
+    save_menu_layout.ResetRows(context);
     G3ResetMenuText(frame);
-    (void)r_u32(context + 0xa8);
-    (void)r_u32(context + 0xac);
-    G3Function8006AC48(context, frame);
-    uint32 selected = r_u32(entry + 4);
-    uint32 callback = r_u32(entry);
-    return G3DispatchMenuPageCallback(callback, context, selected, 512, 0, frame);
+    (void)save_menu_layout.count;
+    (void)save_menu_layout.auxiliary;
+    DrawSaveMenuBackdrop(context);
+    uint32 selected = entry.selected;
+    SaveMenuPageCallback callback = entry.callback;
+    return callback(context, selected, 0, frame);
 }
 
 uint32 G3Function80084A64(uint32 models, uint32 level, uint32 camera, uint32 packets, uint32 guest_stack)
@@ -946,7 +779,7 @@ uint32 G3Function80084A64(uint32 models, uint32 level, uint32 camera, uint32 pac
     render.packet_cursor = r_u32(packets + 4);
     uint32 matrix = r_u32(camera + 0x78);
     render.packet_limit = r_u32(packets + 8);
-    uint32 game = r_u32(0x80097048);
+    uint32 game = game_progress.game_root_address;
     uint32 first = r_u32(matrix);
     uint32 second = r_u32(matrix + 4);
     uint32 third = r_u32(matrix + 8);
@@ -963,13 +796,13 @@ uint32 G3Function80084A64(uint32 models, uint32 level, uint32 camera, uint32 pac
     xport_gte_write_control(5, second);
     xport_gte_write_control(6, third);
     xport_gte_write_control(7, fourth);
-    uint32 shift = r_u32(game + 0x2c);
+    uint32 shift = game_progress.depth_bucket_shift;
     w_u32(0x1f800168, shift);
     uint32 value = r_u32(game + 0xc);
     w_u32(0x1f8000b0, (value >> (shift & 31)) << 2);
     value = r_u32(game + 0x10);
     w_u32(0x1f8000b4, value);
-    value = r_u32(game + 0x30);
+    value = game_progress.camera_bucket_depth;
     w_u32(0x1f800164, value << 2);
     value = r_u32(game + 8);
     w_u32(0x1f8000b8, (value >> (shift & 31)) << 2);
@@ -1856,238 +1689,58 @@ finish:
     render->model_end = r_u32(scratch + 0xa0);
 }
 
-uint32 G3Function8006A824(uint32 game, uint32 y, uint32 text, uint32 selected, uint32 size, uint32 guest_stack)
+uint32 G3Function8006A824(uint32 game, uint32 y, char *text, uint32 text_address, uint32 selected, uint32 size, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x8006a824, "SLUS_008.06");
     uint32 frame = guest_stack - 0x90;
-    uint32 length = G3StringLength8008929C(text);
+    uint32 length = (uint32)strlen(text);
     if ((sint32)length > 16)
     {
-        uint32 split = text + 16;
+        char *split = text + 16;
         while (text < split)
         {
-            uint32 character = r_u8(split);
+            uint32 character = (uint8)*split;
             if (character == 0x20)
             {
-                w_u8(split, 0);
-                w_u32(frame + 0x10, size);
-                uint32 lines = G3Function8006A824(game, y, text, selected, size, frame);
+                *split = 0;
+                uint32 lines = G3Function8006A824(game, y, text, text_address, selected, size, frame);
                 ++split;
-                w_u32(frame + 0x10, size);
-                uint32 remaining = G3Function8006A824(game, y + 0x20, split, selected, size, frame);
-                w_u8(split - 1, character);
+                uint32 remaining = G3Function8006A824(game, y + 0x20, split, text_address + (uint32)(split - text), selected, size, frame);
+                split[-1] = (char)character;
                 return lines + remaining;
             }
             --split;
         }
     }
     G3Function80021A74((uint32)(sint32)(sint16)size);
-    uint32 text_end, source_end;
-    G3Function8006A774(text, frame + 0x18, &text_end, &source_end);
-    length = G3StringLength8008929C(text);
+    char *native_text = text;
+    char *native_text_end, *native_source_end;
+    G3RemoveMenuParentheses(native_text, &native_text_end, &native_source_end);
+    uint32 text_end = text_address + (uint32)(native_text_end - native_text);
+    uint32 source_end = text_address + (uint32)(native_source_end - native_text);
+    length = (uint32)strlen(text);
     if (selected != 0)
     {
-        uint32 first = (uint32)r_s8(0x800a006c);
-        uint32 second = (uint32)r_s8(0x800a006d);
-        uint32 third = (uint32)r_s8(0x800a006e);
-        w_u8(frame + 0x38, first);
-        w_u8(frame + 0x39, second);
-        w_u8(frame + 0x3a, third);
+        char *highlighted = (char *)calloc((size_t)length + 36, 1);
+        if (highlighted == 0)
+            abort();
+        highlighted[0] = '#';
+        highlighted[1] = '2';
+        memcpy(highlighted + 2, native_text, length + 1);
         uint32 width = (length - 1) * 42;
         uint32 centered = (uint32)((sint32)(0x200 - width) >> 1);
-        G3FillMemory80086094(frame + 0x3b, 0, 33);
-        G3CopyString8008935C(frame + 0x3a, text);
         uint32 signed_x = (uint32)(sint32)(sint16)centered;
         uint32 signed_y = (uint32)(sint32)(sint16)y;
         G3Function80022E90(signed_x, signed_y);
         uint32 unused_fill_count = frame + 0x3b == 0 ? 33 : 0;
-        G3Function80020CF4(frame + 0x38, signed_y, unused_fill_count, source_end, frame, 0);
+        G3TextPrintWideNative((const uint8 *)highlighted, frame + 0x38, signed_y, unused_fill_count, source_end, frame, 0);
+        free(highlighted);
     }
     else
     {
         G3Function800209F8(0);
-        G3Function800234A0(text, y, text_end, source_end, frame, 0);
+        G3Function800234A0((const uint8 *)text, y, text_end, source_end, frame, 0);
         G3Function800209F8(1);
     }
     return 1;
-}
-
-void G3Function8002CD84(uint32 parameters, uint32 text, uint32 incoming_second_glyph, uint32 incoming_third_glyph, uint32 guest_stack, uint32 *second_glyph, uint32 *third_glyph)
-{
-    FUNCTION_MARKER(0x8002cd84, "SLUS_008.06");
-    uint32 game = r_u32(0x80097048);
-    uint32 frame = guest_stack - 0x20;
-    uint32 level = r_u16(game + 0x68b4);
-    uint32 second = incoming_second_glyph;
-    uint32 third = incoming_third_glyph;
-    if (level - 11 < 12)
-    {
-        level = r_u16(game + 0x68b4);
-        uint32 complete = G3Function80039040(frame, &second, &third);
-        if (complete != 0)
-        {
-            game = r_u32(0x80097048);
-            level = r_u16(game + 0x68b4);
-            uint32 category = G3Function80039010(level);
-            uint32 heading = G3Function80065D38(0x47);
-            G3TextMeasureOperands operands;
-            G3Function80023448(heading, category == 3 ? 0x54 : 0xb4, second, third, frame, &operands);
-            second = operands.second_glyph;
-            third = operands.third_glyph;
-        }
-    }
-    else
-    {
-        w_u32(parameters + 0x0c, 100);
-        w_u16(parameters + 0x14, 0);
-        w_u16(parameters + 0x16, 0);
-        G3Function80021A3C(parameters, &second, &third);
-    }
-    game = r_u32(0x80097048);
-    level = r_u16(game + 0x68b4);
-    uint32 y;
-    if (level - 16 < 4)
-        y = (uint32)r_s16(parameters + 0x10);
-    else
-        y = (uint32)(sint32)(sint16)(r_u16(parameters + 0x10) - 12);
-    G3Function80022E30(0x82, y);
-    w_u16(0x800a3c78, 1);
-    w_u16(0x800a3c7a, 1);
-    G3TextMeasureOperands operands;
-    G3Function80020CBC(text, y, second, third, frame, &operands);
-    if (second_glyph != 0)
-        *second_glyph = operands.second_glyph;
-    if (third_glyph != 0)
-        *third_glyph = operands.third_glyph;
-    w_u16(0x800a3c78, 0);
-    w_u16(0x800a3c7a, 0);
-}
-
-uint32 G3Function8002D0D4(uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x8002d0d4, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x58;
-    uint32 game = r_u32(0x80097048);
-    uint32 level = (uint32)r_s16(game + 0x68b4);
-    uint32 category = G3Function80039010(level);
-    uint32 entry = 0x80099708 + level * 28;
-    uint32 current_level = r_u16(game + 0x68b4);
-    uint32 token = (uint32)r_s16(entry + 6);
-    uint32 names = 0x80099716 + current_level * 28;
-    uint32 first_text = G3Function80065D38(token);
-    token = (uint32)r_s16(entry + 8);
-    uint32 second_text = G3Function80065D38(token);
-    uint32 length = G3StringLength8008929C(first_text);
-    uint32 first_x = (uint32)(sint32)(sint16)(0x168 - length * 21);
-    G3Function80022E90(first_x, 0xffffffe2);
-    G3Function80021A74(0x21c);
-    G3Function80020CF4(first_text, 0x21c, 0, 0, frame, 0);
-    uint32 product = ((first_x - 0x100) * 5) << 6;
-    uint32 high = (uint32)(((sint64)(sint32)product * (sint32)0xf2b9d649) >> 32);
-    first_x = (uint32)((sint32)(high + product) >> 9) - (uint32)((sint32)product >> 31) + 0x100;
-    length = G3StringLength8008929C(second_text);
-    uint32 second_x = (uint32)(sint32)(sint16)(0x168 - length * 21);
-    G3Function80022E90(second_x, 0);
-    G3Function80021A74(0x21c);
-    G3TextMeasureOperands operands;
-    G3Function80020CF4(second_text, 0x21c, 0, 0, frame, &operands);
-    product = ((second_x - 0x100) * 5) << 6;
-    high = (uint32)(((sint64)(sint32)product * (sint32)0xf2b9d649) >> 32);
-    second_x = (uint32)((sint32)(high + product) >> 9) - (uint32)((sint32)product >> 31) + 0x100;
-    uint32 left = first_x;
-    if ((sint32)(second_x << 16) < (sint32)(first_x << 16))
-        left = second_x;
-    uint32 heading = G3Function80038F18(level, 0);
-    operands.first_glyph = 0;
-    operands.second_glyph = high;
-    uint32 width = G3Function80022FD0(heading, &operands);
-    uint32 heading_x = 0x12c - (uint32)((sint32)width >> 1);
-    if ((sint32)(sint16)heading_x < 0x92)
-        heading_x = 0x92;
-    uint32 signed_heading_x = (uint32)(sint32)(sint16)heading_x;
-    G3Function80022E30(signed_heading_x, 0x44);
-    G3Function80020CBC(heading, 0x44, operands.second_glyph, operands.third_glyph, frame, 0);
-    if ((sint32)signed_heading_x < (sint32)(sint16)left)
-        left = heading_x;
-    w_u16(0x800a3c76, 10);
-    w_u32(frame + 0x10, 26);
-    w_u32(frame + 0x14, 12);
-    current_level = r_u16(game + 0x68b4);
-    uint32 x = (uint32)(sint32)(sint16)left - 0x50;
-    token = (uint32)r_s16(0x80099708 + current_level * 28 + 0x0c);
-    w_u32(frame + 0x20, 50);
-    w_u32(frame + 0x1c, x);
-    w_u32(frame + 0x2c, 0x1000);
-    w_u32(frame + 0x28, 0x1000);
-    w_u16(frame + 0x24, 0);
-    w_u16(frame + 0x26, 0);
-    w_u32(frame + 0x18, token - 1);
-    uint32 second, third;
-    G3Function80021A3C(frame + 0x10, &second, &third);
-    w_u16(0x800a3c76, 0);
-    w_u16(0x8009d8e0, 0);
-    uint32 narrowed_category = (uint32)(sint32)(sint16)category;
-    if (narrowed_category == 0)
-    {
-        current_level = r_u16(game + 0x68b4);
-        uint32 flags = r_u32(game + 0x6838);
-        w_u32(frame + 0x14, (flags & (1u << (current_level & 31))) != 0 ? 0 : 2);
-        w_u32(frame + 0x20, 0x78);
-        token = (uint32)r_s16(names);
-        heading = G3Function80065D38(token);
-        G3Function8002CEBC(frame + 0x10, heading, second, third, frame, &second, &third);
-    }
-    else if (narrowed_category == 1)
-    {
-        uint32 bits = r_u8(game + level + 0x67f8);
-        w_u32(frame + 0x20, 0x78);
-        w_u32(frame + 0x14, 2 - ((bits & 1) << 1));
-        token = (uint32)r_s16(names);
-        heading = G3Function80065D38(token);
-        G3Function8002CEBC(frame + 0x10, heading, second, third, frame, &second, &third);
-    }
-    else if (narrowed_category == 2)
-    {
-        uint32 bits = r_u8(game + level + 0x67f8);
-        w_u32(frame + 0x20, 0x72);
-        w_u32(frame + 0x14, 2 - ((bits & 1) << 1));
-        token = (uint32)r_s16(names);
-        heading = G3Function80065D38(token);
-        G3Function8002CEBC(frame + 0x10, heading, second, third, frame, &second, &third);
-        bits = r_u8(game + level + 0x67f8);
-        w_u32(frame + 0x20, 0xa6);
-        w_u32(frame + 0x14, 2 - (bits & 2));
-        token = (uint32)r_s16(names + 2);
-        heading = G3Function80065D38(token);
-        G3Function8002CD84(frame + 0x10, heading, second, third, frame, &second, &third);
-    }
-    else if (narrowed_category == 3)
-    {
-        uint32 bits = r_u8(game + level + 0x67f8);
-        w_u32(frame + 0x20, 100);
-        w_u32(frame + 0x14, 2 - ((bits & 1) << 1));
-        token = (uint32)r_s16(names);
-        heading = G3Function80065D38(token);
-        G3Function8002CEBC(frame + 0x10, heading, second, third, frame, &second, &third);
-        bits = r_u8(game + level + 0x67f8);
-        w_u32(frame + 0x20, 0x8c);
-        w_u32(frame + 0x14, 2 - (bits & 2));
-        token = (uint32)r_s16(names + 2);
-        heading = G3Function80065D38(token);
-        G3Function8002CD84(frame + 0x10, heading, second, third, frame, &second, &third);
-        bits = r_u8(game + level + 0x67f8);
-        w_u32(frame + 0x20, 0xb4);
-        w_u32(frame + 0x14, 2 - ((bits >> 1) & 2));
-        token = (uint32)r_s16(names + 4);
-        heading = G3Function80065D38(token);
-        G3Function8002CD84(frame + 0x10, heading, second, third, frame, &second, &third);
-    }
-    token = 0x45;
-    if (r_s16(names + 2) == 0)
-    {
-        if (r_s16(names + 4) == 0)
-            token = 0xb2;
-    }
-    heading = G3Function80065D38(token);
-    return G3Function80023448(heading, 0xd0, second, third, frame, 0);
 }
