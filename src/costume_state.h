@@ -1,24 +1,33 @@
-#ifndef G3_COSTUME_STATE_H
-#define G3_COSTUME_STATE_H
+#ifndef COSTUME_STATE_H
+#define COSTUME_STATE_H
 
 #include "xport.h"
 
-struct G3CostumeState
+struct ObjectSlot;
+
+struct CostumeState
 {
-    uint32 DiscoverModelParts(uint32 guest_stack);
+    uint32 ChangeCostumeCommand(uint32 command, uint32 guest_stack);
+    uint32 DiscoverModelParts();
+    uint32 RestoreModelChannels();
     uint32 DetachModelParts();
     uint32 BindModelParts();
-    uint32 RestoreFirstModelPart(uint32 state);
-    void ResetPlayerModelChannels(uint32 data);
+    uint32 RestoreFirstModelPart();
+    void ResetPlayerModelChannels();
 
-    const uint8 *previous_name;
+    const uint8 *prev_name;
     uint32 model_parts_initialized;
 
-    void Initialize() { previous_name = 0; model_parts_initialized = 0; }
-    uint32 Apply(uint32 player, uint32 game, uint32 state, uint32 guest_stack);
-    uint32 ApplyResource(uint32 object, uint32 resource, uint32 enabled, uint32 guest_stack);
+    void Initialize()
+    {
+        prev_name = 0;
+        model_parts_initialized = 0;
+    }
+
+    uint32 ApplyResource(ObjectSlot *object, uint32 resource, uint32 enabled, uint32 guest_stack);
+    uint32 Apply(ObjectSlot *player, const uint8 *requested_name, uint32 guest_stack);
 };
 
-extern G3CostumeState costume_state;
+extern CostumeState costume_state;
 
 #endif

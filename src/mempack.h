@@ -1,28 +1,32 @@
-#ifndef G3_MEMPACK_H
-#define G3_MEMPACK_H
+#ifndef MEMPACK_H
+#define MEMPACK_H
 
 #include "xport.h"
 
-struct G3MemPackLevel
+struct MemPackLevel
 {
     uint32 cursor;
     uint32 remaining;
 };
 
-struct G3MemPack
+struct MemPack
 {
+    static const uint32 origin = 0x800b339c;
+    static const uint32 stack_limit = 0x801fc000;
+
     uint32 base;
     uint32 capacity;
     uint32 depth;
-    G3MemPackLevel levels[32];
+    MemPackLevel levels[32];
     uint32 last_allocation_size;
-    uint32 shared_owner;
+    // the depth 32 remaining word overlaps the effect reservation
+    uint32 effect_storage;
 
     sint32 Init();
-    uint32 Push();
-    uint32 Pop();
     uint32 Allocate(uint32 bytes);
     uint32 Release(uint32 bytes);
+    uint32 Push();
+    uint32 Pop();
 
     uint32 &Cursor(uint32 index)
     {
@@ -31,7 +35,7 @@ struct G3MemPack
 
     uint32 &Remaining(uint32 index)
     {
-        return index == 32 ? shared_owner : levels[index].remaining;
+        return index == 32 ? effect_storage : levels[index].remaining;
     }
 
     void Clear()
@@ -45,7 +49,7 @@ struct G3MemPack
             levels[i].remaining = 0;
         }
         last_allocation_size = 0;
-        shared_owner = 0;
+        effect_storage = 0;
     }
 };
 

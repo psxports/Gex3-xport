@@ -1,6 +1,10 @@
+#include <string.h>
+
+#include "object_pool.h"
 #include "level_code_registry.h"
 #include "game_random.h"
-#include "game_progress.h"
+#include "game_functions.h"
+#include "psx.h"
 #include "script_suspension.h"
 #include "costume_state.h"
 #include "text_state.h"
@@ -16,80 +20,88 @@
 #include "archive_directory.h"
 #include "audio_state.h"
 
-void G3InitializeCharacterAnimation();
-void G3InitializePlayerDeathDelay();
+uint32 GameProgress::ResetRuntimeState()
+{
+    FUNCTION_MARKER(0x80019440, "SLUS_008.06");
+    ObjectSlot &player = player_lifecycle.default_slot;
+    memset(&player.state.render, 0, sizeof(player.state.render));
+    player.contact.Clear();
+    memset(&player.state.behavior, 0, sizeof(player.state.behavior));
+    memset(this->console_words, 0, sizeof(this->console_words));
+    const ObjectLinks empty_links = {
+        {0, 0},
+        true, 0, 0, {PlayerLifecycle::default_object}
+    };
+    player.links = empty_links;
+    this->Initialize();
+    CameraViewMatrices empty_matrices = {0};
+    this->camera_matrices = empty_matrices;
+    memset(&this->frustum, 0, sizeof(this->frustum));
+    script_suspension.ClearVariables();
+    script_suspension.ClearAuxiliaryVariables();
+    script_suspension.ClearThresholdSlots();
+    script_suspension.ClearTextSlots();
+    script_suspension.ClearTimedSlots();
+    pad_vibration.ClearDeviceState();
+    col_state.ResetContacts();
+    return MemPack::origin;
+}
 
-extern "C" void initialize_native_game_state(void)
+static void InitializeNativeGameState()
 {
     game_random.Initialize();
-    level_code_registry.InitializeBuiltins();
     audio_state.Initialize();
-    audio_state.InitializePitchWords();
     game_progress.Initialize();
+    game_progress.adjusted_level_parameter = 320;
+    game_progress.pause_transition_word = 0;
     game_progress.camera_tracking.Clear();
-    player_lifecycle.contact_workspace_address = 0x80099eb0;
-    // original model center and half extents at 0x800a02c4
-    const G3PlayerModelDefaults defaults = {{0, 0, 100, 0}, {335, 325, 250, 0}};
-    player_lifecycle.model_defaults = defaults;
-    game_progress.camera_timed_workspace_address = 0x800a23f4;
-    game_progress.game_root_address = G3LevelBindings::root;
+    player_lifecycle.InitializeProbes();
     game_progress.camera_options = 0;
-    game_progress.camera_tuning[0] = 4060;
-    game_progress.camera_tuning[1] = 8;
-    game_progress.camera_tuning[2] = 16;
-    game_progress.camera_tuning[3] = 64;
-    game_progress.camera_tuning[4] = 10;
-    game_progress.camera_tuning[5] = 40;
-    game_progress.camera_tuning[6] = 100;
-    game_progress.camera_tuning[7] = 64;
-    game_progress.camera_tuning[8] = 20;
-    game_progress.camera_tuning[9] = 15;
-    game_progress.camera_tuning[10] = 13;
-    game_progress.camera_tuning[11] = 3950;
-    game_progress.camera_tuning[12] = 3174;
-    game_progress.camera_tuning[13] = 5;
-    game_progress.camera_tuning[14] = 350;
-    game_progress.camera_tuning[15] = 32;
-    game_progress.camera_tuning[16] = 15;
-    game_progress.camera_limits[0] = 4;
-    game_progress.camera_limits[1] = 220;
-    game_progress.camera_limits[2] = 130;
-    game_progress.camera_limits[3] = 60;
-    game_progress.camera_limits[4] = 60;
-    game_progress.camera_effect_defaults[0] = 0x0;
-    game_progress.camera_effect_defaults[1] = 0x1000;
-    game_progress.camera_effect_defaults[2] = 0xf0c40000;
-    game_progress.camera_effect_defaults[3] = 0xfb50;
-    main_state_targets.Initialize();
-    game_progress.timer_previous_ticks = 0xffffffff;
+    game_progress.camera_tuning.Initialize();
+    game_progress.timer_prev_ticks = 0xffffffff;
     game_progress.next_object_serial = 1;
     game_progress.level_sound_effect.Clear();
     game_progress.level_sound_effect_tail = 0;
     script_suspension.Initialize();
-    script_position.Initialize();
+    script_pos.Initialize();
     costume_state.Initialize();
-    named_resources.Clear();
+    named_res.Clear();
     archive_queue.Initialize();
     voice_stream.Initialize();
     archive_directory.Initialize();
     debug_menu_state.Initialize();
     game_progress.InitializeFrameDiagnostics();
-    G3InitializeCharacterAnimation();
-    G3InitializePlayerDeathDelay();
+    player_lifecycle.blink_phase = 0;
     particle_trails.Initialize();
     code_sequence_recognizer.Initialize();
-    controller_vibration.Initialize();
+    pad_vibration.Initialize();
     game_text_state.Clear();
     secondary_game_random.Initialize();
+    game_progress.secondary_rng_reset_flag = 0;
     intro_sequence.Initialize();
     cinematic_sequences.Clear();
     cinematic_sequences.ClearPlayback();
     level_selection.Initialize();
     level_selection.InitializeReplayCycle();
-    level_selection.InitializeTransitionAddresses();
+    level_selection.InitializeDestinations();
     save_session.Initialize();
     save_menu_layout.Initialize();
-    collision_state.Initialize();
-    collision_state.InitializeBucketIndices();
-    collision_state.plane_test_mode = 1;
+    col_state.Initialize();
+    col_state.plane_test_mode = 1;
+}
+
+extern "C" void RunGame(void)
+{
+    const uint32 stack_top = 0x80200000;
+    const uint32 stack_base = stack_top - 8;
+    InitializeNativeGameState();
+    const uint32 heap_bytes = MemPack::stack_limit - MemPack::origin - 8;
+    // the original delay slot advances only the heap start
+    InitHeap(MemPack::origin + 4, heap_bytes);
+    (void)game_progress.RunMainLoop(stack_base);
+    game_progress.frame_buffers.ReleaseBuffers();
+    game_progress.replay_input.Initialize();
+    level_code_registry.Reset();
+    level_res.Clear();
+    player_lifecycle.asset.Clear();
 }

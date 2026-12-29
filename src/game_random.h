@@ -8,8 +8,18 @@ class GameRandom
     uint32 state;
 
 public:
-    void Initialize() { state = 0; }
-    uint32 Current() const { return state; }
+    uint32 AnimatedBombOffset(uint32 bound);
+
+    void Initialize()
+    {
+        state = 0;
+    }
+
+    uint32 Current() const
+    {
+        return state;
+    }
+
     void Seed(uint32 value);
     uint32 Next();
 };
@@ -19,8 +29,16 @@ class SecondaryGameRandom
     uint32 state;
 
 public:
-    void Initialize() { state = 0; }
-    uint32 Current() const { return state; }
+    void Initialize()
+    {
+        state = 0;
+    }
+
+    uint32 Current() const
+    {
+        return state;
+    }
+
     void Seed(uint32 value);
     uint32 Next();
 };

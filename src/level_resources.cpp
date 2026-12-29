@@ -1,182 +1,2121 @@
+#include <string.h>
+
 #include "xport.h"
+#include "object_pool.h"
 #include "psx.h"
 #include "game_functions.h"
 #include "level_code_registry.h"
+#include "script_suspension.h"
 
-G3NamedResourceTable named_resources;
-G3LevelResourceList level_resources;
+NamedResourceTable named_res;
+LevelResourceList level_res;
 
-uint32 G3NamedResourceTable::Get(uint32 index) const
+// behavior settings borrow the current level file for one event
+static uint8 *BehaviorData(uint32 address, uint32 bytes, uint32 alignment)
 {
-    uint32 wrapped = index & 0x1fffffff;
-    if (wrapped < G3ResourceCount)
-        return values[wrapped];
-    return r_u32(0x800986ec + index * 8);
+    const LoadedArchiveFile &file = level_res.file;
+    uint32 offset = address - file.address;
+    if (!file.data || offset % alignment || bytes > file.bytes || offset > file.bytes - bytes)
+        return 0;
+    return file.data + offset;
 }
 
-void G3NamedResourceTable::Set(uint32 index, uint32 value)
+const LevelLighting &LevelHeader::Lighting() const
 {
-    values[index] = value;
+    const LevelLighting *table = (const LevelLighting *)BehaviorData(lighting, sizeof(LevelLighting), 4);
+    if (!table)
+        abort();
+    return *table;
 }
 
-static const char *const named_resource_names[] =
+ObjectLighting &LevelLighting::Row(uint32 index) const
 {
-    "box_____",
-    "sphere__",
-    "shadow__",
-    "shadow2_",
-    "shadow3_",
-    "hud_____",
-    "flame___",
-    "puffa___",
-    "splata__",
-    "dbg_cam_",
-    "whack___",
-    "fonts___",
-    "gexeyes_",
-    "pufstar_",
-    "ptbug___",
-    "coinfly_",
-    "coinbon_",
-    "coinpaw_",
-    "sunglass",
-    "waterfx_",
-    "dbgfont_",
-    "icecube_",
-    "introfx_",
-    "btimer__",
-    "smokeb__",
-    "starz___",
-    "mapicon_",
-    "spitpowr",
-    "gxspit__",
-    "spitpowr",
-    "ammo____",
-    "spitpowi",
-    "gxspiti_",
-    "spitpowf",
-    "gxspitf_",
-    "gatpoof_",
-    "gathole_",
-    "gexhead_",
-    "fxgreen_",
-    "remred__",
-    "bossbar_",
+    if (index >= count || index > (0xffffffffu - rows) / sizeof(ObjectLighting))
+        abort();
+    ObjectLighting *row = (ObjectLighting *)BehaviorData(rows + index * (uint32)sizeof(ObjectLighting), sizeof(ObjectLighting), 4);
+    if (!row)
+        abort();
+    return *row;
+}
+
+const SnowWeaponSettings &SnowWeaponSettings::FromLevel(uint32 address)
+{
+    const SnowWeaponSettings *settings = (const SnowWeaponSettings *)BehaviorData(address, sizeof(SnowWeaponSettings), 2);
+    if (!settings)
+        abort();
+    return *settings;
+}
+
+SnowWeaponSettings &LevelPlacement::SnowWeapon()
+{
+    if (settings_kind == Unloaded)
+    {
+        settings.snow_weapon = SnowWeaponSettings::FromLevel(custom_data);
+        settings_kind = SnowWeaponLoaded;
+    }
+    else if (settings_kind != SnowWeaponLoaded)
+        abort();
+    return settings.snow_weapon;
+}
+
+const TransformerBounds &TransformerBounds::FromLevel(uint32 address)
+{
+    const TransformerBounds *bounds = (const TransformerBounds *)BehaviorData(address, sizeof(TransformerBounds), 2);
+    if (!bounds)
+        abort();
+    return *bounds;
+}
+
+const ChickenSettings &ChickenSettings::FromLevel(uint32 address)
+{
+    const ChickenSettings *settings = (const ChickenSettings *)BehaviorData(address, sizeof(ChickenSettings), 2);
+    if (!settings)
+        abort();
+    return *settings;
+}
+
+BirdSettings &BirdSettings::FromLevel(uint32 address)
+{
+    BirdSettings *settings = (BirdSettings *)BehaviorData(address, sizeof(BirdSettings), 2);
+    if (!settings)
+        abort();
+    return *settings;
+}
+
+const TimedGeneratorSettings &TimedGeneratorSettings::FromLevel(uint32 address)
+{
+    const TimedGeneratorSettings *settings = (const TimedGeneratorSettings *)BehaviorData(address, sizeof(TimedGeneratorSettings), 4);
+    if (!settings)
+        abort();
+    return *settings;
+}
+
+PathTracks &PathTracks::FromLevel(uint32 address)
+{
+    PathTracks *tracks = (PathTracks *)BehaviorData(address, sizeof(PathTracks), 4);
+    if (!tracks)
+        abort();
+    return *tracks;
+}
+
+const PathChannel &PathChannel::FromLevel(uint32 address)
+{
+    const PathChannel *path = (const PathChannel *)BehaviorData(address, sizeof(PathChannel), 4);
+    if (!path)
+        abort();
+    return *path;
+}
+
+const VectorPathKey &PathChannel::VectorKey(sint32 index) const
+{
+    uint32 address = points + (uint32)index * (uint32)sizeof(VectorPathKey);
+    const VectorPathKey *key = (const VectorPathKey *)BehaviorData(address, sizeof(VectorPathKey), 4);
+    if (!key)
+        abort();
+    return *key;
+}
+
+const RotationPathKey &PathChannel::RotationKey(sint32 index) const
+{
+    uint32 address = points + (uint32)index * (uint32)sizeof(RotationPathKey);
+    const RotationPathKey *key = (const RotationPathKey *)BehaviorData(address, sizeof(RotationPathKey), 2);
+    if (!key)
+        abort();
+    return *key;
+}
+
+sint16 PathChannel::Duration(sint32 index) const
+{
+    return format == 1 ? RotationKey(index).duration : VectorKey(index).duration;
+}
+
+void PathChannel::SeekEnd(PathCursor *cursor, uint32 channel) const
+{
+    if (count <= 0)
+        abort();
+    uint32 index = (uint32)count - 1;
+    cursor->seg = (uint16)index;
+    uint32 duration = (uint16)(channel == 0 ? VectorKey(index).duration : RotationKey(index).duration);
+    uint32 fraction = cursor->time_and_mode;
+    cursor->time_and_mode = (uint16)((fraction & 1) | ((duration - 1) << 1));
+}
+
+void IntroActor::Load(uint32 res_data, uint32 placement_data)
+{
+    mode = 0;
+    if (res_data)
+    {
+        const uint32 *selection = (const uint32 *)BehaviorData(res_data, sizeof(uint32), 4);
+        if (!selection)
+            abort();
+        mode = *selection;
+    }
+    counter = 0;
+    parameters[1] = 0;
+    trigger = 0;
+    parameters[0] = 0;
+    if ((sint32)mode >= 3)
+        mode = 0;
+    if (mode == 2 && placement_data)
+    {
+        const uint32 *values = (const uint32 *)BehaviorData(placement_data, 3 * sizeof(uint32), 4);
+        if (!values)
+            abort();
+        parameters[1] = values[2];
+        trigger = values[0];
+        parameters[0] = values[1];
+    }
+}
+
+const PlatformSettings &PlatformSettings::FromLevel(uint32 address)
+{
+    const PlatformSettings *settings = (const PlatformSettings *)BehaviorData(address, sizeof(PlatformSettings), 2);
+    if (!settings)
+        abort();
+    return *settings;
+}
+
+PlatformSettings &LevelPlacement::Platform()
+{
+    if (settings_kind == Unloaded)
+    {
+        settings.platform = PlatformSettings::FromLevel(custom_data);
+        settings_kind = PlatformLoaded;
+    }
+    else if (settings_kind != PlatformLoaded)
+        abort();
+    return settings.platform;
+}
+
+void LogoState::Initialize(uint32 address)
+{
+    static const LogoSettings defaults = {0, 0x100, 0x28, 0x444, 0x578};
+    const LogoSettings *source = address ? (const LogoSettings *)BehaviorData(address, sizeof(LogoSettings), 4) : &defaults;
+    if (!source)
+        abort();
+    finished = 0;
+    counter = 0;
+    settings = *source;
+}
+
+const VaultSettings &VaultSettings::FromLevel(uint32 address)
+{
+    const VaultSettings *settings = (const VaultSettings *)BehaviorData(address, sizeof(VaultSettings), 4);
+    if (!settings)
+        abort();
+    return *settings;
+}
+
+const VaultCombination &VaultSettings::Combination(uint32 index) const
+{
+    if (combinations <= 0 || index >= (uint32)combinations)
+        abort();
+    const VaultCombination *entries = (const VaultCombination *)BehaviorData(table, (uint32)combinations * sizeof(VaultCombination), 4);
+    if (!entries)
+        abort();
+    return entries[index];
+}
+
+sint32 CoverState::SegmentDivisor(uint32 address)
+{
+    const sint32 *divisor = (const sint32 *)BehaviorData(address, sizeof(sint32), 4);
+    if (!divisor)
+        abort();
+    return *divisor;
+}
+
+void LookyState::LoadScriptIndex(uint32 address)
+{
+    if (!address)
+    {
+        script_idx = -1;
+        return;
+    }
+    const sint32 *index = (const sint32 *)BehaviorData(address, sizeof(sint32), 4);
+    if (!index)
+        abort();
+    script_idx = *index;
+}
+
+AllwhackSettings *AllwhackSettings::FromLevel(uint32 address)
+{
+    return address ? (AllwhackSettings *)BehaviorData(address, sizeof(AllwhackSettings), 2) : 0;
+}
+
+struct MonsterAnimationList
+{
+    const uint32 *entries;
+    uint32 count;
+
+    static MonsterAnimationList FromLevel(uint32 address);
 };
 
-typedef char G3NamedResourceNameCountCheck[
-    sizeof(named_resource_names) / sizeof(named_resource_names[0]) == G3ResourceCount ? 1 : -1];
-
-G3LevelHeader &G3LevelResourceList::Header(uint32 address) const
+MonsterAnimationList MonsterAnimationList::FromLevel(uint32 address)
 {
-    if (address == file.address && file.bytes >= sizeof(G3LevelHeader))
-        return *(G3LevelHeader *)file.data;
-    return *(G3LevelHeader *)psx_addr(address, sizeof(G3LevelHeader));
-}
-
-const uint8 *G3LevelResourceList::Name(uint32 address) const
-{
-    uint32 offset = address - file.address;
-    if (file.bytes >= 8 && offset <= file.bytes - 8)
-        return file.data + offset;
-    return (const uint8 *)psx_addr(address, 8);
-}
-
-G3PlacementGroup G3LevelResourceList::Group(uint32 address) const
-{
-    G3PlacementGroup group;
-    group.members = 0;
-    uint32 offset = address - file.address;
-    if ((offset & 3) == 0 && file.bytes >= 4 && offset <= file.bytes - 4)
+    MonsterAnimationList list = {0, 0};
+    if (!address)
+        return list;
+    list.entries = (const uint32 *)BehaviorData(address, 4, 4);
+    if (!list.entries)
+        abort();
+    const LoadedArchiveFile &file = level_res.file;
+    uint32 capacity = (file.bytes - (address - file.address)) / 4;
+    while (list.count < capacity && list.entries[list.count])
     {
-        const uint32 *words = (const uint32 *)(file.data + offset);
-        group.count = words[0];
-        if (group.count <= (file.bytes - offset - 4) / 4)
-            group.members = words + 1;
+        ++list.count;
+    }
+    if (list.count == capacity)
+        abort();
+    return list;
+}
+
+void MonsterAnimationGroups::Load(uint32 address)
+{
+    MonsterAnimationList grps = MonsterAnimationList::FromLevel(address);
+    if (grps.count > capacity)
+        abort();
+    present = grps.entries != 0;
+    count = grps.count;
+    for (uint32 i = 0; i < count; ++i)
+    {
+        MonsterAnimationGroup &grp = entries[i];
+        uint32 sequence = grps.entries[i];
+        uint32 condition = MonsterSequence::FromLevel(sequence).condition;
+        if (condition)
+        {
+            grp.condition = &MonsterGroupCondition::FromLevel(condition);
+            if (grp.condition->kind == 0)
+                grp.range = &MonsterGroupRange::FromLevel(condition + 8);
+            else if (grp.condition->kind == 2)
+                grp.required_flags = MonsterFlagCondition::FromLevel(condition).required_flags;
+        }
+        MonsterAnimationList clips = MonsterAnimationList::FromLevel(sequence + 8);
+        if (clips.count > MonsterAnimationGroup::capacity)
+            abort();
+        grp.count = clips.count;
+        for (uint32 index = 0; index < grp.count; ++index)
+        {
+            grp.clips[index] = level_res.MonsterClip(clips.entries[index]);
+        }
+    }
+}
+
+const MonsterAnimationGroup *MonsterAnimationGroups::At(uint32 index) const
+{
+    if (!present || index == count)
+        return 0;
+    if (index > count)
+        abort();
+    return &entries[index];
+}
+
+const MonsterAnimationGroup &MonsterAnimationGroups::Require(uint32 index) const
+{
+    const MonsterAnimationGroup *grp = At(index);
+    if (!grp || !grp->condition)
+        abort();
+    return *grp;
+}
+
+MonsterAnimation *MonsterAnimationGroup::Clip(uint32 index) const
+{
+    if (index == count)
+        return 0;
+    if (index > count)
+        abort();
+    return clips[index];
+}
+
+const MonsterAttributes &MonsterAttributes::FromLevel(uint32 address)
+{
+    const MonsterAttributes *data = (const MonsterAttributes *)BehaviorData(address, sizeof(MonsterAttributes), 4);
+    if (!data)
+        abort();
+    return *data;
+}
+
+void MonsterConfiguration::Load(uint32 address)
+{
+    if (!address)
+    {
+        limits.wake_range = 2500;
+        limits.reserved_04 = 1000;
+        limits.movement_limit = 2000;
+        limits.home_limit = 4000;
+        properties = 0;
+        available = 0;
+        return;
+    }
+    const uint8 *data = BehaviorData(address, sizeof(MonsterLimits) + 4, 4);
+    if (!data)
+        abort();
+    memcpy(&limits, data, sizeof(limits));
+    properties = data + sizeof(limits);
+    const LoadedArchiveFile &file = level_res.file;
+    available = file.bytes - (address - file.address) - (uint32)sizeof(limits);
+}
+
+void MonsterModel::InitializeDefaults()
+{
+    if (!attributes)
+    {
+        defaults.damage_divisor = 100;
+        defaults.mode = 1;
+        defaults.health = 1;
+        defaults.reserved_0a = 0;
+        memcpy(defaults.name, "none____", 8);
+        defaults.identity = 0x12b9b0a1;
+        attributes = &defaults;
+    }
+}
+
+const uint8 *MonsterConfiguration::FindProperty(const char *name, bool &invalid) const
+{
+    invalid = false;
+    if (!properties)
+        return 0;
+    uint32 cursor = 0;
+    if (*(const uint32 *)properties == 0x12b9b0a1)
+        cursor += 4;
+    if (available - cursor < 8 || memcmp(properties + cursor, "xtrainfo", 8) != 0)
+        return 0;
+    cursor += 8;
+    while (cursor <= available && available - cursor >= 8)
+    {
+        const uint8 *tag = properties + cursor;
+        if (memcmp(tag, "end_____", 8) == 0)
+            return 0;
+        if (memcmp(tag, name, 8) == 0)
+        {
+            uint32 bytes = memcmp(tag, "usebox__", 8) == 0 ? sizeof(MovementBounds) : 4;
+            if (available - cursor - 8 < bytes)
+                abort();
+            return tag + 8;
+        }
+        if (memcmp(tag, "whendie_", 8) == 0 || memcmp(tag, "whenhit_", 8) == 0 || memcmp(tag, "sig_", 4) == 0)
+            cursor += 12;
+        else if (memcmp(tag, "chkledge", 8) == 0 || memcmp(tag, "noterain", 8) == 0 || memcmp(tag, "boxonly_", 8) == 0)
+            cursor += 8;
+        else if (memcmp(tag, "usebox__", 8) == 0)
+            cursor += 20;
+        else
+        {
+            invalid = true;
+            return 0;
+        }
+    }
+    abort();
+    return 0;
+}
+
+const MonsterSequence &MonsterSequence::FromLevel(uint32 address)
+{
+    const MonsterSequence *sequence = (const MonsterSequence *)BehaviorData(address, sizeof(MonsterSequence), 4);
+    if (!sequence)
+        abort();
+    return *sequence;
+}
+
+const MonsterAnimation &MonsterAnimation::Checked(const MonsterAnimation *clip)
+{
+    if (!clip)
+        abort();
+    return *clip;
+}
+
+const MonsterAttributes &MonsterModel::Attributes() const
+{
+    if (!attributes)
+        abort();
+    return *attributes;
+}
+
+MonsterModel *LevelResourceList::Monster(uint32 address)
+{
+    if (!address)
+        return 0;
+    const MonsterModelRecord *rec = (const MonsterModelRecord *)BehaviorData(address, sizeof(MonsterModelRecord), 4);
+    if (!rec)
+        abort();
+    for (uint32 i = 0; i < monster_model_count; ++i)
+    {
+        if (monster_models[i].rec == rec)
+            return &monster_models[i];
+    }
+    if (monster_model_count >= monster_model_capacity)
+        abort();
+    // register before following cyclic alternate links
+    MonsterModel &model = monster_models[monster_model_count++];
+    memset(&model, 0, sizeof(model));
+    model.rec = rec;
+    model.defaults = rec->default_attrib;
+    model.anims.initialized = rec->initial_status;
+    if (rec->identity != 0x12b9b0a1)
+        return &model;
+    if (rec->attributes)
+        model.attributes = &MonsterAttributes::FromLevel(rec->attributes);
+    if (model.attributes && model.attributes->identity != rec->identity)
+        return &model;
+    if (rec->movement)
+        model.movement = &MonsterMovement::FromLevel(rec->movement);
+    if (model.movement && model.movement->identity != rec->identity)
+        return &model;
+    if (rec->maneuver)
+        model.maneuver = &MonsterManeuver::FromLevel(rec->maneuver);
+    if (model.maneuver && model.maneuver->identity != rec->identity)
+        return &model;
+    if (rec->alternate)
+        model.alternate = &MonsterAlternate::FromLevel(rec->alternate);
+    if (model.alternate && model.alternate->identity != rec->identity)
+        return &model;
+    model.grps.Load(rec->srcs.grps);
+    if (model.alternate)
+    {
+        if (model.alternate->weights)
+            model.alternate_weights = &MonsterDecisionWeights::FromLevel(model.alternate->weights);
+        model.next_model = Monster(model.alternate->model);
+    }
+    return &model;
+}
+
+MonsterAnimation *LevelResourceList::MonsterClip(uint32 address)
+{
+    if (!address)
+        return 0;
+    const MonsterAnimation *source = (const MonsterAnimation *)BehaviorData(address, sizeof(MonsterAnimation), 4);
+    if (!source)
+        abort();
+    for (uint32 i = 0; i < monster_clip_count; ++i)
+    {
+        if (clip_srcs[i] == source)
+            return &monster_clips[i];
+    }
+    if (monster_clip_count >= monster_clip_capacity)
+        abort();
+    uint32 index = monster_clip_count++;
+    clip_srcs[index] = source;
+    monster_clips[index] = *source;
+    return &monster_clips[index];
+}
+
+const MonsterFrameEvent &MonsterFrameEvent::FromLevel(uint32 address)
+{
+    const MonsterFrameEvent *data = (const MonsterFrameEvent *)BehaviorData(address, sizeof(MonsterFrameEvent), 4);
+    if (!data)
+        abort();
+    return *data;
+}
+
+const MonsterFlagEvent &MonsterFlagEvent::FromLevel(uint32 address)
+{
+    const MonsterFlagEvent *data = (const MonsterFlagEvent *)BehaviorData(address + 0x8, sizeof(MonsterFlagEvent), 2);
+    if (!data)
+        abort();
+    return *data;
+}
+
+const MonsterPropertyEvent &MonsterPropertyEvent::FromLevel(uint32 address)
+{
+    const MonsterPropertyEvent *data = (const MonsterPropertyEvent *)BehaviorData(address + 0x8, sizeof(MonsterPropertyEvent), 2);
+    if (!data)
+        abort();
+    return *data;
+}
+
+const MonsterRepeatEvent &MonsterRepeatEvent::FromLevel(uint32 address)
+{
+    const MonsterRepeatEvent *data = (const MonsterRepeatEvent *)BehaviorData(address + 0x8, sizeof(MonsterRepeatEvent), 2);
+    if (!data)
+        abort();
+    return *data;
+}
+
+const MonsterDamageEvent &MonsterDamageEvent::FromLevel(uint32 address)
+{
+    const MonsterDamageEvent *data = (const MonsterDamageEvent *)BehaviorData(address + 0x8, sizeof(MonsterDamageEvent), 2);
+    if (!data)
+        abort();
+    return *data;
+}
+
+const MonsterSpawnEvent &MonsterSpawnEvent::FromLevel(uint32 address)
+{
+    const MonsterSpawnEvent *data = (const MonsterSpawnEvent *)BehaviorData(address + 0x8, sizeof(MonsterSpawnEvent), 2);
+    if (!data)
+        abort();
+    return *data;
+}
+
+uint32 MonsterAnimation::Resolve(const LevelResource &resource)
+{
+    if (sequence < 0 || sequence >= resource.anim_count)
+        return 0;
+    if (last_frame == -1)
+    {
+        last_frame = (sint16)((uint16)resource.AnimationAt(sequence).frame_count - 1);
+    }
+    return 1;
+}
+
+bool MonsterAnimationBank::Bind(uint32 entry, bool &finished)
+{
+    // module tables at monster +7c44 and mstrdbg +8440
+    static const struct AnimationBinding
+    {
+        char name[9];
+        uint8 slot;
+    } bindings[] = {
+        {"idle____", 0 },
+        {"forward_", 5 },
+        {"turnl___", 7 },
+        {"turnr___", 8 },
+        {"gethit__", 11},
+        {"death___", 12},
+        {"sleep___", 2 },
+        {"forage__", 13},
+        {"wake____", 3 },
+        {"gotoslep", 4 },
+        {"reverse_", 6 },
+        {"wander__", 1 },
+        {"wndrtrnl", 9 },
+        {"wndrtrnr", 10},
+        {"mnvrstrt", 14},
+        {"mnvrfrwd", 15},
+        {"mnvrtrnl", 16},
+        {"mnvrtrnr", 17},
+        {"mnvrend_", 18},
+        {"birth___", 19},
+        {"tnswitch", 22},
+        {"tnswtch2", 23},
+        {"towalk__", 24},
+        {"fromwalk", 25},
+    };
+
+    const uint8 *name = BehaviorData(entry, 8, 4);
+    if (!name)
+        abort();
+    finished = memcmp(name, "end_____", 8) == 0;
+    if (finished)
+        return false;
+    for (uint32 index = 0; index < sizeof(bindings) / sizeof(bindings[0]); ++index)
+    {
+        if (memcmp(name, bindings[index].name, 8) == 0)
+        {
+            slots[bindings[index].slot] = level_res.MonsterClip(entry + 8);
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32 MonsterAnimationBank::BuildDefaults()
+{
+    if (!slots[0])
+    {
+        defaults[0].last_frame = -1;
+        defaults[0].rate = 100;
+        defaults[0].turn_divisor = 80;
+        defaults[0].reserved_0a = 1;
+        slots[0] = &defaults[0];
+    }
+    if (!slots[5])
+    {
+        defaults[1] = *slots[0];
+        defaults[1].motion_x = 300;
+        slots[5] = &defaults[1];
+    }
+    if (!slots[11])
+        slots[11] = &defaults[0];
+    defaults[5] = *slots[0];
+    defaults[4] = *slots[5];
+    defaults[4].rate = (sint16)(defaults[4].rate * 60 / 100);
+    defaults[6] = *slots[5];
+    uint32 negative = 0 - (uint32)defaults[6].rate;
+    defaults[6].rate = (sint16)negative;
+    return negative;
+}
+
+void MonsterAnimationBank::BindDefaults()
+{
+    if (!slots[2])
+        slots[2] = &defaults[5];
+    if (!slots[1])
+        slots[1] = &defaults[4];
+    if (!slots[6])
+        slots[6] = &defaults[6];
+    if (!slots[23])
+        slots[23] = slots[22];
+}
+
+const MonsterDecisionWeights &MonsterDecisionWeights::FromLevel(uint32 address)
+{
+    const MonsterDecisionWeights *data = (const MonsterDecisionWeights *)BehaviorData(address, sizeof(MonsterDecisionWeights), 2);
+    if (!data)
+        abort();
+    return *data;
+}
+
+PlacementCommandHeader &LevelPlacement::CommandHeader()
+{
+    if (settings_kind == Unloaded)
+    {
+        const PlacementCommandHeader *data = (const PlacementCommandHeader *)BehaviorData(custom_data, sizeof(PlacementCommandHeader), 2);
+        if (!data)
+            abort();
+        settings.header = *data;
+        settings_kind = HeaderSettings;
+    }
+    else if (settings_kind != HeaderSettings)
+        abort();
+    return settings.header;
+}
+
+const PatrolPoint &PatrolPoint::FromLevel(uint32 path, sint32 index, sint32 count)
+{
+    if (index < 0 || index >= count || count > 0x7fff)
+        abort();
+    const PatrolPoint *points = (const PatrolPoint *)BehaviorData(path, count * sizeof(PatrolPoint), 2);
+    if (!points)
+        abort();
+    return points[index];
+}
+
+EnvironmentMap &LevelHeader::Environment(uint32 index) const
+{
+    if (index > environment_count || index >= 0xffffffffu / sizeof(EnvironmentMap))
+        abort();
+    EnvironmentMap *maps = (EnvironmentMap *)BehaviorData(environment_maps, (index + 1) * sizeof(EnvironmentMap), 4);
+    if (!maps)
+        abort();
+    return maps[index];
+}
+
+void LevelHeader::SelectHudEnvironment() const
+{
+    // the hud reads the fourth record even in files declaring fewer layers
+    uint8 *data = BehaviorData(environment_maps, 4 * sizeof(EnvironmentMap), 4);
+    if (!data)
+        abort();
+    memcpy(data, data + 3 * sizeof(EnvironmentMap), sizeof(EnvironmentMap));
+}
+
+ObjectEventHandler LevelResource::Handler() const
+{
+    return level_code_registry.ResourceHandler(*this);
+}
+
+uint32 LevelResource::LevelModelAddress(sint32 index) const
+{
+    if (index < 0 || index >= model_count)
+        abort();
+    return ModelEntry((uint32)index);
+}
+
+uint32 LevelResource::ModelEntry(uint32 index) const
+{
+    const PlayerAsset &asset = player_lifecycle.asset;
+    if (this == &asset.resource.desc.resource || this == &asset.costume_snapshot.desc.resource)
+    {
+        if (index >= 16)
+            abort();
+        return level_res.ModelTable(*this, index + 1)[index];
+    }
+    // a detail group or a costume can select a different row in the same file
+    const LoadedArchiveFile &owner = level_res.AssetFile(models);
+    uint32 offset = models + (index << 2) - owner.address;
+    if (!owner.data || (offset & 3) != 0 || offset > owner.bytes || owner.bytes - offset < sizeof(uint32))
+        abort();
+    return *(const uint32 *)(owner.data + offset);
+}
+
+EndTvSettings &EndTvSettings::FromLevel(uint32 address)
+{
+    EndTvSettings *settings = (EndTvSettings *)BehaviorData(address, sizeof(EndTvSettings), 2);
+    if (!settings)
+        abort();
+    return *settings;
+}
+
+const LevelTvSettings &LevelTvSettings::FromLevel(uint32 address)
+{
+    const LevelTvSettings *settings = (const LevelTvSettings *)BehaviorData(address, sizeof(LevelTvSettings), 2);
+    if (!settings || !memchr(settings->name, 0, sizeof(settings->name)))
+        abort();
+    return *settings;
+}
+
+const BonusCodeSymbols &BonusCodeSymbols::FromLevel(uint32 resource, uint32 row)
+{
+    uint32 settings = level_res.Resource(resource)->custom_data;
+
+    struct BonusCodeSettings
+    {
+        uint32 reserved[5];
+        uint32 symbols;
+    };
+
+    const BonusCodeSettings *data = (const BonusCodeSettings *)BehaviorData(settings, sizeof(BonusCodeSettings), 4);
+    if (!data || row >= 11)
+        abort();
+    const uint8 *symbols = BehaviorData(data->symbols, row * 12 + sizeof(BonusCodeSymbols), 1);
+    if (!symbols)
+        abort();
+    return *(const BonusCodeSymbols *)(symbols + row * 12);
+}
+
+const PtbugSettings &PtbugSettings::FromLevel(uint32 address)
+{
+    const PtbugSettings *settings = (const PtbugSettings *)BehaviorData(address, sizeof(PtbugSettings), 4);
+    if (!settings)
+        abort();
+    return *settings;
+}
+
+const PowerTvSettings &PowerTvSettings::FromLevel(uint32 address)
+{
+    const PowerTvSettings *settings = (const PowerTvSettings *)BehaviorData(address, sizeof(PowerTvSettings), 2);
+    if (!settings)
+        abort();
+    return *settings;
+}
+
+uint32 PowerTvSettings::CheckpointScript(uint32 address)
+{
+    const uint32 *data = (const uint32 *)BehaviorData(address, 8, 4);
+    if (!data)
+        abort();
+    return data[1];
+}
+
+uint32 PowerTvSettings::SpitPowerTicks(uint32 address)
+{
+    const uint32 *data = (const uint32 *)BehaviorData(address, 12, 4);
+    if (!data)
+        abort();
+    return data[2];
+}
+
+const AnimationClip *LevelResource::FindAnimation(uint32 index) const
+{
+    // costume patches can select a clip from a different file
+    const PlayerAsset &asset = player_lifecycle.asset;
+    uint32 address;
+    if (this == &asset.resource.desc.resource)
+    {
+        if (index >= 83)
+            abort();
+        address = asset.resource.anims[index];
+    }
+    else if (this == &asset.costume_snapshot.desc.resource)
+    {
+        if (index >= 90)
+            abort();
+        address = asset.costume_snapshot.anims[index];
     }
     else
-        group.count = r_u32(address);
-    return group;
-}
-
-G3LevelPlacement &G3LevelResourceList::Placement(uint32 address) const
-{
-    uint32 offset = address - file.address;
-    if ((offset & 3) == 0 && file.bytes >= sizeof(G3LevelPlacement) && offset <= file.bytes - sizeof(G3LevelPlacement))
-        return *(G3LevelPlacement *)(file.data + offset);
-    return *(G3LevelPlacement *)psx_addr(address, sizeof(G3LevelPlacement));
-}
-
-G3LevelModel &G3LevelResourceList::Model(uint32 address) const
-{
-    uint32 offset = address - file.address;
-    if ((offset & 3) == 0 && file.bytes >= sizeof(G3LevelModel) && offset <= file.bytes - sizeof(G3LevelModel))
-        return *(G3LevelModel *)(file.data + offset);
-    return *(G3LevelModel *)psx_addr(address, sizeof(G3LevelModel));
-}
-
-G3ModelResource &G3LevelResourceList::ModelResource(uint32 address) const
-{
-    uint32 offset = address - file.address;
-    if ((offset & 3) == 0 && file.bytes >= sizeof(G3ModelResource) && offset <= file.bytes - sizeof(G3ModelResource))
-        return *(G3ModelResource *)(file.data + offset);
-    return *(G3ModelResource *)psx_addr(address, sizeof(G3ModelResource));
-}
-
-G3LevelResource *G3LevelResourceList::Resource(uint32 address) const
-{
-    uint32 offset = address - file.address;
-    if ((offset & 3) != 0 || file.bytes < sizeof(G3LevelResource) || offset > file.bytes - sizeof(G3LevelResource))
-        return (G3LevelResource *)psx_addr(address, sizeof(G3LevelResource));
-    return (G3LevelResource *)(file.data + offset);
-}
-
-uint32 G3LinkLevelResources(const G3LevelHeader &level, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x8003acc8, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x18;
-    named_resources.Clear();
-    level_resources.InitializeLinks(level, frame);
-    return level_resources.MarkActive(level);
-}
-
-void G3NamedResourceTable::Clear()
-{
-    FUNCTION_MARKER(0x8003ac34, "SLUS_008.06");
-    for (uint32 index = 0; index < sizeof(named_resource_names) / sizeof(named_resource_names[0]); ++index)
-        values[index] = 0;
-}
-
-void G3NamedResourceTable::Populate()
-{
-    for (uint32 index = 0; index < sizeof(named_resource_names) / sizeof(named_resource_names[0]); ++index)
     {
-        uint32 resource = G3FindLevelResourceByNativeName((const uint8 *)named_resource_names[index]);
-        Set(index, resource);
+        const LoadedArchiveFile &table = level_res.AssetFile(anims);
+        uint32 row = anims + (index << 2) - table.address;
+        if (!table.data || (row & 3) || row > table.bytes || table.bytes - row < sizeof(uint32))
+            abort();
+        address = *(const uint32 *)(table.data + row);
     }
-    uint32 icon = Get(G3ResourceMapicon);
+    if (!address)
+        return 0;
+    const LoadedArchiveFile &owner = level_res.AssetFile(address);
+    uint32 offset = address - owner.address;
+    if (!owner.data || (offset & 3) || offset > owner.bytes || owner.bytes - offset < sizeof(AnimationClip))
+        abort();
+    return (const AnimationClip *)(owner.data + offset);
+}
+
+const AnimationClip &LevelResource::AnimationAt(uint32 index) const
+{
+    const AnimationClip *clip = FindAnimation(index);
+    if (!clip)
+        abort();
+    return *clip;
+}
+
+sint16 LevelResource::LevelAnimationFrames(sint32 index) const
+{
+    if (index < 0 || index >= anim_count)
+        abort();
+    return AnimationAt((uint32)index).frame_count;
+}
+
+FishSettings *FishSettings::FromLevel(uint32 address)
+{
+    if (!address)
+        return 0;
+    FishSettings *settings = (FishSettings *)BehaviorData(address, sizeof(FishSettings), 2);
+    if (!settings)
+        abort();
+    return settings;
+}
+
+FanActivity *FanActivity::FromLevel(uint32 address)
+{
+    if (!address)
+        return 0;
+    FanActivity *activity = (FanActivity *)BehaviorData(address, sizeof(FanActivity), 4);
+    if (!activity)
+        abort();
+    return activity;
+}
+
+const FanSettings &FanSettings::FromLevel(uint32 address)
+{
+    const FanSettings *settings = (const FanSettings *)BehaviorData(address, sizeof(FanSettings), 2);
+    if (!settings)
+        abort();
+    return *settings;
+}
+
+bool LevelPropertyKey::IsEnd() const
+{
+    return prefix == PropertyEndFirst && suffix == PropertyEndSecond;
+}
+
+bool LevelPropertyKey::Matches(const uint8 *name) const
+{
+    return memcmp(this, name, sizeof(LevelPropertyKey)) == 0;
+}
+
+const FallGeneratorSettings &FallGeneratorSettings::FromLevel(uint32 address)
+{
+    const FallGeneratorSettings *settings = (const FallGeneratorSettings *)BehaviorData(address, sizeof(FallGeneratorSettings), 4);
+    if (!settings)
+        abort();
+    return *settings;
+}
+
+FallGeneratorRow &FallGeneratorSettings::Row(sint32 index) const
+{
+    if (index < 0 || index >= count)
+        abort();
+    FallGeneratorRow *table = (FallGeneratorRow *)BehaviorData(rows, (uint32)count * sizeof(FallGeneratorRow), 4);
+    if (!table)
+        abort();
+    return table[index];
+}
+
+CowboyPlacement &LevelPlacement::Cowboy()
+{
+    if (settings_kind == Unloaded)
+    {
+        const CowboyPlacement *data = (const CowboyPlacement *)BehaviorData(custom_data, sizeof(CowboyPlacement), 2);
+        if (!data)
+            abort();
+        settings.cowboy = *data;
+        settings_kind = CowboySettingsLoaded;
+    }
+    else if (settings_kind != CowboySettingsLoaded)
+        abort();
+    return settings.cowboy;
+}
+
+const MissileSettings &MissileSettings::FromLevel(uint32 address)
+{
+    const MissileSettings *settings = (const MissileSettings *)BehaviorData(address, sizeof(MissileSettings), 4);
+    if (!settings)
+        abort();
+    return *settings;
+}
+
+const TeeterSettings &TeeterSettings::FromLevel(uint32 address)
+{
+    static const TeeterSettings defaults = {1, 320, 10, 300};
+    if (!address)
+        return defaults;
+    const TeeterSettings *settings = (const TeeterSettings *)BehaviorData(address, sizeof(TeeterSettings), 2);
+    if (!settings)
+        abort();
+    return *settings;
+}
+
+const ProximityBand *ProximityBand::FromLevel(uint32 address, uint32 &count)
+{
+    const uint32 *header = (const uint32 *)BehaviorData(address, sizeof(uint32), 4);
+    if (!header)
+        abort();
+    count = *header;
+    const LoadedArchiveFile &file = level_res.file;
+    uint32 available = file.bytes - (address - file.address) - sizeof(uint32);
+    if (count > available / sizeof(ProximityBand))
+        abort();
+    return (const ProximityBand *)(header + 1);
+}
+
+const BombTimerSettings &BombTimerSettings::FromLevel(uint32 address)
+{
+    const BombTimerSettings *settings = (const BombTimerSettings *)BehaviorData(address, sizeof(BombTimerSettings), 4);
+    if (!settings)
+        abort();
+    return *settings;
+}
+
+DualShotSettings &LevelResourceList::DualShotProfile(const LevelResource &resource)
+{
+    if (!dual_shot_res)
+    {
+        const DualShotSettings *data = (const DualShotSettings *)BehaviorData(resource.custom_data, sizeof(DualShotSettings), 2);
+        if (!data)
+            abort();
+        dual_shot_profile = *data;
+        dual_shot_res = &resource;
+    }
+    else if (dual_shot_res != &resource)
+        abort();
+    return dual_shot_profile;
+}
+
+DualShotPlacement &LevelPlacement::DualShot()
+{
+    if (settings_kind == Unloaded)
+    {
+        const DualShotPlacement *data = (const DualShotPlacement *)BehaviorData(custom_data, sizeof(DualShotPlacement), 2);
+        if (!data)
+            abort();
+        settings.dual_shot = *data;
+        settings_kind = DualShotSettingsLoaded;
+    }
+    else if (settings_kind != DualShotSettingsLoaded)
+        abort();
+    return settings.dual_shot;
+}
+
+CowboySettings &LevelResourceList::CowboyProfile(const LevelResource &resource)
+{
+    if (!cowboy_res)
+    {
+        const CowboySettings *data = (const CowboySettings *)BehaviorData(resource.custom_data, sizeof(CowboySettings), 2);
+        if (!data)
+            abort();
+        cowboy_profile = *data;
+        cowboy_res = &resource;
+    }
+    else if (cowboy_res != &resource)
+        abort();
+    return cowboy_profile;
+}
+
+const CrumblingPlatformSettings &CrumblingPlatformSettings::FromLevel(uint32 address)
+{
+    const CrumblingPlatformSettings *data = (const CrumblingPlatformSettings *)BehaviorData(address, sizeof(CrumblingPlatformSettings), 2);
+    if (!data)
+        abort();
+    return *data;
+}
+
+const TrackerSettings &TrackerSettings::FromLevel(uint32 address)
+{
+    const TrackerSettings *data = (const TrackerSettings *)BehaviorData(address, sizeof(TrackerSettings), 4);
+    if (!data)
+        abort();
+    return *data;
+}
+
+const BoingerSettings &BoingerSettings::FromLevel(uint32 address)
+{
+    const BoingerSettings *data = (const BoingerSettings *)BehaviorData(address, sizeof(BoingerSettings), 4);
+    if (!data)
+        abort();
+    return *data;
+}
+
+const MonsterMovement &MonsterMovement::FromLevel(uint32 address)
+{
+    const MonsterMovement *data = (const MonsterMovement *)BehaviorData(address, sizeof(MonsterMovement), 4);
+    if (!data)
+        abort();
+    return *data;
+}
+
+const MonsterManeuver &MonsterManeuver::FromLevel(uint32 address)
+{
+    const MonsterManeuver *data = (const MonsterManeuver *)BehaviorData(address, sizeof(MonsterManeuver), 4);
+    if (!data)
+        abort();
+    return *data;
+}
+
+const MonsterAlternate &MonsterAlternate::FromLevel(uint32 address)
+{
+    const MonsterAlternate *data = (const MonsterAlternate *)BehaviorData(address, sizeof(MonsterAlternate), 4);
+    if (!data)
+        abort();
+    return *data;
+}
+
+const MonsterGroupCondition &MonsterGroupCondition::FromLevel(uint32 address)
+{
+    const MonsterGroupCondition *data = (const MonsterGroupCondition *)BehaviorData(address, sizeof(MonsterGroupCondition), 2);
+    if (!data)
+        abort();
+    return *data;
+}
+
+const MonsterFlagCondition &MonsterFlagCondition::FromLevel(uint32 address)
+{
+    const MonsterFlagCondition *data = (const MonsterFlagCondition *)BehaviorData(address, sizeof(MonsterFlagCondition), 2);
+    if (!data)
+        abort();
+    return *data;
+}
+
+const MonsterGroupRange &MonsterGroupRange::FromLevel(uint32 address)
+{
+    const MonsterGroupRange *data = (const MonsterGroupRange *)BehaviorData(address, sizeof(MonsterGroupRange), 2);
+    if (!data)
+        abort();
+    return *data;
+}
+
+GuySettings *GuySettings::FromLevel(uint32 address)
+{
+    return address ? (GuySettings *)BehaviorData(address, sizeof(GuySettings), 2) : 0;
+}
+
+bool RideSpeeds::Load(sint16 count, uint32 limits, uint32 distances)
+{
+    if (count <= 0)
+        return false;
+    thresholds = (const sint16 *)BehaviorData(limits, count * 2, 2);
+    strides = (const uint16 *)BehaviorData(distances, count * 2, 2);
+    return thresholds && strides;
+}
+
+sint16 RideSpeeds::Index(sint16 speed) const
+{
+    // acceleration stops one unit below the last threshold
+    sint16 index = 0;
+    while (speed >= thresholds[index])
+    {
+        ++index;
+    }
+    return index;
+}
+
+bool MountProfile::Load(uint32 address, bool uses_anims)
+{
+    data = (const MountSettings *)BehaviorData(address, sizeof(MountSettings), 4);
+    if (!data || !speeds.Load(data->speed_count, data->thresholds, data->strides))
+        return false;
+    jumps = (const uint16 *)BehaviorData(data->jumps, data->speed_count * 2, 2);
+    anims = uses_anims ? BehaviorData(data->anims, 10, 1) : 0;
+    return jumps && (!uses_anims || anims) && data->jump_idx < data->speed_count;
+}
+
+bool SnowboardProfile::Load(uint32 address)
+{
+    data = (const SnowboardSettings *)BehaviorData(address, sizeof(SnowboardSettings), 4);
+    if (!data || !speeds.Load(data->speed_count, data->thresholds, data->strides))
+        return false;
+    jumps = (const uint16 *)BehaviorData(data->jumps, data->speed_count * 2, 2);
+    return jumps && data->jump_idx < data->speed_count;
+}
+
+const CannonSettings *CannonSettings::FromResource(uint32 address)
+{
+    return (const CannonSettings *)BehaviorData(address, sizeof(CannonSettings), 4);
+}
+
+bool TankProfile::Load(uint32 address)
+{
+    data = (const TankSettings *)BehaviorData(address, sizeof(TankSettings), 4);
+    if (!data || !speeds.Load(data->speed_count, data->thresholds, data->strides))
+        return false;
+    anims = BehaviorData(data->anims, 3, 1);
+    return anims != 0;
+}
+
+uint32 NamedResourceTable::Get(NamedResourceSlot slot) const
+{
+    if ((uint32)slot >= ResourceCount)
+        abort();
+    return values[slot];
+}
+
+void NamedResourceTable::Set(NamedResourceSlot slot, uint32 value)
+{
+    if ((uint32)slot >= ResourceCount)
+        abort();
+    values[slot] = value;
+}
+
+static const char *const named_res_names[] = {
+    "box_____", "sphere__", "shadow__", "shadow2_", "shadow3_", "hud_____", "flame___", "puffa___", "splata__", "dbg_cam_", "whack___", "fonts___", "gexeyes_", "pufstar_", "ptbug___", "coinfly_", "coinbon_", "coinpaw_", "sunglass", "waterfx_", "dbgfont_", "icecube_", "introfx_", "btimer__", "smokeb__", "starz___", "mapicon_", "spitpowr", "gxspit__", "spitpowr", "ammo____", "spitpowi", "gxspiti_", "spitpowf", "gxspitf_", "gatpoof_", "gathole_", "gexhead_", "fxgreen_", "remred__", "bossbar_",
+};
+
+typedef char NamedResourceNameCountCheck[sizeof(named_res_names) / sizeof(named_res_names[0]) == ResourceCount ? 1 : -1];
+
+TerrainNode &LevelResourceList::Node(uint32 address) const
+{
+    uint32 offset = address - file.address;
+    if (!file.data || (offset & 3) != 0 || offset > file.bytes || file.bytes - offset < sizeof(TerrainNode))
+        abort();
+    return *(TerrainNode *)(file.data + offset);
+}
+
+CollisionNormals LevelResourceList::Normals(uint32 address, uint32 count) const
+{
+    const LoadedArchiveFile &owner = AssetFile(address);
+    uint32 offset = address - owner.address;
+    if (!owner.data || (offset & 1) != 0 || offset > owner.bytes || count > (owner.bytes - offset) / sizeof(PackedCollisionNormal))
+        abort();
+    CollisionNormals result = {(const PackedCollisionNormal *)(owner.data + offset), count};
+    return result;
+}
+
+const LevelCollisionFace *LevelResourceList::TerrainFaces(const TerrainHeader &terrain, const TerrainNode &leaf) const
+{
+    if (!leaf.face_count)
+        return 0;
+    uint32 offset = terrain.faces - file.address;
+    if (!file.data || (offset & 3) != 0 || offset > file.bytes || terrain.face_count > (file.bytes - offset) / sizeof(LevelCollisionFace))
+        abort();
+    uint32 delta = leaf.first_child_or_faces - terrain.faces;
+    uint32 first_face_idx = delta / sizeof(LevelCollisionFace);
+    if (delta % sizeof(LevelCollisionFace) != 0 || first_face_idx > terrain.face_count || leaf.face_count > terrain.face_count - first_face_idx)
+        abort();
+    return (const LevelCollisionFace *)(file.data + offset) + first_face_idx;
+}
+
+TerrainVertex *LevelResourceList::TerrainVertices(const TerrainHeader &terrain) const
+{
+    uint32 offset = terrain.vertices - file.address;
+    if (!file.data || (offset & 3) != 0 || offset > file.bytes || terrain.vertex_count > (file.bytes - offset) / sizeof(TerrainVertex))
+        abort();
+    return (TerrainVertex *)(file.data + offset);
+}
+
+uint32 LevelResourceList::TerrainSequence(const TerrainHeader &terrain, uint32 index) const
+{
+    uint32 offset = terrain.sequences - file.address;
+    if (!file.data || (offset & 3) != 0 || offset > file.bytes || index >= terrain.sequence_count || terrain.sequence_count > (file.bytes - offset) / sizeof(uint32))
+        abort();
+    return ((const uint32 *)(file.data + offset))[index];
+}
+
+const VisibilityNode &LevelResourceList::Visibility(uint32 address) const
+{
+    uint32 offset = address - file.address;
+    if (!file.data || (offset & 3) != 0 || offset > file.bytes || file.bytes - offset < sizeof(VisibilityNode))
+        abort();
+    return *(const VisibilityNode *)(file.data + offset);
+}
+
+const VisibilityChildren &LevelResourceList::Children(uint32 node) const
+{
+    // branches store two child offsets in place of the leaf count and trailing data
+    uint32 offset = node - file.address;
+    if (!file.data || (offset & 3) != 0 || offset > file.bytes || file.bytes - offset < 0x14 + sizeof(VisibilityChildren))
+        abort();
+    return *(const VisibilityChildren *)(file.data + offset + 0x14);
+}
+
+const uint32 *LevelResourceList::VisibilityEntries(uint32 address, sint16 count) const
+{
+    if (count == 0)
+        return 0;
+    uint32 offset = address - file.address;
+    if (!file.data || count < 0 || (offset & 3) != 0 || offset > file.bytes || (uint32)count > (file.bytes - offset) / sizeof(uint32))
+        abort();
+    return (const uint32 *)(file.data + offset);
+}
+
+LevelLight *LevelResourceList::FindLight(uint32 address) const
+{
+    uint32 offset = address - file.address;
+    if (!file.data || (offset & 3) != 0 || offset > file.bytes || file.bytes - offset < sizeof(LevelLight))
+        return 0;
+    return (LevelLight *)(file.data + offset);
+}
+
+LevelLight &LevelResourceList::Light(uint32 address) const
+{
+    LevelLight *light = FindLight(address);
+    if (!light)
+        abort();
+    return *light;
+}
+
+const SpotlightParameters &LevelResourceList::Spotlight(const LevelLight &source) const
+{
+    uintptr offset = (uintptr)&source - (uintptr)file.data;
+    if (!file.data || (offset & 3) != 0 || offset > file.bytes || file.bytes - offset < sizeof(LevelLight) + sizeof(SpotlightParameters))
+        abort();
+    return *(const SpotlightParameters *)(file.data + offset + sizeof(LevelLight));
+}
+
+const TerrainHeader &LevelResourceList::Terrain(uint32 address) const
+{
+    uint32 offset = address - file.address;
+    if (!file.data || (offset & 3) != 0 || offset > file.bytes || file.bytes - offset < sizeof(TerrainHeader))
+        abort();
+    return *(const TerrainHeader *)(file.data + offset);
+}
+
+LevelHeader &LevelResourceList::Header() const
+{
+    if (!file.data || file.bytes < sizeof(LevelHeader))
+        abort();
+    return *(LevelHeader *)file.data;
+}
+
+const LevelSurfaceMaterial *LevelHeader::SurfaceMaterials() const
+{
+    const uint8 *data = BehaviorData(materials, 16 * sizeof(LevelSurfaceMaterial), 4);
+    if (!data)
+        abort();
+    return (const LevelSurfaceMaterial *)data;
+}
+
+const LevelSurfaceMaterial &LevelHeader::SurfaceMaterial(uint32 face_flags) const
+{
+    return SurfaceMaterials()[(face_flags >> 5) & 15];
+}
+
+const char *LevelResourceList::DiagnosticName(uint32 address) const
+{
+    uint32 offset = address - file.address;
+    if (!file.data || offset >= file.bytes || !memchr(file.data + offset, 0, file.bytes - offset))
+        abort();
+    return (const char *)file.data + offset;
+}
+
+const uint8 *LevelResourceList::Name(uint32 address) const
+{
+    uint32 offset = address - file.address;
+    if (file.data && file.bytes >= 8 && offset <= file.bytes - 8)
+        return file.data + offset;
+    const LoadedArchiveFile &player = player_lifecycle.asset.file;
+    offset = address - player.address;
+    if (!player.data || player.bytes < 8 || offset > player.bytes - 8)
+        abort();
+    return player.data + offset;
+}
+
+const MovementBounds *MovementBounds::FromCommand(uint32 payload)
+{
+    if (!payload)
+        return 0;
+    const uint8 *data = BehaviorData(payload, sizeof(MovementBounds), 2);
+    if (!data)
+        abort();
+    return (const MovementBounds *)data;
+}
+
+uint32 MovementBounds::ClampXY(sint16 (&position)[3]) const
+{
+    uint32 changed = 0;
+    for (uint32 axis = 0; axis < 2; ++axis)
+    {
+        sint16 &coord = position[axis];
+        if (coord < lower.component[axis])
+            coord = lower.component[axis];
+        else if (coord > upper.component[axis])
+            coord = upper.component[axis];
+        else
+            continue;
+        changed = 1;
+    }
+    return changed;
+}
+
+SceneGroup *LevelResourceList::SceneGroups(uint32 address, uint32 count) const
+{
+    if (count == 0)
+        return 0;
+    uint32 offset = address - file.address;
+    if (!file.data || (offset & 3) != 0 || offset > file.bytes || count > (file.bytes - offset) / sizeof(SceneGroup))
+        abort();
+    return (SceneGroup *)(file.data + offset);
+}
+
+const PlacementGroup &PlacementGroup::Checked(const PlacementGroup *grp)
+{
+    if (!grp)
+        abort();
+    return *grp;
+}
+
+PlacementList LevelResourceList::ReadPlacementList(uint32 address) const
+{
+    const uint32 *words = (const uint32 *)BehaviorData(address, sizeof(uint32), 4);
+    if (!words)
+        abort();
+    PlacementList grp;
+    grp.count = words[0];
+    uint32 available = file.bytes - (address - file.address) - sizeof(uint32);
+    if (grp.count > available / sizeof(uint32))
+        abort();
+    grp.members = words + 1;
+    return grp;
+}
+
+void LevelResourceList::LoadPlacements()
+{
+    platform_count = 0;
+    monster_model_count = 0;
+    monster_clip_count = 0;
+    cowboy_res = 0;
+    dual_shot_res = 0;
+    const LevelHeader &level = Header();
+    uint32 offset = level.placements - file.address;
+    if (level.placement_count > placement_capacity || (offset & 3) || offset > file.bytes || level.placement_count > (file.bytes - offset) / sizeof(PlacementRecord))
+        abort();
+
+    const PlacementRecord *records = (const PlacementRecord *)(file.data + offset);
+    for (uint32 i = 0; i < level.placement_count; ++i)
+    {
+        const PlacementRecord &rec = records[i];
+        LevelPlacement &entry = placements[i];
+        entry.resource = rec.resource;
+        entry.grp = 0;
+        memcpy(entry.rotation, rec.rotation, sizeof(entry.rotation));
+        entry.rot_aux = rec.rot_aux;
+        memcpy(entry.position, rec.position, sizeof(entry.position));
+        entry.flags = rec.flags;
+        entry.custom_data = rec.custom_data;
+        entry.paths = rec.paths;
+        entry.event_sequences = rec.event_sequences;
+        entry.item_count = rec.item_count;
+        entry.item_id = rec.item_id;
+        entry.restore_data = rec.restore_data;
+        entry.object = 0;
+        entry.settings_kind = LevelPlacement::Unloaded;
+        entry.hank.loaded = false;
+        entry.hank.health_loaded = false;
+        entry.file_reference = level.placements + i * (uint32)sizeof(PlacementRecord);
+    }
+
+    // resolve shared groups only after every placement has a stable address
+    uint32 srcs[grp_capacity];
+    uint32 grp_count = 0;
+    uint32 member_count = 0;
+    for (uint32 i = 0; i < level.placement_count; ++i)
+    {
+        uint32 source = records[i].grp;
+        if (!source)
+            continue;
+        uint32 index = 0;
+        while (index < grp_count && srcs[index] != source)
+        {
+            ++index;
+        }
+        if (index == grp_count)
+        {
+            const PlacementList list = ReadPlacementList(source);
+            if (grp_count == grp_capacity || list.count > member_capacity - member_count)
+                abort();
+            srcs[grp_count++] = source;
+            grps[index].count = list.count;
+            grps[index].members = members + member_count;
+            for (uint32 j = 0; j < list.count; ++j)
+            {
+                uint32 address = list.members[j];
+                members[member_count++] = address ? &Placement(address) : 0;
+            }
+        }
+        placements[i].grp = &grps[index];
+    }
+}
+
+LevelPlacement &LevelPlacement::Checked(LevelPlacement *entry)
+{
+    if (!entry)
+        abort();
+    return *entry;
+}
+
+LevelPlacement &LevelResourceList::Placement(uint32 address)
+{
+    const LevelHeader &level = Header();
+    uint32 offset = address - level.placements;
+    uint32 index = offset / sizeof(PlacementRecord);
+    if (offset % sizeof(PlacementRecord))
+        abort();
+    return PlacementAt(index);
+}
+
+LevelPlacement &LevelResourceList::PlacementAt(uint32 index)
+{
+    if (index >= placement_capacity || index >= Header().placement_count)
+        abort();
+    return placements[index];
+}
+
+uint32 ObjectSlot::AttachmentCount() const
+{
+    LevelPlacement *intro = state.render.placement;
+    const PlacementGroup *entries = intro ? intro->grp : 0;
+    return entries ? entries->count : 0;
+}
+
+ObjectSlot *ObjectSlot::FindAttachedObject(sint32 index) const
+{
+    LevelPlacement *intro = state.render.placement;
+    const PlacementGroup *entries = intro ? intro->grp : 0;
+    if (entries == 0)
+        return 0;
+    const PlacementGroup &grp = *entries;
+    sint32 count = (sint32)grp.count;
+    if (index < 0 || index >= count)
+        return 0;
+    LevelPlacement *entry = grp.members[index];
+    return entry ? entry->object : 0;
+}
+
+uint32 ObjectSlot::FindAttachmentIndex() const
+{
+    LevelPlacement *intro = state.render.placement;
+    const PlacementGroup *entries = intro ? intro->grp : 0;
+    if (entries == 0)
+        return 0;
+    const PlacementGroup &grp = *entries;
+    sint32 count = (sint32)grp.count;
+    uint32 result = 0xffffffff;
+    sint32 index = 0;
+    while (index < count)
+    {
+        LevelPlacement *entry = grp.members[index];
+        if (entry && entry->object == this)
+            result = (uint32)index;
+        ++index;
+    }
+    return result;
+}
+
+bool LevelResourceList::UsesFixedExtents(const LevelModel &model) const
+{
+    if (model.seg_count != 1)
+        return false;
+    // the original probes two words beyond the single segment
+    const LoadedArchiveFile &owner = AssetFile(model.segs);
+    uint32 offset = model.segs - owner.address;
+    if (!owner.data || (offset & 3) || offset > owner.bytes || owner.bytes - offset < 40)
+        abort();
+    const ModelSegment &seg = *(const ModelSegment *)(owner.data + offset);
+    const uint32 *following = (const uint32 *)(owner.data + offset + sizeof(ModelSegment));
+    return following[1] == 1 && following[3] == 0 && seg.col == 0;
+}
+
+void ModelSegment::CheckProjectionRange(uint32 vertex_count, uint32 &remaining) const
+{
+    if (first_vertex < 0 || last_vertex < first_vertex || (uint32)last_vertex >= vertex_count)
+        abort();
+    uint32 length = last_vertex - first_vertex + 1;
+    if (length > remaining)
+        abort();
+    remaining -= length;
+}
+
+ModelSegment &LevelResourceList::Segment(uint32 address) const
+{
+    const LoadedArchiveFile &owner = AssetFile(address);
+    uint32 offset = address - owner.address;
+    if (!owner.data || (offset & 3) != 0 || offset > owner.bytes || owner.bytes - offset < sizeof(ModelSegment))
+        abort();
+    return *(ModelSegment *)(owner.data + offset);
+}
+
+const SegmentCollision &LevelResourceList::Collision(uint32 address) const
+{
+    const LoadedArchiveFile &owner = AssetFile(address);
+    uint32 offset = address - owner.address;
+    if (!owner.data || (offset & 3) != 0 || offset > owner.bytes || owner.bytes - offset < sizeof(SegmentCollision))
+        abort();
+    return *(const SegmentCollision *)(owner.data + offset);
+}
+
+const LevelCollisionFace &LevelResourceList::CollisionFace(uint32 address) const
+{
+    const LoadedArchiveFile &owner = AssetFile(address);
+    uint32 offset = address - owner.address;
+    if (!owner.data || (offset & 3) != 0 || offset > owner.bytes || owner.bytes - offset < sizeof(LevelCollisionFace))
+        abort();
+    return *(const LevelCollisionFace *)(owner.data + offset);
+}
+
+CollisionSphere *LevelResourceList::CollisionSpheres(const CollisionArray &array) const
+{
+    const LoadedArchiveFile &owner = AssetFile(array.records);
+    uint32 offset = array.records - owner.address;
+    if (!owner.data || !array.count || (offset & 3) != 0 || offset > owner.bytes || array.count > (owner.bytes - offset) / sizeof(CollisionSphere))
+        abort();
+    return (CollisionSphere *)(owner.data + offset);
+}
+
+CollisionBox *LevelResourceList::CollisionBoxes(uint32 address, uint32 count) const
+{
+    uint32 offset = address - file.address;
+    if (!file.data || (offset & 3) != 0 || offset > file.bytes || count > (file.bytes - offset) / sizeof(CollisionBox))
+        abort();
+    return (CollisionBox *)(file.data + offset);
+}
+
+const CollisionSphere &LevelResourceList::ContactSphere(uint32 address) const
+{
+    const CollisionArray sphere = {1, address};
+    return *CollisionSpheres(sphere);
+}
+
+const uint32 *LevelResourceList::ModelTable(const LevelResource &resource, uint32 count) const
+{
+    const PlayerAsset &asset = player_lifecycle.asset;
+    if (&resource == &asset.resource.desc.resource)
+    {
+        if (count > 2)
+            abort();
+        return asset.resource.models;
+    }
+    if (&resource == &asset.costume_snapshot.desc.resource)
+    {
+        if (count > 16)
+            abort();
+        return asset.costume_snapshot.models;
+    }
+    const LoadedArchiveFile &owner = AssetFile(resource.models);
+    uint32 offset = resource.models - owner.address;
+    if (!owner.data || (offset & 3) != 0 || offset > owner.bytes || count > (owner.bytes - offset) / sizeof(uint32))
+        abort();
+    return (const uint32 *)(owner.data + offset);
+}
+
+ModelTextureFrame *LevelResourceList::FindModelTexture(uint32 address) const
+{
+    // a player face can reference an eye material from the level
+    const LoadedArchiveFile &owner = AssetFile(address);
+    uint32 offset = address - owner.address;
+    if (!owner.data || (offset & 3) != 0 || offset > owner.bytes || owner.bytes - offset < sizeof(ModelTextureFrame))
+        return 0;
+    return (ModelTextureFrame *)(owner.data + offset);
+}
+
+ModelTextureFrame &LevelResourceList::ModelTexture(uint32 address) const
+{
+    ModelTextureFrame *texture = FindModelTexture(address);
+    if (!texture)
+        abort();
+    return *texture;
+}
+
+const ModelTextureFrame &LevelResourceList::AnimationFrame(const ModelTextureFrame &base, uint32 index) const
+{
+    const LoadedArchiveFile &player = player_lifecycle.asset.file;
+    const LoadedArchiveFile &owner = (uintptr)&base - (uintptr)player.data < player.bytes ? player : file;
+    uintptr offset = (uintptr)&base - (uintptr)owner.data;
+    if (!owner.data || offset >= owner.bytes || owner.bytes - offset < sizeof(base))
+        abort();
+    // keep the wrapped frame displacement in the relocated file format
+    uint32 material = owner.address + (uint32)offset;
+    return ModelTexture(material + 0x10 + (index << 4));
+}
+
+const uint32 *LevelResourceList::VertexColors(const LevelModel &model) const
+{
+    const LoadedArchiveFile &owner = AssetFile(model.vertex_colors);
+    uint32 offset = model.vertex_colors - owner.address;
+    if (!owner.data || (offset & 3) != 0 || offset > owner.bytes || model.vertex_count > (owner.bytes - offset) / sizeof(uint32))
+        abort();
+    return (const uint32 *)(owner.data + offset);
+}
+
+ModelFace *LevelResourceList::Faces(uint32 address, uint32 count) const
+{
+    if (count == 0)
+        return 0;
+    const LoadedArchiveFile &owner = AssetFile(address);
+    uint32 offset = address - owner.address;
+    if (!owner.data || (offset & 3) != 0 || offset > owner.bytes || count > (owner.bytes - offset) / sizeof(ModelFace))
+        abort();
+    return (ModelFace *)(owner.data + offset);
+}
+
+ModelVertex *LevelResourceList::Vertices(uint32 address, uint32 count) const
+{
+    if (!count)
+        return 0;
+    const LoadedArchiveFile &owner = AssetFile(address);
+    uint32 offset = address - owner.address;
+    if (!owner.data || (offset & 3) != 0 || offset > owner.bytes || count > (owner.bytes - offset) / sizeof(ModelVertex))
+        abort();
+    return (ModelVertex *)(owner.data + offset);
+}
+
+LevelModel &LevelResourceList::Model(uint32 address) const
+{
+    const LoadedArchiveFile &owner = AssetFile(address);
+    uint32 offset = address - owner.address;
+    if (!owner.data || (offset & 3) || offset > owner.bytes || owner.bytes - offset < sizeof(LevelModel))
+        abort();
+    return *(LevelModel *)(owner.data + offset);
+}
+
+const LoadedArchiveFile &LevelResourceList::AssetFile(uint32 reference) const
+{
+    // costume patches can link the two archives, each reader validates its own span
+    const LoadedArchiveFile &player = player_lifecycle.asset.file;
+    return reference - player.address < player.bytes ? player : file;
+}
+
+LevelModelResource &LevelResourceList::ModelResource(uint32 address) const
+{
+    LevelModelResource *desc = player_lifecycle.asset.FindDescriptor(address);
+    if (desc)
+        return *desc;
+    const LoadedArchiveFile &owner = AssetFile(address);
+    uint32 offset = address - owner.address;
+    if (!owner.data || (offset & 3) || offset > owner.bytes || owner.bytes - offset < sizeof(LevelModelResource))
+        abort();
+    return *(LevelModelResource *)(owner.data + offset);
+}
+
+LevelResource *LevelResourceList::Resource(uint32 address) const
+{
+    LevelModelResource *desc = player_lifecycle.asset.FindDescriptor(address);
+    if (desc)
+        return &desc->resource;
+    const LoadedArchiveFile &owner = AssetFile(address);
+    uint32 offset = address - owner.address;
+    if (!owner.data || (offset & 3) || offset > owner.bytes || owner.bytes - offset < sizeof(LevelResource))
+        abort();
+    return (LevelResource *)(owner.data + offset);
+}
+
+void NamedResourceTable::Populate()
+{
+    for (uint32 index = 0; index < ResourceCount; ++index)
+    {
+        uint32 resource = level_res.FindByName((const uint8 *)named_res_names[index]);
+        values[index] = resource;
+    }
+    uint32 icon = Get(ResourceMapicon);
     if (icon == 0)
     {
-        icon = G3FindLevelResourceByNativeName((const uint8 *)"mapiconb");
-        Set(G3ResourceMapicon, icon);
+        icon = level_res.FindByName((const uint8 *)"mapiconb");
+        Set(ResourceMapicon, icon);
         if (icon == 0)
         {
-            icon = G3FindLevelResourceByNativeName((const uint8 *)"mapiconc");
-            Set(G3ResourceMapicon, icon);
+            icon = level_res.FindByName((const uint8 *)"mapiconc");
+            Set(ResourceMapicon, icon);
             if (icon == 0)
             {
-                icon = G3FindLevelResourceByNativeName((const uint8 *)"mapicond");
-                Set(G3ResourceMapicon, icon);
+                icon = level_res.FindByName((const uint8 *)"mapicond");
+                Set(ResourceMapicon, icon);
             }
         }
     }
 }
 
-uint32 G3LevelResourceList::InitializeLinks(const G3LevelHeader &level, uint32 guest_stack) const
+bool LevelResourceCursor::Next(uint32 sentinel, uint32 &address)
+{
+    if (!file.data || (offset & 3) || offset > file.bytes || file.bytes - offset < sizeof(uint32))
+        abort();
+    address = *(const uint32 *)(file.data + offset);
+    offset += sizeof(uint32);
+    // zero entries are holes, only the table's own address ends the list
+    return address != sentinel;
+}
+
+uint32 LevelResourceList::FindEntry(const uint8 *name, uint32 encoded_name) const
+{
+    uint32 table = game_progress.level_bindings.Level().resources;
+    LevelResourceCursor cursor(file, table);
+    for (;;)
+    {
+        uint32 address;
+        if (!cursor.Next(table, address))
+            return 0;
+        if (address == 0)
+            continue;
+        const uint8 *candidate = Name(Resource(address)->name);
+        if (name == 0)
+            name = Name(encoded_name);
+        if (memcmp(name, candidate, 8) == 0)
+            return address;
+    }
+}
+
+uint32 LevelResourceList::FindByCommandName(uint32 name) const
+{
+    return FindEntry(0, name);
+}
+
+uint32 LevelResourceList::FindByOptionalName(uint32 name) const
+{
+    if (name == 0)
+        return 0;
+    return FindByName(Name(name));
+}
+
+ObjectSlot *NamedResourceTable::Spawn(ObjectSlot *event_slot, NamedResourceSlot slot, uint32 guest_stack) const
+{
+    FUNCTION_MARKER(0x8002A6F4, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x18;
+    uint32 resource = Get(slot);
+    if (resource != 0)
+        return ObjectPool::SpawnResourceObject(event_slot, resource, frame);
+    return 0;
+}
+
+void NamedResourceTable::Clear()
+{
+    FUNCTION_MARKER(0x8003ac34, "SLUS_008.06");
+    for (uint32 index = 0; index < ResourceCount; ++index)
+    {
+        values[index] = 0;
+    }
+}
+
+struct PropertyCommandEntry
+{
+    uint8 name[9];
+    uint32 command_words;
+};
+
+static const PropertyCommandEntry property_commands[19] = {
+    {"xtrainfo", 2},
+    {"whendie_", 3},
+    {"noledge_", 2},
+    {"noterain", 2},
+    {"ranges__", 7},
+    {"velocity", 3},
+    {"wait4tl_", 2},
+    {"aniwandr", 3},
+    {"typename", 4},
+    {"antgofrm", 3},
+    {"time____", 3},
+    {"radius__", 3},
+    {"boxrange", 5},
+    {"maxchild", 3},
+    {"sigkeys_", 3},
+    {"numcoll_", 3},
+    {"unbrkble", 2},
+    {"accl____", 3},
+    {"________", 0},
+};
+
+uint32 LevelPropertyKey::SkipCommand(uint32 &cursor)
+{
+    FUNCTION_MARKER(0x80085b84, "SLUS_008.06");
+    const LevelPropertyKey &key = ScriptCommand<LevelPropertyKey>(cursor);
+    if (key.prefix == PropertyCommandPrefix)
+    {
+        cursor += 8;
+        return 1;
+    }
+    if (key.prefix == PropertyValuePrefix || key.prefix == PropertyPointerPrefix || key.prefix == PropertyValuesPrefix)
+    {
+        cursor += 12;
+        return 1;
+    }
+    for (uint32 index = 0; property_commands[index].command_words != 0; ++index)
+    {
+        const PropertyCommandEntry &entry = property_commands[index];
+        if (key.Matches(entry.name))
+        {
+            cursor += entry.command_words << 2;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+bool GameProgress::FindPropertyValue(uint32 commands, const uint8 *name, uint32 *value, const uint8 **res_name)
+{
+    FUNCTION_MARKER(0x80085ab0, "SLUS_008.06");
+    this->property_lookup_exhausted = 0;
+    if (commands == 0)
+        return false;
+    for (;;)
+    {
+        const LevelPropertyKey &key = ScriptCommand<LevelPropertyKey>(commands);
+        if (key.IsEnd())
+            return false;
+        if (key.Matches(name))
+        {
+            // flag properties have no payload
+            if (value)
+                *value = ScriptCommand<LevelValueProperty>(commands).value;
+            if (res_name)
+                *res_name = level_res.Name(commands + (uint32)sizeof(LevelPropertyKey));
+            return true;
+        }
+        if (!LevelPropertyKey::SkipCommand(commands))
+        {
+            this->property_lookup_exhausted = 1;
+            return false;
+        }
+    }
+}
+
+void LevelPlacement::ProtectFromRemoval()
+{
+    flags |= 0x2000;
+    if (object)
+        object->state.render.flags |= 0x400;
+}
+
+void LevelPlacement::AllowRemoval()
+{
+    ObjectSlot *child = object;
+    flags &= 0xffffdfff;
+    if (child)
+        child->state.render.flags &= 0xfffffbff;
+}
+
+void LevelPlacement::Disable(uint32 guest_stack)
+{
+    FUNCTION_MARKER(0x800151D4, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x18;
+    uint32 previous = flags;
+    flags = previous | 0x80;
+    ObjectSlot *recipient = object;
+    if (recipient == 0 || (previous & 0x80) != 0)
+        return;
+    ObjectEventHandler target = recipient->state.render.event_handler;
+    if (!target.Empty())
+    {
+        target.Invoke(recipient, &game_progress, 22, 0, frame);
+    }
+}
+
+void LevelPlacement::Enable(uint32 guest_stack)
+{
+    FUNCTION_MARKER(0x80015238, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x18;
+    uint32 previous = flags;
+    ObjectSlot *recipient = object;
+    flags = previous & 0xffffff7f;
+    if (recipient == 0 || (previous & 0x80) == 0)
+        return;
+    ObjectEventHandler target = recipient->state.render.event_handler;
+    if (!target.Empty())
+    {
+        target.Invoke(recipient, &game_progress, 23, 0, frame);
+    }
+}
+
+ObjectSlot *LevelPlacement::Spawn(uint32 guest_stack)
+{
+    FUNCTION_MARKER(0x80029938, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x40;
+    uint32 cur_flags = this->flags;
+    uint32 original_res = this->resource;
+    if ((cur_flags & 0x18) != 0)
+        return this->object;
+    if (original_res == 0)
+        return 0;
+    ObjectSlot *slot = ObjectPool::ForLevel().Acquire();
+    if (!slot)
+        return 0;
+    slot->Initialize(original_res);
+    uint32 anims = level_res.Resource(original_res)->anims;
+    if (anims != 0 && slot->AllocateAnimation() == 0)
+    {
+        ObjectPool::ForLevel().Release(*slot);
+        return 0;
+    }
+    cur_flags = this->flags;
+    this->object = slot;
+    this->flags = cur_flags | 8;
+    ObjectRenderState &actor = slot->state.render;
+    actor.placement = this;
+    actor.custom_data = this->custom_data;
+    actor.Place(*this);
+    actor.InitializeExtents();
+    uint32 desc = actor.resource;
+    cur_flags = level_res.Resource(desc)->flags;
+    if ((cur_flags & 0x100) != 0)
+        slot->CreateObjectShadow(frame);
+    actor.SetUnitScale();
+    cur_flags = this->flags;
+    if ((cur_flags & 0x200) != 0)
+    {
+        actor.flags |= 0x20000000;
+    }
+    cur_flags = this->flags;
+    if ((cur_flags & 0x2000) != 0)
+    {
+        actor.flags |= 0x400;
+    }
+    desc = this->resource;
+    cur_flags = level_res.Resource(desc)->flags;
+    if ((cur_flags & 0x80) != 0)
+    {
+        actor.event_flags |= 8;
+    }
+    desc = this->resource;
+    cur_flags = level_res.Resource(desc)->flags;
+    if ((cur_flags & 0x800) != 0)
+    {
+        actor.flags |= 0x800;
+    }
+    if (slot->FindPaths(0) == 0)
+    {
+        cur_flags = actor.flags;
+        actor.flags = (cur_flags & 0xfdffffff) | 0x100000;
+    }
+    uint32 component = this->rot_aux;
+    actor.light_idx = (sint16)(component);
+    ObjectPool::ForLevel().InsertInCategory(*slot);
+    actor.event_handler = level_res.Resource(original_res)->Handler();
+    desc = this->resource;
+    cur_flags = level_res.Resource(desc)->flags;
+    if ((cur_flags & 0x1000) != 0)
+    {
+        const TerrainHeader &terrain = level_res.Terrain(game_progress.level_bindings.Level().root);
+        static const uint16 axis_extent[3][3] = {
+            {0,     0,     0xff00},
+            {0,     0x100, 0     },
+            {0x100, 0,     0     },
+        };
+        uint16 lower[4];
+        uint16 upper[4];
+        uint16 upper_original[3];
+        uint32 axis = 0;
+        do
+        {
+            for (uint32 component_idx = 0; component_idx < 3; ++component_idx)
+            {
+                uint32 axis_pos = (uint16)actor.pose.pos.component[component_idx];
+                uint32 radius = axis_extent[axis][component_idx];
+                lower[component_idx] = (uint16)(axis_pos - radius);
+            }
+            for (uint32 component_idx = 0; component_idx < 3; ++component_idx)
+            {
+                uint32 axis_pos = (uint16)actor.pose.pos.component[component_idx];
+                uint32 radius = axis_extent[axis][component_idx];
+                upper[component_idx] = (uint16)(axis_pos + radius);
+            }
+            for (uint32 component_idx = 0; component_idx < 3; ++component_idx)
+            {
+                upper_original[component_idx] = upper[component_idx];
+            }
+            col_state.TraceObjectTerrain(terrain, upper, lower, slot, frame);
+            if (actor.surface.Present())
+                break;
+            col_state.TraceObjectTerrain(terrain, lower, upper_original, slot, frame);
+            if (actor.surface.Present())
+                break;
+            axis += 1;
+        } while (axis < 3);
+    }
+    slot->DispatchInitialization(frame);
+    cur_flags = level_res.Resource(original_res)->event_flags;
+    if ((cur_flags & 0x20000000) != 0)
+        slot->RunEventScript(0x20000000, frame);
+    return slot;
+}
+
+ObjectSlot *LevelPlacement::SpawnGroup(uint32 guest_stack)
+{
+    FUNCTION_MARKER(0x8002A930, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x20;
+    const PlacementGroup *list = this->grp;
+    if (list == 0)
+        return this->Spawn(frame);
+    ObjectSlot *result = 0;
+    uint32 remaining = list->count;
+    uint32 index = 0;
+    while (remaining != 0)
+    {
+        const PlacementGroup &members_grp = *list;
+        if ((uint32)index >= members_grp.count)
+            abort();
+        LevelPlacement *entry = members_grp.members[index];
+        ++index;
+        if (entry != 0)
+            result = entry->Spawn(frame);
+        remaining -= 1;
+    }
+    return result;
+}
+
+uint32 LevelPlacement::SpawnIfNearby(uint32 guest_stack)
+{
+    FUNCTION_MARKER(0x8002AA0C, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x30;
+    uint32 desc = resource;
+    uint32 squared[3];
+    for (uint32 axis = 0; axis < 3; ++axis)
+    {
+        uint32 origin = (uint16)game_progress.camera_aim.position.component[axis];
+        uint32 delta = (uint32)(sint16)(position[axis] - origin);
+        squared[axis] = delta * delta;
+    }
+    uint32 result = squared[0] + squared[1];
+    uint32 distance = result + squared[2];
+    if (desc != 0)
+    {
+        uint32 radius = (uint32)level_res.Resource(desc)->activation_radius;
+        uint32 limit = radius * radius;
+        result = (sint32)distance < (sint32)limit ? 1 : 0;
+        if (result != 0)
+            return PackedObjectIdentity::From(this->SpawnGroup(frame)).identity;
+    }
+    return result;
+}
+
+uint32 LevelResourceList::StartPlacements(uint32 guest_stack)
+{
+    FUNCTION_MARKER(0x8002ab10, "SLUS_008.06");
+    uint32 flags = game_progress.main_flags;
+    uint32 frame = guest_stack - 0x20;
+    if ((flags & 0x10) != 0)
+        return flags & 0x10;
+    uint32 count = Header().placement_count;
+    for (uint32 i = 0; i < count; ++i)
+    {
+        LevelPlacement &entry = PlacementAt(i);
+        uint32 desc = entry.resource;
+        if (desc != 0)
+        {
+            ObjectEventHandler target = Resource(desc)->Handler();
+            if (!target.Empty())
+            {
+                target.Invoke(0, &game_progress, 12, entry, frame);
+            }
+        }
+    }
+    return 0;
+}
+
+uint32 LevelResourceList::ResetPlacements(uint32 guest_stack)
+{
+    FUNCTION_MARKER(0x8002abb8, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x20;
+    uint32 count = Header().placement_count;
+    for (uint32 i = 0; i < count; ++i)
+    {
+        LevelPlacement &entry = PlacementAt(i);
+        uint32 desc = entry.resource;
+        if (desc != 0)
+        {
+            ObjectEventHandler target = Resource(desc)->Handler();
+            if (!target.Empty())
+            {
+                target.Invoke(0, &game_progress, 5, entry, frame);
+            }
+        }
+    }
+    return 0;
+}
+
+uint32 LevelResourceList::FindByName(const uint8 *name) const
+{
+    FUNCTION_MARKER(0x8003aa48, "SLUS_008.06");
+    return name != 0 ? FindEntry(name, 0) : 0;
+}
+
+uint32 LevelResourceList::InitializeLinks(const LevelHeader &level, uint32 guest_stack) const
 {
     FUNCTION_MARKER(0x8003aadc, "SLUS_008.06");
     uint32 frame = guest_stack - 0x20;
-    uint32 cursor = level.resources - file.address;
+    LevelResourceCursor cursor(file, level.resources);
     uint32 idx = 0;
     uint32 offset = level.name - file.address;
     while (offset < file.bytes && file.data[offset] != 0x5f)
@@ -187,726 +2126,214 @@ uint32 G3LevelResourceList::InitializeLinks(const G3LevelHeader &level, uint32 g
     }
     if (offset >= file.bytes)
         abort();
-    named_resources.Populate();
+    named_res.Populate();
     for (;;)
     {
-        if ((cursor & 3) != 0 || file.bytes < 4 || cursor > file.bytes - 4)
-            abort();
-        uint32 address = *(const uint32 *)(file.data + cursor);
+        uint32 address;
         uint32 sentinel = level.resources;
-        if (address == sentinel)
+        if (!cursor.Next(sentinel, address))
             return sentinel;
         if (address != 0)
         {
-            G3LevelResource *resource = Resource(address);
-            LevelCodeBinding binding;
-            uint32 target = G3FindLevelBehaviorByName(Name(resource->behavior_name), &binding);
-            resource->handler = target;
-            if (target != 0)
+            LevelResource *resource = Resource(address);
+            ObjectEventHandler target = level_code_registry.FindBehavior(Name(resource->behavior_name));
+            level_code_registry.BindResource(*resource, target);
+            if (!target.Empty())
             {
-                uint32 game = game_progress.game_root_address;
-                if (binding.native_event != 0 || binding.native_module_event != 0)
-                    binding.Invoke(0, game, 15, address, frame);
-                else
-                    G3DispatchStateEvent(target, 0, game, 15, address, frame);
+                target.Invoke(0, &game_progress, 15, address, frame);
             }
         }
-        cursor += 4;
     }
 }
 
-uint32 G3LevelResourceList::MarkActive(const G3LevelHeader &level) const
+uint32 LevelResourceList::MarkActive(const LevelHeader &level) const
 {
     FUNCTION_MARKER(0x8003ac68, "SLUS_008.06");
-    uint32 cursor = level.resources - file.address;
+    LevelResourceCursor cursor(file, level.resources);
     for (;;)
     {
-        if ((cursor & 3) != 0 || file.bytes < 4 || cursor > file.bytes - 4)
-            abort();
-        uint32 address = *(const uint32 *)(file.data + cursor);
-        if (address == level.resources)
+        uint32 address;
+        if (!cursor.Next(level.resources, address))
             return address;
         if (address != 0)
         {
-            G3LevelResource *resource = Resource(address);
+            LevelResource *resource = Resource(address);
             if ((resource->flags & 0x40000000) != 0)
                 resource->flags |= 2;
         }
-        cursor += 4;
     }
 }
 
-bool G3LevelResourceList::ReadEntry(uint32 cursor, uint32 sentinel, uint32 &address) const
+uint32 LevelResourceList::LinkLevelResources(const LevelHeader &level, uint32 guest_stack) const
 {
-    uint32 offset = cursor - file.address;
-    address = file.bytes >= 4 && offset <= file.bytes - 4 && (offset & 3) == 0
-        ? *(const uint32 *)(file.data + offset) : r_u32(cursor);
-    return address != sentinel;
-}
-
-uint32 G3LevelResourceList::Find(uint32 game, const uint8 *name, uint32 encoded_name) const
-{
-    uint32 table = Header(r_u32(game + 0x48)).resources;
-    for (uint32 cursor = table;; cursor += 4)
-    {
-        uint32 address;
-        if (!ReadEntry(cursor, table, address))
-            return 0;
-        if (address == 0)
-            continue;
-        const uint8 *candidate = Name(Resource(address)->name);
-        if (name == 0)
-            name = Name(encoded_name);
-        if (ReadLe32(name) == ReadLe32(candidate) && ReadLe32(name + 4) == ReadLe32(candidate + 4))
-            return address;
-    }
-}
-
-uint32 G3FindLevelResourceByNativeName(const uint8 *name)
-{
-    FUNCTION_MARKER(0x8003aa48, "SLUS_008.06");
-    return name != 0 ? level_resources.Find(game_progress.game_root_address, name, 0) : 0;
-}
-
-uint32 G3FindGameResource(uint32 name, uint32 game)
-{
-    return level_resources.Find(game, 0, name);
-}
-
-uint32 G3FindLevelResourceByName(uint32 name)
-{
-    if (name == 0)
-        return 0;
-    return G3FindLevelResourceByNativeName(level_resources.Name(name));
-}
-
-uint32 G3FindLevelBehaviorByName(const uint8 *name, LevelCodeBinding *native_binding)
-{
-    FUNCTION_MARKER(0x80039b78, "SLUS_008.06");
-    if (native_binding != 0)
-    {
-        native_binding->native_event = 0;
-        native_binding->native_module_event = 0;
-    }
-    uint32 game = game_progress.game_root_address;
-    uint32 level = r_u32(game + 0x48);
-    uint32 record = level_resources.Header(level).behaviors;
-    while (record != 0)
-    {
-        const LevelBehaviorRecord &behavior = level_code_registry.Behavior(record);
-        uint32 target = behavior.target;
-        if (target == 0)
-            return 0;
-        uint32 first = ReadLe32(behavior.name);
-        uint32 second = ReadLe32(name);
-        if (first == second)
-        {
-            first = ReadLe32(behavior.name + 4);
-            second = ReadLe32(name + 4);
-            if (first == second)
-            {
-                if (native_binding != 0)
-                {
-                    uint32 block_offset;
-                    const LevelCodeBinding *found = level_code_registry.Find(target, &block_offset);
-                    if (found != 0 && block_offset == 0)
-                        *native_binding = *found;
-                }
-                return target;
-            }
-        }
-        record = behavior.link;
-    }
-    return 0;
-}
-
-uint32 G3CreateObjectFromResourceIndex(uint32 object, uint32 index, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x8002A6F4, "SLUS_008.06");
+    FUNCTION_MARKER(0x8003acc8, "SLUS_008.06");
     uint32 frame = guest_stack - 0x18;
-    uint32 resource = named_resources.Get(index);
-    if ((sint32)index < G3ResourceCount && resource != 0)
-        return G3SpawnResourceObject(object, resource, frame);
-    return 0;
+    named_res.Clear();
+    this->InitializeLinks(level, frame);
+    return this->MarkActive(level);
 }
 
-
-struct G3PropertyCommandEntry
+PlatformMotion &LevelResourceList::Platform(uint32 payload)
 {
-    uint32 name_first;
-    uint32 name_second;
-    uint32 words;
-};
-static const G3PropertyCommandEntry g3_property_commands[19] = {
-    {0x61727478, 0x6f666e69, 2},
-    {0x6e656877, 0x5f656964, 3},
-    {0x656c6f6e, 0x5f656764, 2},
-    {0x65746f6e, 0x6e696172, 2},
-    {0x676e6172, 0x5f5f7365, 7},
-    {0x6f6c6576, 0x79746963, 3},
-    {0x74696177, 0x5f6c7434, 2},
-    {0x77696e61, 0x72646e61, 3},
-    {0x65707974, 0x656d616e, 4},
-    {0x67746e61, 0x6d72666f, 3},
-    {0x656d6974, 0x5f5f5f5f, 3},
-    {0x69646172, 0x5f5f7375, 3},
-    {0x72786f62, 0x65676e61, 5},
-    {0x6378616d, 0x646c6968, 3},
-    {0x6b676973, 0x5f737965, 3},
-    {0x636d756e, 0x5f6c6c6f, 3},
-    {0x72626e75, 0x656c626b, 2},
-    {0x6c636361, 0x5f5f5f5f, 3},
-    {0x5f5f5f5f, 0x5f5f5f5f, 0},
-};
-
-
-uint32 G3SkipPropertyCommand(uint32 &cursor)
-{
-    FUNCTION_MARKER(0x80085b84, "SLUS_008.06");
-    uint32 first_length = g3_property_commands[0].words;
-    uint32 command = cursor;
-    uint32 index = 0;
-    if (first_length != 0)
+    for (uint32 i = 0; i < platform_count; ++i)
     {
-        uint32 three_first = G3PropertyValuePrefix;
-        uint32 two = G3PropertyCommandPrefix;
-        uint32 three_second = G3PropertyPointerPrefix;
-        uint32 three_third = G3PropertyValuesPrefix;
-        while (true)
+        if (platforms[i].command_payload == payload)
+            return platforms[i];
+    }
+    const PlatformMotionRecord *rec = (const PlatformMotionRecord *)BehaviorData(payload, sizeof(PlatformMotionRecord), 4);
+    if (!rec || platform_count >= platform_capacity)
+        abort();
+    PlatformMotion &motion = platforms[platform_count++];
+    motion = PlatformMotion();
+    motion.command_payload = payload;
+    motion.tilt_limit = rec->tilt_limit;
+    motion.speed_limit = rec->speed_limit;
+    motion.mag = rec->mag;
+    return motion;
+}
+
+PlatformMotion &PlatformMotion::Checked(PlatformMotion *motion)
+{
+    if (!motion)
+        abort();
+    return *motion;
+}
+
+const BarrelProfile &BarrelProfile::FromLevel(uint32 address)
+{
+    const BarrelProfile *value = (const BarrelProfile *)BehaviorData(address, sizeof(BarrelProfile), 4);
+    if (!value)
+        abort();
+    return *value;
+}
+
+const BarrelPlacement &BarrelPlacement::FromLevel(uint32 address)
+{
+    const BarrelPlacement *value = (const BarrelPlacement *)BehaviorData(address, sizeof(BarrelPlacement), 2);
+    if (!value)
+        abort();
+    return *value;
+}
+
+const BarrelBounds &BarrelBounds::FromLevel(uint32 address)
+{
+    const BarrelBounds *value = (const BarrelBounds *)BehaviorData(address + 4, sizeof(BarrelBounds), 2);
+    if (!value)
+        abort();
+    return *value;
+}
+
+static uint8 *PlacementPositionStorage(uint32 address)
+{
+    uint8 *position = BehaviorData(address, 6, 1);
+    if (!position)
+        abort();
+    return position;
+}
+
+void LevelPlacement::SavePosition() const
+{
+    if (restore_data)
+        memmove(PlacementPositionStorage(restore_data), position, sizeof(position));
+}
+
+void LevelPlacement::RestorePositions(const char *behavior)
+{
+    const LevelHeader &level = game_progress.level_bindings.Level();
+    uint32 count = level.placement_count;
+    for (uint32 index = 0; index < count; ++index)
+    {
+        LevelPlacement &entry = level_res.PlacementAt(index);
+        if (entry.resource && entry.restore_data)
         {
-            const G3PropertyCommandEntry &entry = g3_property_commands[index];
-            uint32 word = r_u32(command);
-            uint32 expected = entry.name_first;
-            if (word == expected)
-            {
-                uint32 tail = r_u32(command + 4);
-                uint32 expected_tail = entry.name_second;
-                if (tail == expected_tail)
-                {
-                    uint32 length = entry.words;
-                    command += length << 2;
-                    break;
-                }
-            }
-            word = r_u32(command);
-            if (word == three_first)
-            {
-                command += 12;
-                break;
-            }
-            if (word == two)
-            {
-                command += 8;
-                break;
-            }
-            if (word == three_second || word == three_third)
-            {
-                command += 12;
-                break;
-            }
-            uint32 next = index + 1;
-            uint32 length = g3_property_commands[next].words;
-            index = next;
-            if (length == 0)
-                break;
+            const LevelResource &resource = *level_res.Resource(entry.resource);
+            if (memcmp(level_res.Name(resource.behavior_name), behavior, 8) == 0)
+                memmove(entry.position, PlacementPositionStorage(entry.restore_data), sizeof(entry.position));
         }
     }
-    cursor = command;
-    return g3_property_commands[index].words != 0;
 }
 
-
-uint32 G3FindPropertyValue(uint32 commands, const uint8 *name)
-{
-    FUNCTION_MARKER(0x80085ab0, "SLUS_008.06");
-    game_progress.property_lookup_exhausted = 0;
-    if (commands == 0)
-        return 0;
-    uint32 word = r_u32(commands);
-    uint32 terminator = G3PropertyEndFirst;
-    while (true)
-    {
-        if (word == terminator)
-        {
-            uint32 tail = r_u32(commands + 4);
-            uint32 end_tail = G3PropertyEndSecond;
-            if (tail == end_tail)
-                return 0;
-        }
-        uint32 expected = ReadLe32(name);
-        uint32 actual = r_u32(commands);
-        if (actual == expected)
-        {
-            uint32 actual_tail = r_u32(commands + 4);
-            uint32 expected_tail = ReadLe32(name + 4);
-            if (actual_tail == expected_tail)
-                return commands + 8;
-        }
-        uint32 skipped = G3SkipPropertyCommand(commands);
-        if (skipped == 0)
-        {
-            game_progress.property_lookup_exhausted = 1;
-            return 0;
-        }
-        terminator = G3PropertyEndFirst;
-        word = r_u32(commands);
-    }
-}
-
-uint32 G3SpawnPlacement(uint32 placement, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x80029938, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x40;
-    G3LevelPlacement &entry = level_resources.Placement(placement);
-    uint32 flags = entry.flags;
-    uint32 original_resource = entry.resource;
-    if ((flags & 0x18) != 0)
-        return entry.object;
-    if (original_resource == 0)
-        return 0;
-    uint32 game = game_progress.game_root_address;
-    uint32 pool = game == G3LevelBindings::root ? game_progress.level_bindings.object_pool_state : r_u32(game + 0x5c);
-    uint32 object = object_pool.Acquire(pool);
-    if (object == 0)
-        return 0;
-    G3InitializePoolObject(object, original_resource, frame);
-    uint32 animations = level_resources.Resource(original_resource)->animations;
-    if (animations != 0 && AllocateObjectAnimation(object) == 0)
-    {
-        game = game_progress.game_root_address;
-        pool = game == G3LevelBindings::root ? game_progress.level_bindings.object_pool_state : r_u32(game + 0x5c);
-        object_pool.Release(pool, object);
-        return 0;
-    }
-    flags = entry.flags;
-    entry.object = object;
-    entry.flags = flags | 8;
-    w_u32(object + 0x20, placement);
-    uint32 sequence = entry.custom_data;
-    w_u32(object + 0x28, sequence);
-    uint32 packed = ReadLe32((const uint8 *)entry.position);
-    uint32 component = (uint32)(sint16)entry.position[2];
-    uint32 destination = object + 0x58;
-    uint32 high_address = destination + 3;
-    uint32 high_lane = high_address & 3;
-    uint32 low_lane = destination & 3;
-    w_masked_u32(high_address & 0xfffffffc, packed >> ((3 - high_lane) * 8), (1u << (high_lane + 1)) - 1);
-    w_masked_u32(destination & 0xfffffffc, packed << (low_lane * 8), (15u << low_lane) & 15);
-    w_u16(object + 0x5c, component);
-    uint32 words[2];
-    words[0] = ReadLe32((const uint8 *)entry.rotation);
-    words[1] = entry.rotation[2] | ((uint32)entry.rotation_aux << 16);
-    for (uint32 word = 0; word < 2; ++word)
-    {
-        destination = object + 0x60 + (word << 2);
-        high_address = destination + 3;
-        high_lane = high_address & 3;
-        low_lane = destination & 3;
-        w_masked_u32(high_address & 0xfffffffc, words[word] >> ((3 - high_lane) * 8), (1u << (high_lane + 1)) - 1);
-        w_masked_u32(destination & 0xfffffffc, words[word] << (low_lane * 8), (15u << low_lane) & 15);
-    }
-    w_u16(object + 0x7c, 0);
-    w_u16(object + 0x7a, 0);
-    w_u16(object + 0x78, 0);
-    w_u16(object + 0x84, 0xffff);
-    w_u16(object + 0x82, 0xffff);
-    w_u16(object + 0x80, 0xffff);
-    for (uint32 copy = 0; copy < 2; ++copy)
-    {
-        destination = object + (copy == 0 ? 0x88 : 0x70);
-        if (copy == 0)
-        {
-            uint32 source = object + 0x58;
-            high_address = source + 3;
-            high_lane = high_address & 3;
-            low_lane = source & 3;
-            uint32 high = r_masked_u32(high_address & 0xfffffffc, (1u << (high_lane + 1)) - 1);
-            uint32 low = r_masked_u32(source & 0xfffffffc, (15u << low_lane) & 15);
-            packed = (high << ((3 - high_lane) * 8)) | (low >> (low_lane * 8));
-            component = (uint32)r_s16(source + 4);
-        }
-        else
-        {
-            packed = ReadLe32((const uint8 *)entry.position);
-            component = (uint32)(sint16)entry.position[2];
-        }
-        high_address = destination + 3;
-        high_lane = high_address & 3;
-        low_lane = destination & 3;
-        w_masked_u32(high_address & 0xfffffffc, packed >> ((3 - high_lane) * 8), (1u << (high_lane + 1)) - 1);
-        w_masked_u32(destination & 0xfffffffc, packed << (low_lane * 8), (15u << low_lane) & 15);
-        w_u16(destination + 4, component);
-    }
-    uint32 resource = r_u32(object + 0x1c);
-    uint32 models = level_resources.Resource(resource)->models;
-    uint32 model = r_u32(models);
-    resource = r_u32(object + 0x1c);
-    component = level_resources.Model(model).half_extent[0];
-    w_u16(object + 0xc8, component);
-    models = level_resources.Resource(resource)->models;
-    model = r_u32(models);
-    component = level_resources.Model(model).half_extent[1];
-    w_u16(object + 0xca, component);
-    models = level_resources.Resource(resource)->models;
-    model = r_u32(models);
-    component = level_resources.Model(model).half_extent[2];
-    w_u16(object + 0xcc, component);
-    flags = level_resources.Resource(resource)->flags;
-    if ((flags & 0x100) != 0)
-        CreateObjectShadow(object, frame);
-    w_u16(object + 0x68, 0x1000);
-    w_u16(object + 0x6a, 0x1000);
-    w_u16(object + 0x6c, 0x1000);
-    flags = entry.flags;
-    if ((flags & 0x200) != 0)
-    {
-        flags = r_u32(object + 0x10);
-        w_u32(object + 0x10, flags | 0x20000000);
-    }
-    flags = entry.flags;
-    if ((flags & 0x2000) != 0)
-    {
-        flags = r_u32(object + 0x10);
-        w_u32(object + 0x10, flags | 0x400);
-    }
-    resource = entry.resource;
-    flags = level_resources.Resource(resource)->flags;
-    if ((flags & 0x80) != 0)
-    {
-        flags = r_u32(object + 0x14);
-        w_u32(object + 0x14, flags | 8);
-    }
-    resource = entry.resource;
-    flags = level_resources.Resource(resource)->flags;
-    if ((flags & 0x800) != 0)
-    {
-        flags = r_u32(object + 0x10);
-        w_u32(object + 0x10, flags | 0x800);
-    }
-    if (FindObjectPaths(object, 0) == 0)
-    {
-        flags = r_u32(object + 0x10);
-        w_u32(object + 0x10, (flags & 0xfdffffff) | 0x100000);
-    }
-    component = entry.rotation_aux;
-    game = game_progress.game_root_address;
-    w_u16(object + 0x8e, component);
-    pool = game == G3LevelBindings::root ? game_progress.level_bindings.object_pool_state : r_u32(game + 0x5c);
-    G3InsertObjectInCategory(pool, object, frame);
-    uint32 callback = level_resources.Resource(original_resource)->handler;
-    w_u32(object + 0xec, callback);
-    resource = entry.resource;
-    flags = level_resources.Resource(resource)->flags;
-    if ((flags & 0x1000) != 0)
-    {
-        game = game_progress.game_root_address;
-        uint32 level = r_u32(game + 0x48);
-        uint32 terrain = level_resources.Header(level).root;
-        static const uint16 axis_extent[3][3] = {{0, 0, 0xff00}, {0, 0x100, 0}, {0x100, 0, 0}};
-        uint16 lower[4];
-        uint16 upper[4];
-        uint16 upper_original[3];
-        uint32 axis = 0;
-        do
-        {
-            for (uint32 component_index = 0; component_index < 3; ++component_index)
-            {
-                uint32 position = r_u16(object + 0x58 + component_index * 2);
-                uint32 radius = axis_extent[axis][component_index];
-                lower[component_index] = (uint16)(position - radius);
-            }
-            for (uint32 component_index = 0; component_index < 3; ++component_index)
-            {
-                uint32 position = r_u16(object + 0x58 + component_index * 2);
-                uint32 radius = axis_extent[axis][component_index];
-                upper[component_index] = (uint16)(position + radius);
-            }
-            for (uint32 component_index = 0; component_index < 3; ++component_index)
-            {
-                upper_original[component_index] = upper[component_index];
-            }
-            G3Function800622EC(terrain, (uint8 *)upper, (const uint8 *)lower, object, frame);
-            if (r_u32(object + 0xf8) != 0)
-                break;
-            G3Function800622EC(terrain, (uint8 *)lower, (const uint8 *)upper_original, object, frame);
-            if (r_u32(object + 0xf8) != 0)
-                break;
-            axis += 1;
-        } while (axis < 3);
-    }
-    G3DispatchObjectInitialization(object, frame);
-    flags = level_resources.Resource(original_resource)->event_flags;
-    if ((flags & 0x20000000) != 0)
-        G3Function800193F8(0x20000000, object, frame);
-    return object;
-}
-
-uint32 G3SpawnPlacementGroup(uint32 placement, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x8002A930, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x20;
-    uint32 list = level_resources.Placement(placement).group;
-    if (list == 0)
-        return G3SpawnPlacement(placement, frame);
-    uint32 result = 0;
-    uint32 remaining = level_resources.Group(list).count;
-    uint32 index = 0;
-    uint32 current = list + 4;
-    while (remaining != 0)
-    {
-        const G3PlacementGroup group = level_resources.Group(list);
-        uint32 entry = group.members != 0 && index < group.count ? group.members[index] : r_u32(current);
-        ++index;
-        if (entry != 0)
-            result = G3SpawnPlacement(entry, frame);
-        remaining -= 1;
-        current += 4;
-    }
-    return result;
-}
-
-uint32 G3SpawnNearbyPlacements(uint32 placement, uint32 camera, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x8002AA0C, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x30;
-    const G3LevelPlacement &entry = level_resources.Placement(placement);
-    uint32 descriptor = entry.resource;
-    G3FillMemory80086094(frame + 0x18, 0, 8);
-    for (uint32 component = 0; component < 3; ++component)
-    {
-        uint32 offset = component << 1;
-        uint32 position = entry.position[component];
-        uint32 origin = r_u16(camera + offset);
-        w_u16(frame + 0x18 + offset, position - origin);
-    }
-    uint32 words[2];
-    for (uint32 word = 0; word < 2; ++word)
-    {
-        uint32 source = frame + 0x18 + (word << 2);
-        uint32 high_address = source + 3;
-        uint32 high_lane = high_address & 3;
-        uint32 low_lane = source & 3;
-        uint32 high = r_masked_u32(high_address & 0xfffffffc, (1u << (high_lane + 1)) - 1);
-        uint32 low = r_masked_u32(source & 0xfffffffc, (15u << low_lane) & 15);
-        words[word] = (high << ((3 - high_lane) * 8)) | (low >> (low_lane * 8));
-    }
-    for (uint32 word = 0; word < 2; ++word)
-    {
-        uint32 destination = frame + 0x10 + (word << 2);
-        uint32 high_address = destination + 3;
-        uint32 high_lane = high_address & 3;
-        uint32 low_lane = destination & 3;
-        w_masked_u32(high_address & 0xfffffffc, words[word] >> ((3 - high_lane) * 8), (1u << (high_lane + 1)) - 1);
-        w_masked_u32(destination & 0xfffffffc, words[word] << (low_lane * 8), (15u << low_lane) & 15);
-    }
-    uint32 x = (uint32)r_s16(frame + 0x10);
-    uint32 xx = x * x;
-    uint32 y = (uint32)r_s16(frame + 0x12);
-    uint32 yy = y * y;
-    uint32 z = (uint32)r_s16(frame + 0x14);
-    uint32 zz = z * z;
-    uint32 result = xx + yy;
-    uint32 distance = result + zz;
-    if (descriptor != 0)
-    {
-        uint32 radius = (uint32)level_resources.Resource(descriptor)->activation_radius;
-        uint32 limit = radius * radius;
-        result = (sint32)distance < (sint32)limit ? 1 : 0;
-        if (result != 0)
-            return G3SpawnPlacementGroup(placement, frame);
-    }
-    return result;
-}
-
-uint32 G3PlacementResourceOrdinal(uint32 placement)
-{
-    FUNCTION_MARKER(0x80039DFC, "SLUS_008.06");
-    uint32 game = game_progress.game_root_address;
-    uint32 level = r_u32(game + 0x48);
-    uint32 current = level_resources.Header(level).placements;
-    uint32 resource = level_resources.Placement(placement).resource;
-    uint32 count = 0;
-    while (current != placement)
-    {
-        uint32 candidate = level_resources.Placement(current).resource;
-        if (candidate == resource)
-            count += 1;
-        current += 0x34;
-    }
-    return count;
-}
-
-void G3DisablePlacement(uint32 placement, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x800151D4, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x18;
-    if (placement == 0)
-        return;
-    G3LevelPlacement &entry = level_resources.Placement(placement);
-    uint32 flags = entry.flags;
-    entry.flags = flags | 0x80;
-    uint32 object = entry.object;
-    if (object == 0 || (flags & 0x80) != 0)
-        return;
-    uint32 target = r_u32(object + 0xec);
-    if (target != 0)
-    {
-        uint32 game = game_progress.game_root_address;
-        G3DispatchStateEvent(target, object, game, 22, 0, frame);
-    }
-}
-
-void G3EnablePlacement(uint32 placement, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x80015238, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x18;
-    if (placement == 0)
-        return;
-    G3LevelPlacement &entry = level_resources.Placement(placement);
-    uint32 flags = entry.flags;
-    uint32 object = entry.object;
-    entry.flags = flags & 0xffffff7f;
-    if (object == 0 || (flags & 0x80) == 0)
-        return;
-    uint32 target = r_u32(object + 0xec);
-    if (target != 0)
-    {
-        uint32 game = game_progress.game_root_address;
-        G3DispatchStateEvent(target, object, game, 23, 0, frame);
-    }
-}
-
-uint32 G3DispatchPlacementStart(uint32 records, uint32 count, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x8002ab10, "SLUS_008.06");
-    uint32 game = game_progress.game_root_address;
-    uint32 flags = game_progress.main_flags;
-    uint32 frame = guest_stack - 0x20;
-    if ((flags & 0x10) != 0)
-        return flags & 0x10;
-    uint32 end = records + count * uint32(0x34);
-    while (records < end)
-    {
-        uint32 descriptor = level_resources.Placement(records).resource;
-        if (descriptor != 0)
-        {
-            uint32 target = level_resources.Resource(descriptor)->handler;
-            if (target != 0)
-            {
-                game = game_progress.game_root_address;
-                G3DispatchStateEvent(target, 0, game, 12, records, frame);
-            }
-        }
-        records += 0x34;
-    }
-    return 0;
-}
-
-uint32 G3DispatchPlacementReset(uint32 records, uint32 count, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x8002abb8, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x20;
-    uint32 end = records + count * 52;
-    while (records < end)
-    {
-        uint32 descriptor = level_resources.Placement(records).resource;
-        if (descriptor != 0)
-        {
-            uint32 target = level_resources.Resource(descriptor)->handler;
-            if (target != 0)
-            {
-                uint32 game = game_progress.game_root_address;
-                G3DispatchStateEvent(target, 0, game, 5, records, frame);
-            }
-        }
-        records += 52;
-    }
-    return 0;
-}
-
-uint32 G3ResetPlacementFlags(uint32 game)
+uint32 LevelPlacement::ResetFlags()
 {
     FUNCTION_MARKER(0x8002ac44, "SLUS_008.06");
-    uint32 level = r_u32(game + 0x48);
-    uint32 root = level_resources.Header(level).root;
-    sint32 count = (sint32)level_resources.Header(level).placement_count;
-    uint32 record = r_u32(root + 0x14);
+    sint32 count = (sint32)game_progress.level_bindings.Level().placement_count;
     if (count <= 0)
-        return level;
-    for (sint32 index = 0; index < count; ++index, record += 0x34)
+        return level_res.file.address;
+    for (sint32 index = 0; index < count; ++index)
     {
-        G3LevelPlacement &placement = level_resources.Placement(record);
+        LevelPlacement &placement = level_res.PlacementAt(index);
         uint32 flags = placement.flags;
         if ((flags & 0x10) != 0)
         {
-            uint32 descriptor = placement.resource;
-            if (descriptor != 0 && (level_resources.Resource(descriptor)->flags & 0x100000) == 0)
+            uint32 desc = placement.resource;
+            if (desc != 0 && (level_res.Resource(desc)->flags & 0x100000) == 0)
                 placement.flags = (flags & 0xffffffef) | 0x4000;
         }
     }
     return 0;
 }
 
-uint32 G3SetLevelCheckpoint(uint32 object, uint32 game, uint32 script)
+uint32 LevelPlacement::ResourceOrdinal() const
+{
+    FUNCTION_MARKER(0x80039DFC, "SLUS_008.06");
+    const LevelHeader &level = game_progress.level_bindings.Level();
+    uint32 count = 0;
+    for (uint32 i = 0; i < level.placement_count; ++i)
+    {
+        const LevelPlacement &current = level_res.PlacementAt(i);
+        if (&current == this)
+            return count;
+        if (current.resource == this->resource)
+            ++count;
+    }
+    abort();
+}
+
+uint32 ObjectSlot::SetLevelCheckpoint(uint32 script)
 {
     FUNCTION_MARKER(0x80039e48, "SLUS_008.06");
-    uint32 settings = r_u32(object + 0x20);
-    uint32 angle = (uint32)(sint32)r_s16(settings + 0xc);
-    uint32 sine = G3Function8005B470(angle);
-    uint32 offset = (uint32)((sint32)(sine << 8) >> 12);
-    uint32 position = r_u16(object + 0x58);
-    uint32 level = r_u32(game + 0x48);
-    level_resources.Header(level).start_position[0] = (uint16)(position + offset);
-    settings = r_u32(object + 0x20);
-    angle = (uint32)(sint32)r_s16(settings + 0xc);
-    uint32 cosine = G3Function8005B590(angle);
-    offset = (uint32)((sint32)(cosine << 8) >> 12);
-    position = r_u16(object + 0x5a);
-    level = r_u32(game + 0x48);
-    level_resources.Header(level).start_position[1] = (uint16)(position + offset);
-    level = r_u32(game + 0x48);
-    position = r_u16(object + 0x5c);
-    level_resources.Header(level).start_position[2] = (uint16)(position);
-    level = r_u32(game + 0x48);
-    level_resources.Header(level).start_script = script;
-    collectibles.SaveCheckpoint(game);
+    ObjectRenderState &actor = this->state.render;
+    LevelPlacement *settings = actor.placement;
+    uint32 angle = (uint32)(sint32)(sint16)LevelPlacement::Checked(settings).rotation[2];
+    uint32 cosine = FixedCosine(angle);
+    uint32 offset = (uint32)((sint32)(cosine << 8) >> 12);
+    uint32 position = (uint16)actor.pose.pos.xyz.x;
+    game_progress.level_bindings.Level().start_position[0] = (uint16)(position + offset);
+    settings = actor.placement;
+    angle = (uint32)(sint32)(sint16)LevelPlacement::Checked(settings).rotation[2];
+    uint32 sine = FixedSine(angle);
+    offset = (uint32)((sint32)(sine << 8) >> 12);
+    position = (uint16)actor.pose.pos.xyz.y;
+    game_progress.level_bindings.Level().start_position[1] = (uint16)(position + offset);
+    position = (uint16)actor.pose.pos.xyz.z;
+    game_progress.level_bindings.Level().start_position[2] = (uint16)(position);
+    game_progress.level_bindings.Level().start_script = script;
+    collectibles.SaveCheckpoint();
     return 0;
 }
 
-uint32 G3SelectDetailModel(uint32 object, const G3ModelResource &descriptor, uint32 depth)
+uint32 LevelModelResource::SelectDetailModel(sint16 model_idx, uint32 depth) const
 {
     FUNCTION_MARKER(0x800338e4, "SLUS_008.06");
-    uint32 thresholds = descriptor.detail_thresholds;
-    uint32 index = (uint32)r_s16(object + 0xa2);
+    uint32 index = (uint32)model_idx;
+    uint32 thresholds = this->detail_thresholds;
     if (thresholds != 0)
     {
-        uint32 offset = thresholds - level_resources.file.address;
-        bool local = (offset & 1) == 0 && level_resources.file.bytes >= 2 && offset <= level_resources.file.bytes - 2;
-        const uint16 *table = local ? (const uint16 *)(level_resources.file.data + offset) : 0;
-        uint32 count = local ? table[0] : ReadLe16((const uint8 *)psx_addr(thresholds, 2));
-        thresholds += 2;
-        if (count != 0)
+        const LoadedArchiveFile &file = level_res.file;
+        uint32 offset = thresholds - file.address;
+        if (!file.data || (offset & 1) != 0 || offset > file.bytes || file.bytes - offset < 2)
+            abort();
+        const uint16 *table = (const uint16 *)(file.data + offset);
+        uint32 count = table[0];
+        if (count > (file.bytes - offset - 2) / 2)
+            abort();
+        sint32 signed_depth = (sint32)(depth << 16) >> 16;
+        for (uint32 step = 0; step < count; ++step)
         {
-            local = local && count * 2 <= level_resources.file.bytes - offset - 2;
-            const uint8 *external = local ? 0 : (const uint8 *)psx_addr(thresholds, count * 2);
-            uint32 step = 0;
-            sint32 signed_depth = (sint32)(depth << 16) >> 16;
-            do
-            {
-                sint32 threshold = (sint16)(local ? table[step + 1] : ReadLe16(external + step * 2));
-                ++step;
-                if (threshold >= signed_depth)
-                    break;
-                uint32 stride = (uint32)(sint16)descriptor.resource.model_count;
-                --count;
-                index += stride;
-            } while ((count & 0xffff) != 0);
+            if ((sint16)table[step + 1] >= signed_depth)
+                break;
+            index += (uint32)(sint16)this->resource.model_count;
         }
     }
-    uint32 models = descriptor.resource.models;
-    uint32 entry = models + (index << 2);
-    uint32 offset = entry - level_resources.file.address;
-    if ((offset & 3) == 0 && level_resources.file.bytes >= 4 && offset <= level_resources.file.bytes - 4)
-        return *(const uint32 *)(level_resources.file.data + offset);
-    return ReadLe32((const uint8 *)psx_addr(entry, 4));
+    return this->resource.ModelEntry(index);
 }

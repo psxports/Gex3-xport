@@ -32,30 +32,30 @@ SaveRecord *SaveSlots::Record(uint32 slot)
 
 sint32 SaveSlots::Validate(uint32 slot)
 {
-    const SaveRecord &record = *Record(slot);
-    if (record.present == 0)
+    const SaveRecord &rec = *Record(slot);
+    if (rec.present == 0)
         return 0;
-    return record.Valid() ? 1 : -2;
+    return rec.Valid() ? 1 : -2;
 }
 
-sint32 SaveSlots::Write(uint32 selected, const SaveRecord &record)
+sint32 SaveSlots::Write(uint32 sel, const SaveRecord &rec)
 {
-    if (selected >= SAVE_SLOT_COUNT)
+    if (sel >= SAVE_SLOT_COUNT)
         return -2;
     sint32 result = this->Load();
     if (result < 0)
         return result;
-    *this->Record(selected) = record;
+    *this->Record(sel) = rec;
     return this->Save();
 }
 
-sint32 SaveSlots::Read(uint32 selected, SaveRecord &record)
+sint32 SaveSlots::Read(uint32 sel, SaveRecord &rec)
 {
-    if (selected >= SAVE_SLOT_COUNT)
+    if (sel >= SAVE_SLOT_COUNT)
         return -2;
     sint32 result = this->Load();
     if (result <= 0)
         return result;
-    record = *this->Record(selected);
-    return this->Validate(selected);
+    rec = *this->Record(sel);
+    return this->Validate(sel);
 }

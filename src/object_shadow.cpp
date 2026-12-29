@@ -1,6 +1,7 @@
 #include "xport.h"
 #include "psx.h"
 #include "game_functions.h"
+#include "object_pool.h"
 
 struct ShadowCorner
 {
@@ -9,37 +10,55 @@ struct ShadowCorner
 };
 
 static const ShadowCorner shadow_corners[4] = {
-    {-50, -50}, {50, -50}, {50, 50}, {-50, 50}
+    {-50, -50},
+    {50,  -50},
+    {50,  50 },
+    {-50, 50 },
 };
 
-static uint32 ProjectObjectShadow(uint32 object, uint32 pool, uint32 guest_stack)
+uint32 ObjectSlot::CreateObjectShadow(uint32 guest_stack)
+{
+    FUNCTION_MARKER(0x8002a748, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x30;
+    ObjectRenderState &actor = state.render;
+    uint32 flags = actor.flags;
+    actor.flags = flags | 0x40;
+    ProjectObjectShadow(frame);
+    uint32 result = actor.flags & 0xffffffbf;
+    actor.flags = result;
+    return result;
+}
+
+uint32 ObjectSlot::ProjectObjectShadow(uint32 guest_stack)
 {
     FUNCTION_MARKER(0x80043720, "SLUS_008.06");
     uint32 frame = guest_stack - 0x80;
-    uint32 first_output = object + 0xe4;
-    uint32 second_output = object + 0xe8;
-    w_u16(frame + 0x40, r_u16(object + 0x58));
-    w_u16(frame + 0x42, r_u16(object + 0x5a));
-    w_u16(frame + 0x44, r_u16(object + 0x5c) - 0x1000);
-    w_u16(frame + 0x46, 0);
-    w_u32(frame + 0x24, frame + 0x40);
-    w_u32(frame + 0x28, object + 0x58);
-    w_u32(frame + 0x38, object);
-    w_u32(frame + 0x34, 9);
-    uint32 flags = r_u32(object + 0x10);
-    uint32 current_game = game_progress.game_root_address;
-    w_u32(object + 0x10, flags | 0x40);
-    collision_state.QueryObjectBuckets(frame + 0x10, current_game, frame);
-    flags = r_u32(object + 0x10);
-    w_u32(object + 0x10, flags & 0xffffffbf);
-    uint32 kind = r_u32(frame + 0x10);
+    CollisionQuery query = {};
+    sint16 ray_end[4] = {0};
+    ObjectRenderState &actor = this->state.render;
+    EffectState *&first_output = actor.shadow_effects[0];
+    EffectState *&second_output = actor.shadow_effects[1];
+    ray_end[0] = (sint16)((uint16)actor.pose.pos.xyz.x);
+    ray_end[1] = (sint16)((uint16)actor.pose.pos.xyz.y);
+    ray_end[2] = (sint16)((uint16)actor.pose.pos.xyz.z - 0x1000);
+    ray_end[3] = (sint16)(0);
+    query.point = ray_end;
+    query.origin = actor.pose.pos.component;
+    query.source = this;
+    query.flags = 9;
+    uint32 flags = actor.flags;
+    actor.flags = flags | 0x40;
+    col_state.QueryObjectBuckets(query, &game_progress, frame);
+    flags = actor.flags;
+    actor.flags = flags & 0xffffffbf;
+    uint32 kind = query.kind;
     if (kind != 3)
         return 3;
-    sint32 normal_z = r_s16(frame + 0x20);
+    sint32 normal_z = query.normal.xyz.z;
     if (normal_z < 0x100)
         return 1;
-    sint32 normal_x = r_s16(frame + 0x1c);
-    sint32 normal_y = r_s16(frame + 0x1e);
+    sint32 normal_x = query.normal.xyz.x;
+    sint32 normal_y = query.normal.xyz.y;
     uint16 corners[4][3];
     for (uint32 index = 0; index < 4; ++index)
     {
@@ -50,101 +69,69 @@ static uint32 ProjectObjectShadow(uint32 object, uint32 pool, uint32 guest_stack
         corners[index][1] = (uint16)y;
         corners[index][2] = (uint16)(numerator / normal_z);
     }
-    uint32 result = AllocateEffectTransform(pool);
-    uint32 matrix = result;
-    if (matrix == 0)
-        return result;
-    SetIdentityRotation((uint8 *)psx_addr(matrix + 0xc, 18));
-    w_u32(matrix + 0x20, 0);
-    w_u32(matrix + 0x24, 0);
-    w_u32(matrix + 0x28, 0);
-    result = AllocateEffect(pool);
-    w_u32(first_output, result);
-    result = AllocateEffect(pool);
-    w_u32(second_output, result);
-    uint32 first_node = r_u32(first_output);
-    if (first_node == 0 || result == 0)
+    EffectTransform *transform = game_progress.effect_pool.AllocateTransform();
+    if (transform == 0)
+        return 0;
+    SetIdentityRotation(transform->matrix);
+    transform->matrix.t[0] = 0;
+    transform->matrix.t[1] = 0;
+    transform->matrix.t[2] = 0;
+    first_output = game_progress.effect_pool.AllocateEffect();
+    second_output = game_progress.effect_pool.AllocateEffect();
+    if (first_output == 0 || second_output == 0)
     {
-        if (first_node != 0)
-            result = InsertListNodeAfter(pool + 0x11c18, first_node);
-        uint32 second_node = r_u32(second_output);
-        if (second_node == 0)
+        uint32 result = 0;
+        if (first_output != 0)
+            result = game_progress.effect_pool.ReturnUnused(*first_output);
+        if (second_output == 0)
             return result;
-        return InsertListNodeAfter(pool + 0x11c18, second_node);
+        return game_progress.effect_pool.ReturnUnused(*second_output);
     }
-    for (uint32 group = 0; group < 2; ++group)
+    for (uint32 grp = 0; grp < 2; ++grp)
     {
-        uint32 output = group == 0 ? first_output : second_output;
+        EffectState &output = *actor.shadow_effects[grp];
         for (uint32 axis = 0; axis < 3; ++axis)
         {
-            uint32 node = group == 0 && axis == 0 ? first_node : r_u32(output);
-            w_u16(node + 0x1c + axis * 2, r_u16(frame + 0x40 + axis * 2));
+            output.position[axis] = (uint16)ray_end[axis];
         }
         for (uint32 vertex = 0; vertex < 3; ++vertex)
         {
-            uint32 corner = vertex == 2 ? 0 : group + vertex + 1;
+            uint32 corner = vertex == 2 ? 0 : grp + vertex + 1;
             for (uint32 axis = 0; axis < 3; ++axis)
             {
-                uint32 node = r_u32(output);
-                w_u16(node + 0x24 + vertex * 8 + axis * 2, corners[corner][axis]);
+                output.vertices[vertex].coord[axis] = (uint16)corners[corner][axis];
             }
         }
-        uint32 node = r_u32(output);
-        w_u32(node + 0x14, matrix);
-        node = r_u32(output);
-        w_u32(node + 0x10, 0x800436f0);
-        node = r_u32(output);
-        w_u16(node + 0x22, 1);
+        output.transform = transform;
+        output.update = EffectState::UpdateObjectShadow;
+        output.lifetime_or_height = 1;
     }
-    uint32 resource = named_resources.Get(G3ResourceShadow2);
+    uint32 resource = named_res.Get(ResourceShadow2);
     if (resource != 0)
     {
-        uint32 node = r_u32(first_output);
-        flags = r_u32(node + 0xc);
-        w_u32(node + 0xc, flags | 1);
-        node = r_u32(second_output);
-        flags = r_u32(node + 0xc);
-        w_u32(node + 0xc, flags | 1);
-        resource = named_resources.Get(G3ResourceShadow2);
-        uint32 models = r_u32(resource + 0xc);
-        uint32 model = r_u32(models);
-        uint32 texture = r_u32(model + 0x14);
-        node = r_u32(first_output);
-        uint32 value = r_u32(texture + 8);
-        w_u32(node + 8, value);
-        node = r_u32(second_output);
-        value = r_u32(texture + 0x14);
-        w_u32(node + 8, value);
-        node = r_u32(first_output);
-        w_u32(node + 0x18, 0x26808080);
-        node = r_u32(second_output);
-        w_u32(node + 0x18, 0x26808080);
+        flags = first_output->flags;
+        first_output->flags = flags | 1;
+        flags = second_output->flags;
+        second_output->flags = flags | 1;
+        resource = named_res.Get(ResourceShadow2);
+        uint32 model = level_res.Resource(resource)->ModelEntry(0);
+        const ModelFace *faces = level_res.Faces(level_res.Model(model).faces, 2);
+        uint32 value = faces[0].material;
+        first_output->base_tex = level_res.FindModelTexture(value);
+        value = faces[1].material;
+        second_output->base_tex = level_res.FindModelTexture(value);
+        first_output->color_command = 0x26808080;
+        second_output->color_command = 0x26808080;
     }
-    uint32 anchor = pool + 0x11c10;
-    uint32 node = r_u32(first_output);
-    InsertListNodeAfter(anchor, node);
-    node = r_u32(second_output);
-    return InsertListNodeAfter(anchor, node);
+    game_progress.effect_pool.Activate(*first_output);
+    return game_progress.effect_pool.Activate(*second_output);
 }
 
-uint32 CreateObjectShadow(uint32 object, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x8002a748, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x30;
-    uint32 flags = r_u32(object + 0x10);
-    uint32 pool = game_progress.effect_pool_address;
-    w_u32(object + 0x10, flags | 0x40);
-    ProjectObjectShadow(object, pool, frame);
-    uint32 result = r_u32(object + 0x10) & 0xffffffbf;
-    w_u32(object + 0x10, result);
-    return result;
-}
-
-uint32 UpdateObjectShadow(uint32 node, uint32 pool)
+uint32 EffectState::UpdateObjectShadow(EffectState &effect, uint32)
 {
     FUNCTION_MARKER(0x800436f0, "SLUS_008.06");
-    uint32 result = (uint32)r_s16(node + 0x22);
+    uint32 result = (uint32)(sint16)effect.lifetime_or_height;
     if (result != 0)
         return result;
-    return ReleaseEffect(node, pool);
+    return game_progress.effect_pool.ReleaseEffect(effect);
 }

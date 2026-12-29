@@ -1,117 +1,84 @@
 #include "xport.h"
+#include "object_pool.h"
 #include "psx.h"
 #include "game_functions.h"
+
+StateEventPayload::StateEventPayload(EffectState &source)
+{
+    particle = &source;
+    value = source.links.address;
+}
 
 static const uint16 droplet_acceleration[3] = {0, 0, 0xfffb};
 static const uint16 bubble_acceleration[3] = {0, 0, 1};
 
-static bool BindWaterAnimation(uint32 effect, uint32 parameters, uint32 descriptor)
+static bool BindWaterAnimation(EffectState &effect_state, uint32 parameters, uint32 desc)
 {
-    w_u32(effect + 0x44, parameters);
-    if (r_u32(descriptor + 0x1c) != 0)
+    effect_state.parameters[0] = (uint16)parameters;
+    effect_state.parameters[1] = (uint16)(parameters >> 16);
+    if (level_res.Model(desc).tex_anim != 0)
     {
-        uint32 flags = r_u32(effect + 0xc);
-        uint32 source = r_u32(effect + 8);
-        w_u32(effect + 0xc, flags | 4);
-        uint32 first = r_u32(source);
-        uint32 second = r_u32(source + 4);
-        uint32 third = r_u32(source + 8);
-        uint32 fourth = r_u32(source + 0xc);
-        w_u32(effect + 0x60, first);
-        w_u32(effect + 0x64, second);
-        w_u32(effect + 0x68, third);
-        w_u32(effect + 0x6c, fourth);
-        uint32 script = r_u32(descriptor + 0x1c);
-        w_u16(effect + 0x74, 0);
-        w_u32(effect + 0x70, script + 4);
+        effect_state.StartTextureAnimation(desc);
         return true;
     }
     return false;
 }
 
-static uint32 SpawnWaterParticle(const uint16 position[3], const uint16 *velocity, const uint16 *acceleration, uint32 surface_height, uint32 parameters, uint32 selector, uint32 guest_stack)
+EffectState *EffectPool::SpawnWaterParticle(const uint16 position[3], const uint16 *velocity, const uint16 *acceleration, uint32 surface_height, uint32 parameters, uint32 selector)
 {
     FUNCTION_MARKER(0x80045288, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x38;
     if (parameters == 0)
         return 0;
-    sint32 count = r_s16(parameters + 8);
+    const LevelResource &res = *level_res.Resource(parameters);
+    sint32 count = (sint16)res.model_count;
     sint32 index = (sint32)(sint16)selector;
     if (count - 1 < index)
         return 0;
-    uint32 table = r_u32(parameters + 0xc);
-    uint32 descriptor = r_u32(table + ((uint32)index << 2));
-    uint32 pool = game_progress.effect_pool_address;
-    uint32 payload = r_u32(descriptor + 0x14);
-    G3EffectSpawnArguments arguments = {acceleration, pool, InitializeQuadParticle, 0x8004512c, 0, (uint32)(sint32)(sint16)surface_height};
-    uint32 effect = SpawnParticle(descriptor, payload + 0xc, position, velocity, arguments, frame);
+    uint32 desc = res.ModelEntry((uint32)index);
+    uint32 payload = level_res.Model(desc).faces;
+    EffectSpawnArguments arguments = {acceleration, EffectState::InitializeQuadParticle, EffectState::UpdateWaterParticle, 0, (uint32)(sint32)(sint16)surface_height};
+    EffectState *effect = this->SpawnParticle(desc, payload + 0xc, position, velocity, arguments);
     if (effect == 0)
         return 0;
-    BindWaterAnimation(effect, parameters, descriptor);
+    BindWaterAnimation(*effect, parameters, desc);
     return effect;
 }
 
-void SpawnWaterRipple(uint32 position, uint32 parameters, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x80045804, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x38;
-    if (parameters == 0)
-        return;
-    sint32 count = r_s16(parameters + 8);
-    uint32 table = r_u32(parameters + 0xc);
-    uint32 descriptor = r_u32(table + (count >= 2 ? 4 : 0));
-    uint32 pool = game_progress.effect_pool_address;
-    uint32 payload = r_u32(descriptor + 0x14);
-    G3EffectSpawnArguments arguments = {0, pool, InitializeQuadParticle, 0x800456ec, 0, 0xffffffffu};
-    uint16 particle_position[3];
-    particle_position[0] = r_u16(position);
-    particle_position[1] = r_u16(position + 0x2);
-    particle_position[2] = r_u16(position + 0x4);
-    uint32 effect = SpawnParticle(descriptor, payload, particle_position, 0, arguments, frame);
-    if (effect == 0)
-        return;
-    if (!BindWaterAnimation(effect, parameters, descriptor))
-        w_u16(effect + 0x22, 30);
-}
-
-uint32 UpdateWaterContact(uint32 object, uint32 parameters, uint32 guest_stack)
+uint32 ObjectSlot::UpdateWaterContact(uint32 parameters)
 {
     FUNCTION_MARKER(0x80072fb0, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x40;
-    uint32 state = r_u32(object + 0x24);
-    uint32 words[2];
+    PlayerMotion &player_motion = this->state.behavior.player;
+    ObjectRenderState &actor = this->state.render;
     uint16 velocity[3];
-    uint32 result = r_u32(object + 0x18) & 1;
+    uint32 result = actor.render_flags & 1;
     if (result != 0)
         return result;
-    uint32 default_parameters = named_resources.Get(G3ResourceWaterfx);
+    uint32 default_parameters = named_res.Get(ResourceWaterfx);
     bool standard = parameters == default_parameters;
-    if (r_u32(object + 0xf8) != 0)
+    if (actor.surface.Present())
     {
-        uint32 count = r_u32(state + 0x220) + 1;
-        w_u32(state + 0x220, count);
-        uint32 mode = r_u32(object + 0x154);
+        uint32 count = player_lifecycle.asset.runtime.water.counter + 1;
+        player_lifecycle.asset.runtime.water.counter = count;
+        uint32 mode = player_motion.action;
         if (mode != 0x1000)
         {
             if (mode == 1)
             {
                 if ((sint32)count % 5 == 0)
-                    SpawnWaterRipple(object + 0xfc, parameters, frame);
+                    game_progress.effect_pool.SpawnWaterRipple(actor.terrain_pos.component, parameters);
                 if (standard)
                 {
-                    uint32 game = game_progress.game_root_address;
-                    if ((sint32)(sint16)game_progress.play_mode != 6 && (game_random.Next() & 0x1f) == 0 && G3Function8003F0C8(0x831) == 0)
+                    if ((sint32)(sint16)game_progress.play_mode != 6 && (game_random.Next() & 0x1f) == 0 && audio_state.IsEffectPlaying(0x831) == 0)
                     {
                         uint32 random = game_random.Next();
-                        w_u32(frame + 0x10, 1500);
                         uint32 pitch = (uint32)(sint32)(sint16)((random & 0x1f) - 15u);
-                        G3Function8003E518(object, 0x831, pitch, 20, frame);
+                        this->state.render.PlaySpatialSound(0x831, pitch, 20, 1500);
                     }
                 }
             }
             else
-                SpawnWaterRipple(object + 0xfc, parameters, frame);
-            mode = r_u32(object + 0x154);
+                game_progress.effect_pool.SpawnWaterRipple(actor.terrain_pos.component, parameters);
+            mode = player_motion.action;
         }
         if (mode != 1 && mode != 0x1000 && standard && (game_random.Next() & 3) == 3)
         {
@@ -121,31 +88,31 @@ uint32 UpdateWaterContact(uint32 object, uint32 parameters, uint32 guest_stack)
             velocity[1] = (uint16)(random % 20 - 10);
             random = (sint32)game_random.Next();
             velocity[2] = (uint16)(random % 10 + 20);
-            uint32 surface_height = (uint32)r_s16(object + 0x100);
-            uint16 particle_position[3];
-            particle_position[0] = r_u16(object + 0xfc);
-            particle_position[1] = r_u16(object + 0xfe);
-            particle_position[2] = (uint16)surface_height;
-            SpawnWaterParticle(particle_position, velocity, droplet_acceleration, surface_height, parameters, 2, frame);
+            uint32 surface_height = (uint32)actor.terrain_pos.xyz.z;
+            uint16 particle_pos[3];
+            particle_pos[0] = (uint16)actor.terrain_pos.xyz.x;
+            particle_pos[1] = (uint16)actor.terrain_pos.xyz.y;
+            particle_pos[2] = (uint16)surface_height;
+            game_progress.effect_pool.SpawnWaterParticle(particle_pos, velocity, droplet_acceleration, surface_height, parameters, 2);
         }
     }
     bool departing = false;
     bool entering = false;
     bool captured_zero = false;
-    if (r_u32(state + 0x214) != 0)
+    if (player_lifecycle.asset.runtime.water.face != 0)
     {
-        if (r_u32(object + 0xf8) == 0)
+        if (!actor.surface.Present())
             departing = true;
         else
-            entering = r_u32(state + 0x214) == 0;
+            entering = player_lifecycle.asset.runtime.water.face == 0;
     }
     else
     {
-        result = r_u32(object + 0xf8);
+        result = actor.surface.face;
         if (result == 0)
             captured_zero = true;
         else
-            entering = r_u32(state + 0x214) == 0;
+            entering = player_lifecycle.asset.runtime.water.face == 0;
     }
     if (departing)
     {
@@ -159,18 +126,17 @@ uint32 UpdateWaterContact(uint32 object, uint32 parameters, uint32 guest_stack)
                 velocity[1] = (uint16)(random % 30 - 15);
                 random = (sint32)game_random.Next();
                 velocity[2] = (uint16)(random % 10 + 25);
-                uint32 surface_height = (uint32)r_s16(state + 0x21c);
-                uint16 particle_position[3];
-                particle_position[0] = r_u16(state + 0x218);
-                particle_position[1] = r_u16(state + 0x21a);
-                particle_position[2] = (uint16)surface_height;
-                SpawnWaterParticle(particle_position, velocity, droplet_acceleration, surface_height, parameters, 2, frame);
+                uint32 surface_height = (uint32)player_lifecycle.asset.runtime.water.point.xyz.z;
+                uint16 particle_pos[3];
+                particle_pos[0] = (uint16)player_lifecycle.asset.runtime.water.point.xyz.x;
+                particle_pos[1] = (uint16)player_lifecycle.asset.runtime.water.point.xyz.y;
+                particle_pos[2] = (uint16)surface_height;
+                game_progress.effect_pool.SpawnWaterParticle(particle_pos, velocity, droplet_acceleration, surface_height, parameters, 2);
             }
-            if (G3Function8003F0C8(0x831) == 0)
+            if (audio_state.IsEffectPlaying(0x831) == 0)
             {
                 uint32 random = game_random.Next();
-                w_u32(frame + 0x10, 2000);
-                G3Function8003E518(object, 0x831, (random & 0x1f) + 15, 60, frame);
+                this->state.render.PlaySpatialSound(0x831, (random & 0x1f) + 15, 60, 2000);
             }
         }
         audio_state.SetScriptVariable(0x7f, 0);
@@ -187,271 +153,170 @@ uint32 UpdateWaterContact(uint32 object, uint32 parameters, uint32 guest_stack)
                 velocity[1] = (uint16)(random % 30 - 15);
                 random = (sint32)game_random.Next();
                 velocity[2] = (uint16)(random % 15 + 25);
-                uint32 surface_height = (uint32)r_s16(object + 0x100);
-                uint16 particle_position[3];
-                particle_position[0] = r_u16(object + 0xfc);
-                particle_position[1] = r_u16(object + 0xfe);
-                particle_position[2] = (uint16)surface_height;
-                SpawnWaterParticle(particle_position, velocity, droplet_acceleration, surface_height, parameters, 2, frame);
+                uint32 surface_height = (uint32)actor.terrain_pos.xyz.z;
+                uint16 particle_pos[3];
+                particle_pos[0] = (uint16)actor.terrain_pos.xyz.x;
+                particle_pos[1] = (uint16)actor.terrain_pos.xyz.y;
+                particle_pos[2] = (uint16)surface_height;
+                game_progress.effect_pool.SpawnWaterParticle(particle_pos, velocity, droplet_acceleration, surface_height, parameters, 2);
             }
-            if (G3Function8003F0C8(0x831) == 0)
+            if (audio_state.IsEffectPlaying(0x831) == 0)
             {
-                w_u32(frame + 0x10, 2000);
-                G3Function8003E518(object, 0x831, 0, 80, frame);
+                this->state.render.PlaySpatialSound(0x831, 0, 80, 2000);
             }
         }
         audio_state.SetScriptVariable(0x7f, 1);
     }
     if (!captured_zero)
-        result = r_u32(object + 0xf8);
-    w_u32(state + 0x214, result);
-    for (uint32 word = 0; word < 2; ++word)
+        result = actor.surface.face;
+    player_lifecycle.asset.runtime.water.face = result;
+    PlayerWaterContact &water = player_lifecycle.asset.runtime.water;
+    for (uint32 axis = 0; axis < 4; ++axis)
     {
-        uint32 source = object + 0xfc + word * 4;
-        uint32 high_address = source + 3;
-        uint32 high_lane = high_address & 3;
-        uint32 high = r_masked_u32(high_address & 0xfffffffcu, (1u << (high_lane + 1)) - 1);
-        uint32 low_lane = source & 3;
-        uint32 low = r_masked_u32(source & 0xfffffffcu, (15u << low_lane) & 15);
-        words[word] = low_lane == 0 ? low : (high << ((3 - high_lane) * 8)) | (low >> (low_lane * 8));
-    }
-    for (uint32 word = 0; word < 2; ++word)
-    {
-        uint32 destination = state + 0x218 + word * 4;
-        uint32 high_address = destination + 3;
-        uint32 high_lane = high_address & 3;
-        w_masked_u32(high_address & 0xfffffffcu, words[word] >> ((3 - high_lane) * 8), (1u << (high_lane + 1)) - 1);
-        uint32 low_lane = destination & 3;
-        w_masked_u32(destination & 0xfffffffcu, words[word] << (low_lane * 8), (15u << low_lane) & 15);
+        water.point.component[axis] = actor.terrain_pos.component[axis];
     }
     return result;
 }
 
-static uint32 GrowWaterParticle(uint32 effect)
+uint32 EffectState::GrowWaterParticle()
 {
     FUNCTION_MARKER(0x80044e1c, "SLUS_008.06");
-    uint32 flags = r_u32(effect + 0xc);
-    uint32 offset;
-    if ((flags & 0x10000) != 0)
-        offset = 0x28;
-    else if ((flags & 0x2000) != 0)
-        offset = 0x26;
+    uint32 particle_flags = this->flags;
+    uint32 axis;
+    if ((particle_flags & 0x10000) != 0)
+        axis = 2;
+    else if ((particle_flags & 0x2000) != 0)
+        axis = 1;
     else
-        return flags & 0x2000;
+        return particle_flags & 0x2000;
     uint32 result = 0;
-    for (uint32 coordinate = 0; coordinate < 2; ++coordinate)
+    for (uint32 coord = 0; coord < 2; ++coord)
     {
-        uint32 address = effect + offset + coordinate * 0x10;
-        uint32 value = r_u16(address);
-        uint32 step = r_u16(effect + 0x48);
+        uint16 &size = this->vertices[coord * 2].coord[axis];
+        uint32 value = size;
+        uint32 step = this->parameters[2];
         uint32 sum = value + step;
-        w_u16(address, sum);
-        sint32 limit = r_s16(effect + 0x4a);
+        size = (uint16)sum;
+        sint32 limit = (sint16)this->parameters[3];
         sint32 advanced = (sint16)sum;
-        result = r_u16(effect + 0x4a);
+        result = this->parameters[3];
         if (limit < advanced)
-            w_u16(address, result);
+            size = (uint16)result;
     }
     return result;
 }
 
-uint32 UpdateWaterParticle(uint32 effect, uint32 pool, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x8004512c, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x40;
-    uint32 game = game_progress.game_root_address;
-    uint32 storage = r_u32(effect + 0x14);
-    uint32 transform = r_u32(game + 0x4c);
-    BuildBillboardMatrix((uint8 *)psx_addr(storage + 0xc, 32), (const uint8 *)psx_addr(transform, 6), (const uint8 *)psx_addr(effect + 0x1c, 6), 0);
-    sint32 before_height = r_s16(effect + 0x20);
-    sint32 before_limit = r_s16(effect + 0x22);
-    uint32 before = before_height < before_limit;
-    AdvanceEffectMotion(effect);
-    sint32 height = r_s16(effect + 0x20);
-    sint32 limit = r_s16(effect + 0x22);
-    uint32 result = height < limit;
-    uint32 reset_height = r_u16(effect + 0x22);
-    if (before == result)
-        return result;
-    uint32 parameters = r_u32(effect + 0x44);
-    w_u16(effect + 0x20, reset_height);
-    if (parameters != 0)
-    {
-        uint32 descriptors = r_u32(parameters + 0xc);
-        uint32 descriptor = r_u32(descriptors);
-        uint32 child_pool = game_progress.effect_pool_address;
-        uint32 data = r_u32(descriptor + 0x14);
-        G3EffectSpawnArguments arguments = {0, child_pool, InitializeQuadParticle, 0x8004508c, 0, 0};
-        uint16 particle_position[3];
-        particle_position[0] = r_u16(effect + 0x1c);
-        particle_position[1] = r_u16(effect + 0x1e);
-        particle_position[2] = r_u16(effect + 0x20);
-        uint32 child = SpawnParticle(descriptor, data, particle_position, 0, arguments, frame);
-        if (child != 0)
-        {
-            uint32 random = game_random.Next() & 0xfff;
-            w_u16(child + 0x28, random >> 1);
-            uint32 flags = r_u32(child + 0xc);
-            w_u32(child + 0xc, flags | 0x10000);
-            w_u16(child + 0x38, random >> 2);
-            w_u16(child + 0x48, (random >> 3) + 1);
-            w_u16(child + 0x4a, random * 3);
-        }
-    }
-    return ReleaseEffect(effect, pool);
-}
-
-uint32 UpdateWaterImpact(uint32 effect, uint32 pool)
-{
-    FUNCTION_MARKER(0x8004508c, "SLUS_008.06");
-    uint32 flags = r_u32(effect + 0xc);
-    w_u32(effect + 0xc, flags | 0x10000);
-    GrowWaterParticle(effect);
-    sint32 height = r_s16(effect + 0x28);
-    sint32 limit = r_s16(effect + 0x4a);
-    if (height == limit)
-        return ReleaseEffect(effect, pool);
-    uint32 result = (uint32)height << 7;
-    if (limit != 0)
-    {
-        sint32 quotient = (height * 128) / limit;
-        uint32 intensity = 127 - (uint32)quotient;
-        uint32 components = intensity | (intensity << 16) | (intensity << 8);
-        uint32 color = r_u32(effect + 0x18);
-        result = (color & 0xfe000000) | components;
-        w_u32(effect + 0x18, result);
-    }
-    return result;
-}
-
-uint32 UpdateRisingBubble(uint32 effect, uint32 pool, uint32 guest_stack)
+uint32 EffectState::UpdateRisingBubble(EffectState &effect, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x80044f14, "SLUS_008.06");
     uint32 frame = guest_stack - 0x20;
-    uint32 flags = r_u32(effect + 0xc);
-    w_u32(effect + 0xc, flags | 0x2000);
-    GrowWaterParticle(effect);
-    UpdateWaterParticle(effect, pool, frame);
-    uint32 result = r_u32(effect + 0xc) & 4;
+    uint32 flags = effect.flags;
+    effect.flags = flags | 0x2000;
+    effect.GrowWaterParticle();
+    EffectState::UpdateWaterParticle(effect, frame);
+    uint32 result = effect.flags & 4;
     if (result != 0)
-        result = AdvanceEffectTexture(effect, pool);
+        result = effect.AdvanceTexture();
     return result;
 }
 
-uint32 UpdateAirpodParticle(uint32 effect, uint32 pool, uint32 guest_stack)
+uint32 EffectState::UpdateAirpodParticle(EffectState &effect, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x80044f7c, "SLUS_008.06");
-    uint32 remaining = r_u16(effect + 0x48) - 1;
-    w_u16(effect + 0x48, remaining);
+    uint32 remaining = effect.parameters[2] - 1;
+    effect.parameters[2] = (uint16)remaining;
     if ((sint16)remaining <= 0)
-        return ReleaseEffect(effect, pool);
-    uint32 storage = r_u32(effect + 0x14);
-    uint32 flags = r_u32(effect + 0xc);
-    uint32 game = game_progress.game_root_address;
-    w_u32(effect + 0xc, flags | 0x2000);
-    uint32 transform = r_u32(game + 0x4c);
-    BuildBillboardMatrix((uint8 *)psx_addr(storage + 0xc, 32), (const uint8 *)psx_addr(transform, 6), (const uint8 *)psx_addr(effect + 0x1c, 6), 0);
-    AdvanceEffectMotion(effect);
-    sint32 value = r_s16(effect + 0x4c);
-    sint32 factor = r_s16(effect + 0x58);
-    uint32 result = G3Function80039DBC(value, factor);
-    value = r_s16(effect + 0x4e);
-    factor = r_s16(effect + 0x58);
-    w_u16(effect + 0x4c, result);
-    result = G3Function80039DBC(value, factor);
-    value = r_s16(effect + 0x50);
-    factor = r_s16(effect + 0x58);
-    w_u16(effect + 0x4e, result);
-    result = G3Function80039DBC(value, factor);
-    w_u16(effect + 0x50, result);
+        return game_progress.effect_pool.ReleaseEffect(effect);
+    uint32 flags = effect.flags;
+    effect.flags = flags | 0x2000;
+    EffectOrigin(effect.position).BuildBillboardMatrix(effect.transform->matrix, game_progress.camera_aim.position.component, 0);
+    effect.AdvanceMotion();
+    sint32 value = (sint16)effect.motion.velocity[0];
+    sint32 factor = (sint16)effect.damping;
+    uint32 result = DampVelocityComponent(value, factor);
+    value = (sint16)effect.motion.velocity[1];
+    factor = (sint16)effect.damping;
+    effect.motion.velocity[0] = (uint16)result;
+    result = DampVelocityComponent(value, factor);
+    value = (sint16)effect.motion.velocity[2];
+    factor = (sint16)effect.damping;
+    effect.motion.velocity[1] = (uint16)result;
+    result = DampVelocityComponent(value, factor);
+    effect.motion.velocity[2] = (uint16)result;
     return result;
 }
 
-void EmitWaterRipple(uint32 position, uint32 parameters, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x80045900, "SLUS_008.06");
-    SpawnWaterRipple(position, parameters, guest_stack - 0x18);
-}
-
-uint32 SpawnWaterDroplet(const uint16 position[3], const uint16 *velocity, uint32 surface_height, uint32 guest_stack)
+EffectState *EffectPool::SpawnWaterDroplet(const uint16 position[3], const uint16 *velocity, uint32 surface_height)
 {
     FUNCTION_MARKER(0x800453a0, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x20;
-    uint32 parameters = named_resources.Get(G3ResourceWaterfx);
-    return SpawnWaterParticle(position, velocity, droplet_acceleration, surface_height, parameters, 2, frame);
+    uint32 parameters = named_res.Get(ResourceWaterfx);
+    return this->SpawnWaterParticle(position, velocity, droplet_acceleration, surface_height, parameters, 2);
 }
 
-uint32 SpawnRisingBubble(const uint16 position[3], uint32 surface_height, uint32 guest_stack)
+uint32 EffectPool::SpawnRisingBubble(const uint16 position[3], uint32 surface_height)
 {
     FUNCTION_MARKER(0x800453d0, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x20;
-    uint32 parameters = named_resources.Get(G3ResourceWaterfx);
-    uint32 effect = SpawnWaterParticle(position, 0, bubble_acceleration, surface_height, parameters, 3, frame);
+    uint32 parameters = named_res.Get(ResourceWaterfx);
+    EffectState *effect = this->SpawnWaterParticle(position, 0, bubble_acceleration, surface_height, parameters, 3);
     if (effect == 0)
         return 0;
-    uint32 flags = r_u32(effect + 0xc);
-    w_u16(effect + 0x26, 0);
-    w_u16(effect + 0x36, 0);
-    w_u32(effect + 0xc, flags | 0x2000);
+    EffectState &effect_state = *effect;
+    uint32 flags = effect_state.flags;
+    effect_state.vertices[0].coord[1] = 0;
+    effect_state.vertices[2].coord[1] = 0;
+    effect_state.flags = flags | 0x2000;
     uint32 random = game_random.Next();
-    w_u16(effect + 0x48, (random & 0x1f) + 0x20);
-    w_u16(effect + 0x4a, 0x2000);
-    w_u32(effect + 0x10, 0x80044f14);
+    effect_state.parameters[2] = (uint16)((random & 0x1f) + 0x20);
+    effect_state.parameters[3] = 0x2000;
+    effect_state.update = EffectState::UpdateRisingBubble;
     return 0x80044f14;
 }
 
-uint32 SpawnAirpodParticle(const uint16 position[3], const uint16 *velocity, const uint16 *acceleration, uint32 factor, uint32 lifetime, uint32 size, uint32 guest_stack)
+uint32 EffectPool::SpawnAirpodParticle(const uint16 position[3], const uint16 *velocity, const uint16 *acceleration, uint32 factor, uint32 lifetime, uint32 size)
 {
     FUNCTION_MARKER(0x80045448, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x30;
-    uint32 parameters = named_resources.Get(G3ResourceWaterfx);
-    uint32 effect = SpawnWaterParticle(position, velocity, acceleration, 0, parameters, 3, frame);
+    uint32 parameters = named_res.Get(ResourceWaterfx);
+    EffectState *effect = this->SpawnWaterParticle(position, velocity, acceleration, 0, parameters, 3);
     if (effect == 0)
         return 0;
-    uint32 game = game_progress.game_root_address;
-    uint32 storage = r_u32(effect + 0x14);
-    uint32 transform = r_u32(game + 0x4c);
-    BuildBillboardMatrix((uint8 *)psx_addr(storage + 0xc, 32), (const uint8 *)psx_addr(transform, 6), (const uint8 *)psx_addr(effect + 0x1c, 6), 0);
-    uint32 flags = r_u32(effect + 0xc);
-    w_u16(effect + 0x26, size);
-    w_u16(effect + 0x36, size);
-    w_u16(effect + 0x48, lifetime);
-    w_u32(effect + 0x10, 0x80044f7c);
-    w_u16(effect + 0x58, factor);
-    w_u32(effect + 0xc, flags | 0x2000);
+    EffectState &effect_state = *effect;
+    EffectOrigin(effect_state.position).BuildBillboardMatrix(effect_state.transform->matrix, game_progress.camera_aim.position.component, 0);
+    uint32 flags = effect_state.flags;
+    effect_state.vertices[0].coord[1] = (uint16)size;
+    effect_state.vertices[2].coord[1] = (uint16)size;
+    effect_state.parameters[2] = (uint16)lifetime;
+    effect_state.update = EffectState::UpdateAirpodParticle;
+    effect_state.damping = (uint16)factor;
+    effect_state.flags = flags | 0x2000;
     return 0x80044f7c;
 }
 
-uint32 SpawnWaterFanParticle(const uint16 position[3], const uint16 *velocity, const uint16 *acceleration, uint32 object, uint32 lifetime, uint32 size, uint32 guest_stack)
+uint32 EffectPool::SpawnWaterFanParticle(const uint16 position[3], const uint16 *velocity, const uint16 *acceleration, ObjectSlot &fan, uint32 lifetime, uint32 size)
 {
     FUNCTION_MARKER(0x800454f4, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x30;
-    uint32 parameters = named_resources.Get(G3ResourceWaterfx);
-    uint32 effect = SpawnWaterParticle(position, velocity, acceleration, 0, parameters, 3, frame);
+    uint32 parameters = named_res.Get(ResourceWaterfx);
+    EffectState *effect = this->SpawnWaterParticle(position, velocity, acceleration, 0, parameters, 3);
     if (effect == 0)
         return 0;
-    uint32 game = game_progress.game_root_address;
-    uint32 storage = r_u32(effect + 0x14);
-    uint32 transform = r_u32(game + 0x4c);
-    BuildBillboardMatrix((uint8 *)psx_addr(storage + 0xc, 32), (const uint8 *)psx_addr(transform, 6), (const uint8 *)psx_addr(effect + 0x1c, 6), 0);
-    uint32 flags = r_u32(effect + 0xc);
-    w_u16(effect + 0x26, size);
-    w_u16(effect + 0x36, size);
-    w_u16(effect + 0x48, lifetime);
-    w_u32(effect + 0x10, 0x8004502c);
-    w_u32(effect + 0x5c, object);
-    w_u32(effect + 0xc, flags | 0x2000);
+    EffectState &effect_state = *effect;
+    EffectOrigin(effect_state.position).BuildBillboardMatrix(effect_state.transform->matrix, game_progress.camera_aim.position.component, 0);
+    uint32 flags = effect_state.flags;
+    effect_state.vertices[0].coord[1] = (uint16)size;
+    effect_state.vertices[2].coord[1] = (uint16)size;
+    effect_state.parameters[2] = (uint16)lifetime;
+    effect_state.update = EffectState::UpdateWaterFanParticle;
+    effect_state.fan = &fan;
+    effect_state.flags = flags | 0x2000;
     return 0x8004502c;
 }
 
-void EmitWaterSpray(uint32 position, sint32 count, uint32 radius, uint32 parameters, uint32 guest_stack)
+void EffectPool::EmitWaterSpray(const sint16 position[3], sint32 count, uint32 radius, uint32 parameters)
 {
     FUNCTION_MARKER(0x800455a0, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x48;
     uint32 selector = 0;
     if (parameters == 0)
     {
-        parameters = named_resources.Get(G3ResourceWaterfx);
+        parameters = named_res.Get(ResourceWaterfx);
         selector = 2;
     }
     if (parameters == 0 || count <= 0)
@@ -472,45 +337,136 @@ void EmitWaterSpray(uint32 position, sint32 count, uint32 radius, uint32 paramet
         random = game_random.Next();
         remainder = vertical_range == 0 ? random : (uint32)((sint64)(sint32)random % vertical_range);
         velocity[2] = (uint16)(remainder + (uint32)vertical_base);
-        uint32 surface_height = (uint32)r_s16(position + 4);
-        uint16 particle_position[3];
-        particle_position[0] = r_u16(position);
-        particle_position[1] = r_u16(position + 0x2);
-        particle_position[2] = (uint16)surface_height;
-        SpawnWaterParticle(particle_position, velocity, droplet_acceleration, surface_height, parameters, selector, frame);
+        uint32 surface_height = (uint32)position[2];
+        uint16 particle_pos[3];
+        particle_pos[0] = (uint16)position[0];
+        particle_pos[1] = (uint16)position[1];
+        particle_pos[2] = (uint16)surface_height;
+        this->SpawnWaterParticle(particle_pos, velocity, droplet_acceleration, surface_height, parameters, selector);
     }
 }
 
-uint32 UpdateWaterFanParticle(uint32 effect, uint32 pool, uint32 guest_stack)
+void EffectPool::SpawnWaterRipple(const sint16 position[3], uint32 parameters)
+{
+    FUNCTION_MARKER(0x80045804, "SLUS_008.06");
+    if (parameters == 0)
+        return;
+    const LevelResource &res = *level_res.Resource(parameters);
+    sint32 count = (sint16)res.model_count;
+    uint32 desc = res.ModelEntry(count >= 2 ? 1 : 0);
+    uint32 payload = level_res.Model(desc).faces;
+    EffectSpawnArguments arguments = {0, EffectState::InitializeQuadParticle, EffectState::UpdateWaterRipple, 0, 0xffffffffu};
+    uint16 particle_pos[3];
+    particle_pos[0] = (uint16)position[0];
+    particle_pos[1] = (uint16)position[1];
+    particle_pos[2] = (uint16)position[2];
+    EffectState *effect = this->SpawnParticle(desc, payload, particle_pos, 0, arguments);
+    if (effect == 0)
+        return;
+    if (!BindWaterAnimation(*effect, parameters, desc))
+        effect->lifetime_or_height = (uint16)(30);
+}
+
+void EffectPool::EmitWaterRipple(const sint16 position[3], uint32 parameters)
+{
+    FUNCTION_MARKER(0x80045900, "SLUS_008.06");
+    this->SpawnWaterRipple(position, parameters);
+}
+
+uint32 EffectState::UpdateWaterFanParticle(EffectState &effect, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x8004502c, "SLUS_008.06");
     uint32 frame = guest_stack - 0x18;
-    uint32 remaining = r_u16(effect + 0x48);
-    uint32 object = r_u32(effect + 0x5c);
+    uint32 remaining = effect.parameters[2];
+    ObjectSlot *fan = effect.fan;
     --remaining;
-    w_u16(effect + 0x48, remaining);
+    effect.parameters[2] = (uint16)remaining;
     if ((sint16)remaining <= 0)
-        return ReleaseEffect(effect, pool);
-    uint32 target = r_u32(object + 0xec);
-    if (target != 0)
-        return G3DispatchTimedObjectCallback(target, object, 0, 1000, effect, frame);
-    return target;
+        return game_progress.effect_pool.ReleaseEffect(effect);
+    ObjectEventHandler target = ObjectSlot::Checked(fan).state.render.event_handler;
+    if (!target.Empty())
+        return target.Invoke(fan, 0, 1000, effect, frame);
+    return target.Token();
 }
 
-uint32 UpdateWaterRipple(uint32 effect, uint32 pool)
+uint32 EffectState::UpdateWaterImpact(EffectState &effect, uint32)
+{
+    FUNCTION_MARKER(0x8004508c, "SLUS_008.06");
+    uint32 flags = effect.flags;
+    effect.flags = flags | 0x10000;
+    effect.GrowWaterParticle();
+    sint32 height = (sint16)effect.vertices[0].coord[2];
+    sint32 limit = (sint16)effect.parameters[3];
+    if (height == limit)
+        return game_progress.effect_pool.ReleaseEffect(effect);
+    uint32 result = (uint32)height << 7;
+    if (limit != 0)
+    {
+        sint32 quotient = (height * 128) / limit;
+        uint32 intensity = 127 - (uint32)quotient;
+        uint32 components = intensity | (intensity << 16) | (intensity << 8);
+        uint32 color = effect.color_command;
+        result = (color & 0xfe000000) | components;
+        effect.color_command = result;
+    }
+    return result;
+}
+
+uint32 EffectState::UpdateWaterParticle(EffectState &effect, uint32 guest_stack)
+{
+    FUNCTION_MARKER(0x8004512c, "SLUS_008.06");
+    EffectOrigin(effect.position).BuildBillboardMatrix(effect.transform->matrix, game_progress.camera_aim.position.component, 0);
+    sint32 before_height = (sint16)effect.position[2];
+    sint32 before_limit = (sint16)effect.lifetime_or_height;
+    uint32 before = before_height < before_limit;
+    effect.AdvanceMotion();
+    sint32 height = (sint16)effect.position[2];
+    sint32 limit = (sint16)effect.lifetime_or_height;
+    uint32 result = height < limit;
+    uint32 reset_height = effect.lifetime_or_height;
+    if (before == result)
+        return result;
+    uint32 parameters = effect.parameters[0] | ((uint32)effect.parameters[1] << 16);
+    effect.position[2] = (uint16)reset_height;
+    if (parameters != 0)
+    {
+        uint32 desc = level_res.Resource(parameters)->ModelEntry(0);
+        uint32 data = level_res.Model(desc).faces;
+        EffectSpawnArguments arguments = {0, EffectState::InitializeQuadParticle, EffectState::UpdateWaterImpact, 0, 0};
+        uint16 particle_pos[3];
+        particle_pos[0] = effect.position[0];
+        particle_pos[1] = effect.position[1];
+        particle_pos[2] = effect.position[2];
+        EffectState *child = game_progress.effect_pool.SpawnParticle(desc, data, particle_pos, 0, arguments);
+        if (child != 0)
+        {
+            uint32 random = game_random.Next() & 0xfff;
+            EffectState &child_effect = *child;
+            child_effect.vertices[0].coord[2] = (uint16)(random >> 1);
+            uint32 flags = child_effect.flags;
+            child_effect.flags = flags | 0x10000;
+            child_effect.vertices[2].coord[2] = (uint16)(random >> 2);
+            child_effect.parameters[2] = (uint16)((random >> 3) + 1);
+            child_effect.parameters[3] = (uint16)(random * 3);
+        }
+    }
+    return game_progress.effect_pool.ReleaseEffect(effect);
+}
+
+uint32 EffectState::UpdateWaterRipple(EffectState &effect, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x800456ec, "SLUS_008.06");
-    UpdateParticleLifetime(effect, pool);
-    const uint32 offsets[12] = {0x24, 0x26, 0x28, 0x2c, 0x2e, 0x30, 0x34, 0x36, 0x38, 0x3c, 0x3e, 0x40};
-    sint32 coordinate = r_s16(effect + offsets[0]);
+    EffectState::UpdateParticleLifetime(effect, guest_stack);
+    sint32 coord = (sint16)effect.vertices[0].coord[0];
     sint32 result = 0;
     for (uint32 index = 0; index < 12; ++index)
     {
-        sint32 product = coordinate * 7;
-        sint32 next = index + 1 < 12 ? r_s16(effect + offsets[index + 1]) : 0;
+        sint32 product = coord * 7;
+        uint32 next_idx = index + 1;
+        sint32 next = next_idx < 12 ? (sint16)effect.vertices[next_idx / 3].coord[next_idx % 3] : 0;
         result = product >> 3;
-        w_u16(effect + offsets[index], (uint32)result);
-        coordinate = next;
+        effect.vertices[index / 3].coord[index % 3] = (uint16)result;
+        coord = next;
     }
     return (uint32)result;
 }

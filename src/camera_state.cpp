@@ -1,48 +1,40 @@
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
+#include "object_pool.h"
 #include "xport.h"
 #include "psx.h"
 #include "game_functions.h"
+#include "script_suspension.h"
 
-void G3RelativeOrbitCameraState::Reset()
+void RelativeOrbitCameraState::Reset()
 {
     FUNCTION_MARKER(0x8004E790, "SLUS_008.06");
     this->Clear();
 }
 
-uint32 G3RelativeOrbitCameraState::Initialize(uint32 object, uint32 initial_mode)
+uint32 RelativeOrbitCameraState::Initialize(uint32 initial_mode)
 {
     FUNCTION_MARKER(0x8004E7BC, "SLUS_008.06");
     this->Clear();
-    uint32 player = player_lifecycle.object_address;
     this->mode = initial_mode;
-    uint32 words[2];
-    for (uint32 index = 0; index < 2; ++index)
+    for (uint32 index = 0; index < 4; ++index)
     {
-        uint32 source = object + 0x10 + index * 4;
-        uint32 high_address = source + 3;
-        uint32 high_lane = high_address & 3;
-        uint32 high = r_masked_u32(high_address & 0xfffffffc, (1u << (high_lane + 1)) - 1);
-        uint32 low_lane = source & 3;
-        uint32 low = r_masked_u32(source & 0xfffffffc, (15u << low_lane) & 15);
-        words[index] = low_lane == 0 ? low : (high << ((3 - high_lane) * 8)) | (low >> (low_lane * 8));
-    }
-    for (uint32 index = 0; index < 2; ++index)
-    {
-        this->rotation[index] = words[index];
+        rotation[index] = (uint16)game_progress.camera_aim.target_angles.component[index];
     }
     uint32 result = 0;
     for (uint32 index = 0; index < 3; ++index)
     {
-        uint32 coordinate = r_u16(object + index * 2);
-        uint32 previous = r_u16(player + 0x58 + index * 2);
-        result = coordinate - previous;
+        uint32 coord = (uint16)game_progress.camera_aim.position.component[index];
+        uint32 previous = (uint16)player_lifecycle.default_slot.state.render.pose.pos.component[index];
+        result = coord - previous;
         this->offset[index] = (uint16)result;
     }
     return result;
 }
 
-uint32 G3RelativeOrbitCameraState::Update(uint32 object)
+uint32 RelativeOrbitCameraState::Update()
 {
     FUNCTION_MARKER(0x8004E860, "SLUS_008.06");
     uint32 positive = game_progress.camera_input_positive;
@@ -53,51 +45,47 @@ uint32 G3RelativeOrbitCameraState::Update(uint32 object)
         delta = 0xffffffe0;
     if (delta != 0)
     {
-        uint32 angle = (uint16)this->rotation[1];
-        this->rotation[1] = (this->rotation[1] & 0xffff0000u) | (uint16)(angle + delta);
-        G3VectorRotateXY((uint8 *)this->offset, delta);
+        rotation[2] = (uint16)(rotation[2] + delta);
+        RotateVectorXY(this->offset, delta);
     }
-    uint8 camera_pose[20];
+    CameraPose camera_pose;
     uint16 difference[3];
-    uint32 player = player_lifecycle.object_address;
+    ObjectSlot *player = &player_lifecycle.default_slot;
     uint32 offset = this->offset[0];
-    uint32 coordinate = r_u16(player + 0x58);
-    WriteLe16(camera_pose, (uint16)(coordinate + offset));
-    coordinate = r_u16(player + 0x5a);
+    uint32 coord = (uint16)player->state.render.pose.pos.xyz.x;
+    camera_pose.position[0] = (uint16)(coord + offset);
+    coord = (uint16)player->state.render.pose.pos.xyz.y;
     offset = this->offset[1];
-    WriteLe16(camera_pose + 2, (uint16)(coordinate + offset));
-    coordinate = r_u16(player + 0x5c);
+    camera_pose.position[1] = (uint16)(coord + offset);
+    coord = (uint16)player->state.render.pose.pos.xyz.z;
     offset = this->offset[2];
-    player = player_lifecycle.object_address;
-    WriteLe16(camera_pose + 4, (uint16)(coordinate + offset));
-    uint32 words[2];
-    for (uint32 index = 0; index < 2; ++index)
+    player = &player_lifecycle.default_slot;
+    camera_pose.position[2] = (uint16)(coord + offset);
+    for (uint32 index = 0; index < 4; ++index)
     {
-        words[index] = this->rotation[index];
+        camera_pose.angles[index] = rotation[index];
     }
-    for (uint32 index = 0; index < 2; ++index)
-        WriteLe32(camera_pose + 12 + index * 4, words[index]);
     for (uint32 index = 0; index < 3; ++index)
     {
-        coordinate = ReadLe16(camera_pose + index * 2);
-        uint32 previous = r_u16(player + 0x58 + index * 2);
-        difference[index] = (uint16)(coordinate - previous);
+        coord = camera_pose.position[index];
+        uint32 previous = (uint16)player->state.render.pose.pos.component[index];
+        difference[index] = (uint16)(coord - previous);
     }
-    G3VectorLength((const uint8 *)difference);
-    return game_progress.ApplyCameraPose(object, camera_pose);
+    FixedVectorLength(difference[0], difference[1], difference[2]);
+    return game_progress.ApplyCameraPose(camera_pose, true);
 }
 
-uint32 G3RelativeOrbitCameraState::HandleEvent(uint32 object, uint32 event, uint32 payload)
+uint32 RelativeOrbitCameraState::HandleEvent(uint32 event, uint32 payload)
 {
     FUNCTION_MARKER(0x8004E994, "SLUS_008.06");
     if (event == 1)
     {
-        this->Update(object);
+        this->Update();
         return 1;
     }
     if (event == 0)
     {
-        this->Initialize(object, payload);
+        this->Initialize(payload);
         return 1;
     }
     if (event == 6)
@@ -108,7 +96,7 @@ uint32 G3RelativeOrbitCameraState::HandleEvent(uint32 object, uint32 event, uint
     return event == 9;
 }
 
-uint32 G3CameraSearch::Advance()
+uint32 CameraSearch::Advance()
 {
     FUNCTION_MARKER(0x80052bac, "SLUS_008.06");
     uint32 step = this->step;
@@ -129,10 +117,10 @@ uint32 G3CameraSearch::Advance()
         if (limit < (sint32)next)
             return 1;
     }
-    uint32 flags = game_progress.camera_motion_flags;
+    uint32 flags = game_progress.follow_camera.motion_flags;
     if ((flags & 0x80) == 0)
     {
-        game_progress.camera_motion_flags = flags | 0x80;
+        game_progress.follow_camera.motion_flags = flags | 0x80;
         uint32 reversed = 0 - this->step;
         this->step = reversed;
         uint32 increment = (sint32)reversed > 0 ? 0x155 : 0xfffffeab;
@@ -145,7 +133,7 @@ uint32 G3CameraSearch::Advance()
     }
     if ((flags & 0x100) == 0)
     {
-        game_progress.camera_motion_flags = flags | 0x100;
+        game_progress.follow_camera.motion_flags = flags | 0x100;
         uint32 reversed = 0 - this->step;
         this->step = reversed;
         uint32 increment = (sint32)reversed > 0 ? 0x400 : 0xfffffc00;
@@ -159,7 +147,7 @@ uint32 G3CameraSearch::Advance()
     if ((flags & 0x2000) != 0)
         return 0x2000;
     uint32 diagnostic = game_progress.camera_options;
-    game_progress.camera_motion_flags = flags | 0x2000;
+    game_progress.follow_camera.motion_flags = flags | 0x2000;
     uint32 result = diagnostic & 0x80;
     if (result != 0)
     {
@@ -171,66 +159,131 @@ uint32 G3CameraSearch::Advance()
     return result;
 }
 
-uint32 G3CameraSearch::Begin(uint32 direction)
+uint32 CameraSearch::Begin(uint32 direction)
 {
     FUNCTION_MARKER(0x80052ce8, "SLUS_008.06");
-    sint32 signed_direction = (sint32)(direction << 16) >> 16;
-    uint32 increment = signed_direction == 1 ? 0x155 : 0xfffffeab;
-    uint32 limit = signed_direction == 1 ? 0x400 : 0xfffffc00;
+    sint32 signed_dir = (sint32)(direction << 16) >> 16;
+    uint32 increment = signed_dir == 1 ? 0x155 : 0xfffffeab;
+    uint32 limit = signed_dir == 1 ? 0x400 : 0xfffffc00;
     this->increment = increment;
     this->limit = limit;
     this->step = increment;
     uint32 value = this->increment;
     this->angle = value;
-    uint32 result = game_progress.camera_motion_flags | 0x60;
-    game_progress.camera_motion_flags = result;
+    uint32 result = game_progress.follow_camera.motion_flags | 0x60;
+    game_progress.follow_camera.motion_flags = result;
     return result;
 }
 
-uint32 G3CameraSearch::SetTarget(const uint8 *origin, const uint8 *target, const uint8 *pivot, uint32 guest_stack)
+uint32 CameraSearch::SetTarget(const uint16 *origin, const uint16 *target, const uint16 *pivot, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x80052d44, "SLUS_008.06");
-    uint32 flags = game_progress.camera_motion_flags;
+    uint32 flags = game_progress.follow_camera.motion_flags;
     uint32 frame = guest_stack - 0x38;
-    game_progress.camera_motion_flags = flags | 0x1000;
+    game_progress.follow_camera.motion_flags = flags | 0x1000;
     for (uint32 axis = 0; axis < 2; ++axis)
     {
         uint32 position = this->visible_point[axis];
-        uint32 base = ((uint32)origin[axis * 2] | ((uint32)origin[axis * 2 + 1] << 8));
+        uint32 base = origin[axis];
         this->offset[axis] = (uint16)(position - base);
     }
-    uint32 position_z = this->visible_point[2];
-    uint32 origin_z = ((uint32)origin[4] | ((uint32)origin[5] << 8));
+    uint32 pos_z = this->visible_point[2];
+    uint32 oz = origin[2];
     uint32 x = this->offset[0];
-    this->offset[2] = (uint16)(position_z - origin_z);
+    this->offset[2] = (uint16)(pos_z - oz);
     uint32 y = this->offset[1];
     uint32 signed_x = (uint32)((sint32)(x << 16) >> 16);
     uint32 signed_y = (uint32)((sint32)(y << 16) >> 16);
-    uint32 angle = G3AngleFromXY(signed_y, signed_x) & 0xfff;
+    uint32 angle = AngleFromXY(signed_y, signed_x) & 0xfff;
     this->desired = angle;
     if (angle >= 0x800)
         this->desired = angle - 0x1000;
-    uint32 start = (uint16)game_progress.camera_motion_tilt;
+    uint32 start = (uint16)game_progress.follow_camera.motion_yaw;
     sint32 finish = (sint16)this->desired;
-    sint32 radius = (sint16)game_progress.camera_motion_radius;
+    sint32 radius = (sint16)game_progress.follow_camera.motion_radius;
     uint32 start_angle = (uint32)((sint32)((start - 0x400) << 16) >> 16);
-    uint32 target_z = ((uint32)target[4] | ((uint32)target[5] << 8));
-    origin_z = ((uint32)origin[4] | ((uint32)origin[5] << 8));
-    uint32 height = (uint32)((sint32)((target_z - origin_z) << 16) >> 16);
-    uint32 result = G3Function800528F4(pivot, start_angle, (uint32)finish, (uint32)radius, (uint32)radius, height, frame);
+    uint32 target_z = target[2];
+    oz = origin[2];
+    uint32 height = (uint32)((sint32)((target_z - oz) << 16) >> 16);
+    uint32 result = col_state.IsCameraArcClear(pivot, start_angle, (uint32)finish, (uint32)radius, (uint32)radius, height, frame);
     if (result == 0)
     {
-        flags = game_progress.camera_motion_flags;
+        flags = game_progress.follow_camera.motion_flags;
         result = flags | 0x400;
-        game_progress.camera_motion_flags = result;
+        game_progress.follow_camera.motion_flags = result;
     }
     return result;
 }
 
-uint32 G3CameraTrackingInput::ApplyRotation(const uint8 *position, const uint8 *pivot, uint8 *output, uint32 guest_stack)
+uint32 CameraTrackingInput::CheckOverride(const uint16 *pivot, const uint16 *point, uint32 guest_stack)
+{
+    FUNCTION_MARKER(0x80052e74, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x80;
+    uint32 options = game_progress.camera_options;
+    if ((options & 0x100000) != 0)
+        return 0;
+    if (this->turn_speed == 0)
+        return 0;
+    CameraContact contact;
+    if (!contact.Query(frame))
+        return 0;
+    const uint16 *event_point = contact.position;
+    uint16 projection[3];
+    uint16 proj_radius;
+    uint16 difference[3];
+    uint16 near_offset[3];
+    uint16 far_offset[3];
+    uint16 ray_start[3];
+    uint16 ray_end[4];
+    uint32 radius = contact.radius;
+    ComputeCameraProjection(projection, proj_radius, pivot, point);
+    uint32 x = event_point[0];
+    uint32 point_x = point[0];
+    difference[0] = (uint16)(x - point_x);
+    uint32 y = event_point[1];
+    uint32 point_y = point[1];
+    difference[2] = 0;
+    difference[1] = (uint16)(y - point_y);
+    uint32 signed_radius = (uint32)((sint32)(radius << 16) >> 16);
+    ScaleVectorToLength(near_offset, signed_radius, difference[0], difference[1], difference[2]);
+    uint32 length = proj_radius + 50;
+    length = (uint32)((sint32)(length << 16) >> 16);
+    ScaleVectorToLength(far_offset, length, difference[0], difference[1], difference[2]);
+    sint32 direction = (sint32)this->turn_speed;
+    uint32 angle = direction > 0 ? 0xfffffc00 : 0x400;
+    RotateVectorXY(near_offset, angle);
+    RotateVectorXY(far_offset, angle);
+    x = near_offset[0];
+    uint32 base_x = event_point[0];
+    uint32 base_y = event_point[1];
+    uint32 base_z = event_point[2];
+    ray_start[0] = (uint16)(x + base_x);
+    y = near_offset[1];
+    uint32 z = near_offset[2];
+    ray_start[1] = (uint16)(y + base_y);
+    x = far_offset[0];
+    base_x = projection[0];
+    ray_start[2] = (uint16)(z + base_z);
+    y = far_offset[1];
+    base_y = projection[1];
+    ray_end[0] = (uint16)(x + base_x);
+    z = far_offset[2];
+    ray_end[1] = (uint16)(y + base_y);
+    base_z = projection[2];
+    ray_end[2] = (uint16)(z + base_z);
+    const TerrainHeader &world = level_res.Terrain(game_progress.level_bindings.Level().root);
+    uint32 result = col_state.TraceTerrain(world, ray_end, ray_start, 1, 0, 0x1d529e8, frame);
+    for (uint32 axis = 0; axis < 3; ++axis)
+    {
+        uint32 coord = ray_end[axis];
+        this->target[axis] = (uint16)coord;
+    }
+    return result != 0 ? 1 : 0;
+}
+
+uint32 CameraTrackingInput::ApplyRotation(const uint16 *position, const uint16 *pivot, uint16 *output)
 {
     FUNCTION_MARKER(0x8005309c, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x38;
     uint16 relative[3];
     uint16 rotated[3];
     bool left = false;
@@ -240,11 +293,11 @@ uint32 G3CameraTrackingInput::ApplyRotation(const uint8 *position, const uint8 *
     uint32 flags = this->flags;
     if ((flags & 0xc0) != 0)
     {
-        uint32 camera_flags = game_progress.camera_motion_flags;
+        uint32 camera_flags = game_progress.follow_camera.motion_flags;
         if ((camera_flags & 2) != 0)
             this->flags = flags & 0xffffff3f;
     }
-    uint32 camera_flags = game_progress.camera_motion_flags;
+    uint32 camera_flags = game_progress.follow_camera.motion_flags;
     bool reset = (camera_flags & 0x18) != 0;
     if (!reset)
     {
@@ -264,8 +317,8 @@ uint32 G3CameraTrackingInput::ApplyRotation(const uint8 *position, const uint8 *
     }
     if (game_progress.camera_input_positive == 0 && game_progress.camera_input_negative == 0)
     {
-        camera_flags = game_progress.camera_motion_flags;
-        game_progress.camera_motion_flags = camera_flags & 0xffffffe7;
+        camera_flags = game_progress.follow_camera.motion_flags;
+        game_progress.follow_camera.motion_flags = camera_flags & 0xffffffe7;
         flags = this->flags;
         this->flags = flags & 0xfffffffe;
     }
@@ -292,7 +345,7 @@ uint32 G3CameraTrackingInput::ApplyRotation(const uint8 *position, const uint8 *
                 left_tap = true;
             else
             {
-                uint32 delay = r_u32(0x8009eae0);
+                uint32 delay = game_progress.camera_tuning.double_tap_delay;
                 this->negative_timer = 0;
                 this->positive_timer = delay;
             }
@@ -316,7 +369,7 @@ uint32 G3CameraTrackingInput::ApplyRotation(const uint8 *position, const uint8 *
                 right_tap = true;
             else
             {
-                uint32 delay = r_u32(0x8009eae0);
+                uint32 delay = game_progress.camera_tuning.double_tap_delay;
                 this->positive_timer = 0;
                 this->negative_timer = delay;
             }
@@ -324,7 +377,7 @@ uint32 G3CameraTrackingInput::ApplyRotation(const uint8 *position, const uint8 *
         this->negative_hold = 0;
     }
     uint32 options = game_progress.camera_options;
-    camera_flags = game_progress.camera_motion_flags;
+    camera_flags = game_progress.follow_camera.motion_flags;
     bool allowed = (options & 0x20000) == 0 && (camera_flags & 0x440) == 0;
     flags = this->flags;
     if ((flags & 1) != 0)
@@ -354,23 +407,23 @@ uint32 G3CameraTrackingInput::ApplyRotation(const uint8 *position, const uint8 *
         flags = this->flags;
         uint32 cleared = flags & 0xffffff03;
         this->flags = cleared;
-        uint32 selected;
+        uint32 sel;
         if (right_tap)
         {
             this->flags = cleared | 8;
-            selected = game_progress.camera_motion_tilt - 1;
+            sel = game_progress.follow_camera.motion_yaw - 1;
         }
         else
         {
             this->flags = cleared | 4;
-            selected = game_progress.camera_motion_tilt + 0x400;
+            sel = game_progress.follow_camera.motion_yaw + 0x400;
         }
-        this->turn_angle = selected & 0xfffffc00;
-        selected = this->turn_angle;
-        uint32 speed = r_u32(0x8009eadc);
-        selected = (selected - 0x400) & 0xfff;
+        this->turn_angle = sel & 0xfffffc00;
+        sel = this->turn_angle;
+        uint32 speed = game_progress.camera_tuning.tap_turn_duration;
+        sel = (sel - 0x400) & 0xfff;
         this->turn_duration = speed;
-        this->turn_angle = selected;
+        this->turn_angle = sel;
     }
     uint32 rotation = 0;
     if (right || left)
@@ -378,24 +431,24 @@ uint32 G3CameraTrackingInput::ApplyRotation(const uint8 *position, const uint8 *
         uint32 difference[3];
         for (uint32 axis = 0; axis < 3; ++axis)
         {
-            uint32 current = ((uint32)position[axis * 2] | ((uint32)position[axis * 2 + 1] << 8));
-            uint32 center = ((uint32)pivot[axis * 2] | ((uint32)pivot[axis * 2 + 1] << 8));
+            uint32 current = position[axis];
+            uint32 center = pivot[axis];
             difference[axis] = current - center;
             relative[axis] = (uint16)difference[axis];
         }
         uint32 x = (uint32)((sint32)(difference[0] << 16) >> 16);
         uint32 y = (uint32)((sint32)(difference[1] << 16) >> 16);
-        uint32 angle = G3AngleFromXY(y, x);
+        uint32 angle = AngleFromXY(y, x);
         flags = this->flags;
         if ((flags & 0xfc) != 0)
         {
             sint32 desired = (sint16)this->turn_angle;
             uint32 current = (uint32)((sint32)(angle << 16) >> 16);
-            uint32 delta_bits = G3Function80038B48(current, (uint32)desired);
+            uint32 delta_bits = AngleDifference(current, (uint32)desired);
             sint32 delta = (sint32)(delta_bits << 16) >> 16;
             uint32 speed = this->turn_duration;
-            sint32 magnitude = delta < 0 ? -delta : delta;
-            if ((sint32)speed >= magnitude)
+            sint32 mag = delta < 0 ? -delta : delta;
+            if ((sint32)speed >= mag)
             {
                 flags = this->flags;
                 this->turn_speed = 0;
@@ -410,9 +463,9 @@ uint32 G3CameraTrackingInput::ApplyRotation(const uint8 *position, const uint8 *
         else
         {
             uint32 speed = this->turn_speed;
-            uint32 acceleration = r_u32(0x8009ead4);
+            uint32 acceleration = game_progress.camera_tuning.turn_acceleration;
             this->turn_speed = left ? speed + acceleration : speed - acceleration;
-            uint32 limit = r_u32(0x8009ead8);
+            uint32 limit = game_progress.camera_tuning.turn_speed_limit;
             speed = this->turn_speed;
             uint32 lower = 0 - limit;
             if ((sint32)lower < (sint32)speed)
@@ -429,239 +482,116 @@ uint32 G3CameraTrackingInput::ApplyRotation(const uint8 *position, const uint8 *
         {
             uint32 reduced = (uint32)((sint32)speed >> 1);
             this->turn_speed = reduced;
-            uint32 magnitude = (sint32)reduced < 0 ? 0 - reduced : reduced;
-            if ((sint32)magnitude < 4)
+            uint32 mag = (sint32)reduced < 0 ? 0 - reduced : reduced;
+            if ((sint32)mag < 4)
                 this->turn_speed = 0;
             rotation = (uint16)this->turn_speed;
         }
     }
     result = rotation << 16;
-    sint32 signed_rotation = (sint32)result >> 16;
-    if (signed_rotation == 0)
+    sint32 signed_rot = (sint32)result >> 16;
+    if (signed_rot == 0)
         return result;
     for (uint32 axis = 0; axis < 3; ++axis)
     {
-        uint32 current = ((uint32)position[axis * 2] | ((uint32)position[axis * 2 + 1] << 8));
-        uint32 center = ((uint32)pivot[axis * 2] | ((uint32)pivot[axis * 2 + 1] << 8));
+        uint32 current = position[axis];
+        uint32 center = pivot[axis];
         relative[axis] = (uint16)(current - center);
     }
-    G3VectorRotateXY((uint8 *)relative, (uint32)signed_rotation);
+    RotateVectorXY(relative, (uint32)signed_rot);
     uint32 x = relative[0];
-    uint32 center_x = ((uint32)pivot[0] | ((uint32)pivot[1] << 8));
+    uint32 center_x = pivot[0];
     uint32 rotated_x = x + center_x;
     uint32 y = relative[1];
     rotated[0] = (uint16)(rotated_x);
-    uint32 center_y = ((uint32)pivot[2] | ((uint32)pivot[3] << 8));
+    uint32 center_y = pivot[1];
     rotated[1] = (uint16)(y + center_y);
     uint32 z = relative[2];
-    uint32 center_z = ((uint32)pivot[4] | ((uint32)pivot[5] << 8));
+    uint32 center_z = pivot[2];
     rotated[2] = (uint16)(z + center_z);
-    uint32 old_x = ((uint32)position[0] | ((uint32)position[1] << 8));
-    output[0] = (uint8)(rotated_x - old_x);
-    output[1] = (uint8)((rotated_x - old_x) >> 8);
+    uint32 old_x = position[0];
+    output[0] = (uint16)(rotated_x - old_x);
     y = rotated[1];
-    uint32 old_y = ((uint32)position[2] | ((uint32)position[3] << 8));
-    output[2] = (uint8)(y - old_y);
-    output[3] = (uint8)((y - old_y) >> 8);
+    uint32 old_y = position[1];
+    output[1] = (uint16)(y - old_y);
     z = rotated[2];
-    uint32 old_z = ((uint32)position[4] | ((uint32)position[5] << 8));
+    uint32 old_z = position[2];
     result = z - old_z;
-    output[4] = (uint8)(result);
-    output[5] = (uint8)((result) >> 8);
+    output[2] = (uint16)result;
     return result;
 }
 
-uint32 G3CameraTrackingInput::CheckOverride(const uint8 *pivot, const uint8 *point, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x80052e74, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x80;
-    uint32 options = game_progress.camera_options;
-    if ((options & 0x100000) != 0)
-        return 0;
-    if (this->turn_speed == 0)
-        return 0;
-    uint32 object = game_progress.camera_tracking.object_address;
-    uint32 handler = r_u32(object + 0xec);
-    if (handler == 0)
-        return 0;
-    uint32 game = game_progress.game_root_address;
-    if (G3DispatchStateEvent(handler, object, game, 0x7e8, frame + 0x28, frame) == 0)
-        return 0;
-    uint32 source = frame + 0x28;
-    uint32 high_address = source + 3;
-    uint32 high_lane = high_address & 3;
-    uint32 high = r_masked_u32(high_address & 0xfffffffc, (1 << (high_lane + 1)) - 1);
-    uint32 low_lane = source & 3;
-    uint32 low = r_masked_u32(source & 0xfffffffc, (15 << low_lane) & 15);
-    uint32 copied = low_lane == 0 ? low : (high << ((3 - high_lane) * 8)) | (low >> (low_lane * 8));
-    sint32 tail = r_s16(frame + 0x2c);
-    uint16 event_point[3];
-    event_point[0] = (uint16)copied;
-    event_point[1] = (uint16)(copied >> 16);
-    event_point[2] = (uint16)tail;
-    uint16 projection[3];
-    uint16 projection_radius;
-    uint16 difference[3];
-    uint16 near_offset[3];
-    uint16 far_offset[3];
-    uint16 ray_start[3];
-    uint16 ray_end[4];
-    uint32 radius = r_u16(frame + 0x2e);
-    G3ComputeCameraProjection((uint8 *)projection, (uint8 *)&projection_radius, pivot, point, frame);
-    uint32 x = event_point[0];
-    uint32 point_x = ((uint32)point[0] | ((uint32)point[1] << 8));
-    difference[0] = (uint16)(x - point_x);
-    uint32 y = event_point[1];
-    uint32 point_y = ((uint32)point[2] | ((uint32)point[3] << 8));
-    difference[2] = 0;
-    difference[1] = (uint16)(y - point_y);
-    uint32 signed_radius = (uint32)((sint32)(radius << 16) >> 16);
-    G3VectorScaleToLength((uint8 *)near_offset, signed_radius, (const uint8 *)difference);
-    uint32 length = projection_radius + 50;
-    length = (uint32)((sint32)(length << 16) >> 16);
-    G3VectorScaleToLength((uint8 *)far_offset, length, (const uint8 *)difference);
-    sint32 direction = (sint32)this->turn_speed;
-    uint32 angle = direction > 0 ? 0xfffffc00 : 0x400;
-    G3VectorRotateXY((uint8 *)near_offset, angle);
-    G3VectorRotateXY((uint8 *)far_offset, angle);
-    x = near_offset[0];
-    uint32 base_x = event_point[0];
-    uint32 base_y = event_point[1];
-    uint32 base_z = event_point[2];
-    ray_start[0] = (uint16)(x + base_x);
-    y = near_offset[1];
-    uint32 z = near_offset[2];
-    ray_start[1] = (uint16)(y + base_y);
-    x = far_offset[0];
-    base_x = projection[0];
-    ray_start[2] = (uint16)(z + base_z);
-    y = far_offset[1];
-    base_y = projection[1];
-    ray_end[0] = (uint16)(x + base_x);
-    z = far_offset[2];
-    ray_end[1] = (uint16)(y + base_y);
-    base_z = projection[2];
-    game = game_progress.game_root_address;
-    ray_end[2] = (uint16)(z + base_z);
-    uint32 owner = r_u32(game + 0x48);
-    uint32 world = r_u32(owner);
-    uint32 result = G3Function8006238C(world, (uint8 *)ray_end, (const uint8 *)ray_start, 1, 0, 0x1d529e8, frame);
-    for (uint32 axis = 0; axis < 3; ++axis)
-    {
-        uint32 coordinate = ray_end[axis];
-        this->target[axis] = (uint16)coordinate;
-    }
-    return result != 0 ? 1 : 0;
-}
-
-uint32 GameProgress::ActivateCameraOverride(uint32 source)
-{
-    FUNCTION_MARKER(0x800560cc, "SLUS_008.06");
-    this->camera_override_active = 1;
-    this->SetCameraOverridePosition(source);
-    return 1;
-}
-
-uint32 GameProgress::CameraTransitionActive(void)
-{
-    FUNCTION_MARKER(0x80056924, "SLUS_008.06");
-    uint32 mode = this->camera_transition_mode;
-    return mode != 0 ? 1 : 0;
-}
-
-uint32 GameProgress::CancelCameraSearch(void)
-{
-    FUNCTION_MARKER(0x800524e4, "SLUS_008.06");
-    uint32 flags = this->camera_motion_flags;
-    this->camera_search.count = 0;
-    this->camera_motion_speed = (uint32)(0);
-    uint32 result = flags & 0xffffca1f;
-    this->camera_motion_flags = result;
-    return result;
-}
-
-uint32 GameProgress::SetCameraVector(uint32 position)
-{
-    FUNCTION_MARKER(0x8004DA68, "SLUS_008.06");
-    this->camera_vectors[2][0] = (uint16)(r_u16(position));
-    this->camera_vectors[2][1] = (uint16)(r_u16(position + 2));
-    uint32 z = r_u16(position + 4);
-    this->camera_vectors[2][2] = (uint16)(z);
-    return z;
-}
-
-uint32 G3CameraAnglesToRotation(const uint8 *angles, uint16 *output, uint32 guest_stack)
+static uint32 CameraAnglesToRotation(const sint16 (&angles)[4], uint16 *output)
 {
     FUNCTION_MARKER(0x8001FA7C, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x60;
     uint16 local_angles[4];
     for (uint32 index = 0; index < 4; ++index)
-        local_angles[index] = (uint16)ReadLe16(angles + (index << 1));
-    uint32 controls = (uint32)(sint32)(sint16)local_angles[3];
+    {
+        local_angles[index] = angles[index];
+    }
+    uint32 controls = ((sint16)local_angles[3]);
     uint32 swap = controls & 1;
-    uint32 repetition = (controls >> 1) & 1;
-    uint32 parity = (controls >> 2) & 1;
-    uint32 axis = G3EulerFirstAxis((controls >> 3) & 3);
-    uint32 next_axis = G3EulerNextAxis(axis + parity);
-    uint32 last_axis = G3EulerNextAxis(axis - (parity - 1));
+    uint32 repetition = controls >> 1 & 1;
+    uint32 parity = controls >> 2 & 1;
+    uint32 axis = EulerFirstAxis(controls >> 3 & 3);
+    uint32 next_axis = EulerNextAxis(axis + parity);
+    uint32 last_axis = EulerNextAxis(axis - (parity - 1));
     if (swap == 1)
     {
-        uint32 third = local_angles[2];
-        uint32 first = local_angles[0];
-        local_angles[0] = (uint16)(third);
-        local_angles[2] = (uint16)(first);
+        uint16 saved_x = local_angles[0];
+        local_angles[0] = local_angles[2];
+        local_angles[2] = saved_x;
     }
     if (parity == 1)
     {
-        uint32 second = local_angles[1];
-        local_angles[1] = (uint16)(0u - second);
+        local_angles[1] = (uint16)-local_angles[1];
     }
     uint32 x = local_angles[0];
     uint32 y = local_angles[1];
     uint32 z = local_angles[2];
-    x = (uint32)((sint32)(x << 16) >> 17);
-    y = (uint32)((sint32)(y << 16) >> 17);
-    z = (uint32)((sint32)(z << 16) >> 17);
-    uint32 cx = G3Function8005B470(x);
-    uint32 cy = G3Function8005B470(y);
-    uint32 cz = G3Function8005B470(z);
-    uint32 sx = G3Function8005B590(x);
-    uint32 sy = G3Function8005B590(y);
-    uint32 sz = G3Function8005B590(z);
+    x = ((sint32)(x << 16) >> 17);
+    y = ((sint32)(y << 16) >> 17);
+    z = ((sint32)(z << 16) >> 17);
+    uint32 cx = FixedCosine(x);
+    uint32 cy = FixedCosine(y);
+    uint32 cz = FixedCosine(z);
+    uint32 sx = FixedSine(x);
+    uint32 sy = FixedSine(y);
+    uint32 sz = FixedSine(z);
     uint32 product_cc = cx * cz;
     uint32 product_cs = cx * sz;
     uint32 product_sc = sx * cz;
     uint32 product_ss = sx * sz;
-    uint32 cc = (uint32)((sint32)product_cc >> 12);
-    uint32 cs = (uint32)((sint32)product_cs >> 12);
-    uint32 sc = (uint32)((sint32)product_sc >> 12);
-    uint32 ss = (uint32)((sint32)product_ss >> 12);
-    uint32 first;
-    uint32 second;
-    uint32 third;
-    uint32 scalar;
+    uint32 cc = ((sint32)product_cc >> 12);
+    uint32 cs = ((sint32)product_cs >> 12);
+    uint32 sc = ((sint32)product_sc >> 12);
+    uint32 ss = ((sint32)product_ss >> 12);
+    uint32 quat_axis;
+    uint32 quat_next;
+    uint32 quat_last;
+    uint32 quat_w;
     if (repetition == 1)
     {
-        first = cy * (cs + sc);
-        second = sy * (cc + ss);
-        third = sy * (cs - sc);
-        scalar = cy * (cc - ss);
+        quat_axis = cy * (cs + sc);
+        quat_next = sy * (cc + ss);
+        quat_last = sy * (cs - sc);
+        quat_w = cy * (cc - ss);
     }
     else
     {
-        first = cy * sc - sy * cs;
-        second = cy * ss + sy * cc;
-        third = cy * cs - sy * sc;
-        scalar = cy * cc + sy * ss;
+        quat_axis = cy * sc - sy * cs;
+        quat_next = cy * ss + sy * cc;
+        quat_last = cy * cs - sy * sc;
+        quat_w = cy * cc + sy * ss;
     }
     uint16 components[3];
-    components[axis] = (uint16)((sint32)first >> 12);
-    components[next_axis] = (uint16)((sint32)second >> 12);
-    components[last_axis] = (uint16)((sint32)third >> 12);
-    output[3] = (uint16)((sint32)scalar >> 12);
+    components[axis] = (uint16)((sint32)quat_axis >> 12);
+    components[next_axis] = (uint16)((sint32)quat_next >> 12);
+    components[last_axis] = (uint16)((sint32)quat_last >> 12);
+    output[3] = (uint16)((sint32)quat_w >> 12);
     if (parity == 1)
     {
-        components[next_axis] = (uint16)(0u - components[next_axis]);
+        components[next_axis] = (uint16)-components[next_axis];
     }
     uint32 component = components[0];
     output[0] = (uint16)component;
@@ -672,7 +602,7 @@ uint32 G3CameraAnglesToRotation(const uint8 *angles, uint16 *output, uint32 gues
     return component;
 }
 
-uint32 G3InitializeCameraRotation(uint16 *vector)
+static uint32 InitializeCameraRotation(uint16 (&vector)[4])
 {
     FUNCTION_MARKER(0x8002f744, "SLUS_008.06");
     vector[2] = 0;
@@ -682,54 +612,20 @@ uint32 G3InitializeCameraRotation(uint16 *vector)
     return 0x1000;
 }
 
-uint32 GameProgress::UpdateCameraMatrixScale(uint32 angle, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x80050A78, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x20;
-    sint32 scale = (sint16)this->camera_matrix_scale;
-    if (scale == 4096)
-    {
-        for (uint32 index = 0; index < 4; ++index)
-            this->camera_matrix_vectors[0][index] = this->camera_matrix_vectors[1][index];
-    }
-    else
-    {
-        uint32 matrix = game_progress.camera_active_matrix_address;
-        uint8 camera_angles[8];
-        G3MatrixToAngles((const uint8 *)psx_addr(matrix, 18), camera_angles, 0x15);
-        G3CameraAnglesToRotation(camera_angles, this->camera_matrix_vectors[0], frame);
-    }
-    if ((sint32)(angle << 16) < 0)
-        angle = 0u - angle;
-    uint32 signed_angle = (uint32)(sint32)(sint16)angle;
-    uint32 scaled = ((signed_angle << 4) - signed_angle) << 4;
-    if ((sint32)scaled < 0)
-        scaled += 4095;
-    uint32 divisor = (uint32)((sint32)scaled >> 12) + 16;
-    if (divisor == 0)
-        divisor = 1;
-    uint32 quotient = (uint32)((sint64)(sint32)signed_angle / (sint32)divisor);
-    this->camera_matrix_factor = (uint16)(quotient);
-    sint32 narrowed = (sint32)(sint16)quotient;
-    uint32 result = narrowed == 0 ? 4096u : (uint32)((sint64)4096 / narrowed);
-    this->camera_matrix_factor = (uint16)(result);
-    result = this->camera_matrix_factor;
-    this->camera_matrix_scale = (uint16)(result);
-    return result;
-}
-
 void GameProgress::ClearCameraBaseParameters()
 {
     camera_base_distance = 0;
     camera_base_pitch = 0;
     camera_bypass = 0;
-    camera_effect_timer = 0;
+    camera_modes.effect_timer = 0;
 }
 
 void GameProgress::ClearCameraClipBounds()
 {
     for (uint32 index = 0; index < 6; ++index)
+    {
         camera_clip_bounds[index] = 0;
+    }
 }
 
 void GameProgress::ClearCameraCoefficients()
@@ -737,95 +633,44 @@ void GameProgress::ClearCameraCoefficients()
     camera_gate = 0;
     camera_coefficient_padding = 0;
     for (uint32 index = 0; index < 4; ++index)
+    {
         camera_coefficients[index] = 0;
+    }
 }
 
 void GameProgress::ClearCameraHistory()
 {
     camera_idle_counter = 0;
-    camera_history_count = 0;
+    camera_modes.history_count = 0;
     camera_control_flags = 0;
     for (uint32 index = 0; index < 4; ++index)
-        camera_history[index] = 0;
+    {
+        camera_modes.history[index] = 0;
+    }
 }
 
 void GameProgress::ClearCameraInputTimers()
 {
-    camera_recovery_timer = 0;
+    camera_modes.recovery_timer = 0;
     camera_input_positive = 0;
     camera_input_negative = 0;
     camera_input_override = 0;
     camera_input_timeout = 0;
 }
 
-void GameProgress::ClearCameraMatrixParameters()
+void CameraViewMatrices::ClearRotationParameters()
 {
-    camera_matrix_scale = 0;
-    camera_matrix_parameter = 0;
+    rot_scale = 0;
+    rot_parameter = 0;
     for (uint32 vector = 0; vector < 2; ++vector)
-        for (uint32 component = 0; component < 4; ++component)
-            camera_matrix_vectors[vector][component] = 0;
-    camera_matrix_setting = 0;
-    camera_matrix_factor = 0;
-}
-
-void GameProgress::ClearCameraMotion()
-{
-    camera_motion_flags = 0;
-    camera_trace_direction = 0;
-    camera_trace_turn = 0;
-    for (uint32 axis = 0; axis < 3; ++axis)
-        camera_trace_delta[axis] = 0;
-    for (uint32 axis = 0; axis < 3; ++axis)
     {
-        camera_follow_position.current[axis] = 0;
-        camera_follow_position.previous[axis] = 0;
-        camera_follow_position.target[axis] = 0;
-        camera_follow_position.previous_target[axis] = 0;
+        for (uint32 component = 0; component < 4; ++component)
+        {
+            rots[vector][component] = 0;
+        }
     }
-    camera_target_moving = 0;
-    for (uint32 component = 0; component < 4; ++component)
-        camera_target_offset[component] = 0;
-    for (uint32 component = 0; component < 3; ++component)
-        camera_previous_position[component] = 0;
-    camera_search.count = 0;
-    camera_search.angle = 0;
-    camera_search.increment = 0;
-    camera_search.limit = 0;
-    camera_search.step = 0;
-    camera_search.desired = 0;
-    for (uint32 axis = 0; axis < 3; ++axis)
-        camera_search.offset[axis] = 0;
-    camera_search.padding = 0;
-    camera_vertical_speed = 0;
-    camera_previous_movement = 0;
-    camera_height_offset = 0;
-    camera_previous_z = 0;
-    camera_movement_timer = 0;
-    camera_input_hold_timer = 0;
-    camera_tracking_timer = 0;
-    camera_tracking_input.turn_angle = 0;
-    camera_tracking_input.turn_duration = 0;
-    camera_tracking_input.flags = 0;
-    camera_tracking_input.positive_hold = 0;
-    camera_tracking_input.negative_hold = 0;
-    camera_tracking_input.positive_timer = 0;
-    camera_tracking_input.negative_timer = 0;
-    camera_tracking_input.turn_speed = 0;
-    for (uint32 component = 0; component < 3; ++component)
-        camera_tracking_input.target[component] = 0;
-    camera_tracking_delay = 0;
-    camera_ceiling = 0;
-    camera_ceiling_target = 0;
-    camera_radius_limit = 0;
-    camera_motion_radius = 0;
-    camera_motion_radius_previous = 0;
-    camera_motion_height = 0;
-    camera_motion_heading = 0;
-    camera_motion_target_heading = 0;
-    camera_motion_distance = 0;
-    camera_motion_speed = 0;
-    camera_motion_tilt = 0;
+    rot_setting = 0;
+    rot_factor = 0;
 }
 
 void GameProgress::ClearCameraOptions()
@@ -842,22 +687,18 @@ void GameProgress::ClearCameraOverride()
 {
     camera_override_active = 0;
     for (uint32 component = 0; component < 3; ++component)
-        camera_override_position[component] = 0;
+    {
+        camera_override_pos[component] = 0;
+    }
 }
 
 void GameProgress::ClearCameraParameters()
 {
-    look_rotations.Clear();
+    look_rots.Clear();
     for (uint32 index = 0; index < 12; ++index)
     {
         camera_parameters[index] = 0;
     }
-}
-
-void GameProgress::ClearCameraPosition()
-{
-    for (uint32 index = 0; index < 4; ++index)
-        camera_position[index] = 0;
 }
 
 void GameProgress::ClearCameraPresets()
@@ -871,22 +712,28 @@ void GameProgress::ClearCameraPresets()
 
 void GameProgress::ClearCameraShakeAndCycle()
 {
-    camera_shake_frames = 0;
-    camera_shake_amplitude = 0;
+    camera_modes.shake_frames = 0;
+    camera_modes.shake_amplitude = 0;
     camera_cycle_hold = 0;
 }
 
 void GameProgress::ClearCameraVectors()
 {
     for (uint32 vector = 0; vector < 3; ++vector)
+    {
         for (uint32 component = 0; component < 4; ++component)
+        {
             camera_vectors[vector][component] = 0;
+        }
+    }
 }
 
-void GameProgress::CopyCameraOverridePosition(uint32 destination) const
+void GameProgress::CopyCameraOverridePosition(uint16 *destination) const
 {
     for (uint32 component = 0; component < 3; ++component)
-        w_u16(destination + component * 2, camera_override_position[component]);
+    {
+        destination[component] = camera_override_pos[component];
+    }
 }
 
 void GameProgress::SetCameraClipWord(uint32 index, uint32 value)
@@ -895,420 +742,168 @@ void GameProgress::SetCameraClipWord(uint32 index, uint32 value)
     camera_clip_bounds[index * 2 + 1] = (uint16)(value >> 16);
 }
 
-void GameProgress::SetCameraOverridePosition(uint32 source)
+void GameProgress::SetCameraOverridePosition(const uint16 *source)
 {
     for (uint32 component = 0; component < 3; ++component)
-        camera_override_position[component] = r_u16(source + component * 2);
+    {
+        camera_override_pos[component] = source[component];
+    }
 }
 
-void GameProgress::WriteCameraParameter(uint32 index, uint32 value)
-{
-    uint32 slot = index & 0x3fffffff;
-    if (slot < 12)
-        camera_parameters[slot] = value;
-    else if (slot >= 12 && slot < 21)
-        camera_distance_presets[slot - 12] = value;
-    else if (slot >= 21 && slot < 30)
-        camera_pitch_presets[slot - 21] = value;
-    else if (slot == 31)
-        camera_distance_target = value;
-    else if (slot == 62)
-        camera_transition_mode = value;
-    else if (slot == 64)
-        camera_flags = value;
-    else if (slot == 65)
-        camera_hold_frames = value;
-    else if (slot == 66)
-        camera_zoom_index = value;
-    else if (slot >= 67 && slot < 67 + 2 * PlayerLookRotations::count)
-    {
-        SegmentRotation &rotation = look_rotations.commands[(slot - 67) / 2];
-        if (((slot - 67) & 1) == 0)
-        {
-            rotation.x = (uint16)value;
-            rotation.y = (uint16)(value >> 16);
-        }
-        else
-        {
-            rotation.z = (uint16)value;
-            rotation.selector = (uint16)(value >> 16);
-        }
-    }
-    else if (slot == 61)
-        camera_current_state = value;
-    else if (slot == 63)
-        camera_state_parameter = value;
-    else if (slot == 95)
-        camera_idle_counter = value;
-    else if (slot >= 96 && slot < 100)
-        camera_history[slot - 96] = value;
-    else if (slot == 100)
-        camera_history_count = value;
-    else if (slot == 101)
-        camera_control_flags = value;
-    else if (slot == 104)
-        camera_tracking.object_address = value;
-    else if (slot == 105)
-    {
-        camera_tracking.position[0] = (uint16)value;
-        camera_tracking.position[1] = (uint16)(value >> 16);
-    }
-    else if (slot == 106)
-    {
-        camera_tracking.position[2] = (uint16)value;
-        camera_tracking.previous_position[0] = (uint16)(value >> 16);
-    }
-    else if (slot == 107)
-    {
-        camera_tracking.previous_position[1] = (uint16)value;
-        camera_tracking.previous_position[2] = (uint16)(value >> 16);
-    }
-    else if (slot == 108)
-        camera_tracking.moved = value;
-    else if (slot == 109)
-        camera_recovery_timer = value;
-    else if (slot == 110)
-        camera_input_positive = value;
-    else if (slot == 111)
-        camera_input_negative = value;
-    else if (slot == 112)
-        camera_input_override = value;
-    else if (slot == 113)
-        camera_input_timeout = value;
-    else if (slot == 117)
-    {
-        camera_base_distance = (uint16)value;
-        camera_base_pitch = (uint16)(value >> 16);
-    }
-    else if (slot == 118)
-        camera_bypass = value;
-    else if (slot == 119)
-        camera_effect_timer = value;
-    else if (slot >= 114 && slot < 117)
-        SetCameraClipWord(slot - 114, value);
-    else if (slot == 87)
-        camera_shake_frames = value;
-    else if (slot == 88)
-        camera_shake_amplitude = value;
-    else if (slot == 89)
-        camera_path_reference = value;
-    else if (slot == 90)
-        camera_secondary_reference = value;
-    else if (slot == 94)
-        camera_cycle_hold = value;
-    else if (slot == 91)
-    {
-        camera_gate = (uint16)value;
-        camera_coefficients[0] = (uint16)(value >> 16);
-    }
-    else if (slot == 92)
-    {
-        camera_coefficients[1] = (uint16)value;
-        camera_coefficients[2] = (uint16)(value >> 16);
-    }
-    else if (slot == 93)
-    {
-        camera_coefficients[3] = (uint16)value;
-        camera_coefficient_padding = (uint16)(value >> 16);
-    }
-    else if (slot >= 42 && slot < 48)
-    {
-        uint32 vector = (slot - 42) / 2;
-        uint32 component = ((slot - 42) & 1) * 2;
-        camera_vectors[vector][component] = (uint16)value;
-        camera_vectors[vector][component + 1] = (uint16)(value >> 16);
-    }
-    else if (slot == 48 || slot == 49)
-    {
-        uint32 component = (slot - 48) * 2;
-        camera_position[component] = (uint16)value;
-        camera_position[component + 1] = (uint16)(value >> 16);
-    }
-    else if (slot == 50)
-        camera_primary_matrix_address = value;
-    else if (slot == 51)
-        camera_active_matrix_address = value;
-    else if (slot == 52)
-    {
-        camera_matrix_scale = (uint16)value;
-        camera_matrix_parameter = (uint16)(value >> 16);
-    }
-    else if (slot == 53)
-    {
-        camera_matrix_setting = (uint16)value;
-        camera_matrix_vectors[0][0] = (uint16)(value >> 16);
-    }
-    else if (slot >= 54 && slot <= 56)
-    {
-        uint32 component = 1 + (slot - 54) * 2;
-        camera_matrix_vectors[component / 4][component % 4] = (uint16)value;
-        ++component;
-        camera_matrix_vectors[component / 4][component % 4] = (uint16)(value >> 16);
-    }
-    else if (slot == 57)
-    {
-        camera_matrix_vectors[1][3] = (uint16)value;
-        camera_matrix_factor = (uint16)(value >> 16);
-    }
-    else if (slot == 58)
-        camera_view_mode = value;
-    else if (slot == 59)
-        camera_matrix_active = value;
-    else if (slot == 60)
-        camera_target_resource = value;
-    else if (slot >= 32 && slot < 42)
-    {
-        SVECTOR &vector = projection_vectors[(slot - 32) / 2];
-        if (((slot - 32) & 1) == 0)
-        {
-            vector.vx = (sint16)value;
-            vector.vy = (sint16)(value >> 16);
-        }
-        else
-        {
-            vector.vz = (sint16)value;
-            vector.pad = (sint16)(value >> 16);
-        }
-    }
-    // slots 30, 102 and 103 have no readers
-    else if (slot >= 120)
-        w_u32(0x80096994 + (index << 2), value);
-}
-
-uint32 G3CalculateCameraTargetPosition(uint8 *vector)
-{
-    FUNCTION_MARKER(0x800560fc, "SLUS_008.06");
-    uint32 distance = (uint16)game_progress.camera_motion_distance;
-    uint32 height = (uint16)game_progress.camera_motion_height;
-    uint32 angle = (uint32)(sint32)(sint16)game_progress.camera_motion_tilt;
-    uint32 negative_distance = uint32(0) - distance;
-    uint8 offset[6];
-    offset[0] = 0;
-    offset[1] = 0;
-    offset[2] = (uint8)negative_distance;
-    offset[3] = (uint8)(negative_distance >> 8);
-    offset[4] = (uint8)height;
-    offset[5] = (uint8)(height >> 8);
-    G3VectorRotateXY(offset, angle);
-    uint32 value = ((uint32)offset[0] | ((uint32)offset[1] << 8));
-    uint32 origin = game_progress.camera_follow_position.current[0];
-    vector[0] = (uint8)(value + origin);
-    vector[1] = (uint8)((value + origin) >> 8);
-    value = ((uint32)offset[2] | ((uint32)offset[3] << 8));
-    origin = game_progress.camera_follow_position.current[1];
-    vector[2] = (uint8)(value + origin);
-    vector[3] = (uint8)((value + origin) >> 8);
-    value = ((uint32)offset[4] | ((uint32)offset[5] << 8));
-    origin = game_progress.camera_follow_position.current[2];
-    uint32 result = value + origin;
-    vector[4] = (uint8)(result);
-    vector[5] = (uint8)((result) >> 8);
-    return result;
-}
-
-uint32 G3CalculateCameraBoundsCorrection(const uint8 *position, uint8 *delta)
-{
-    FUNCTION_MARKER(0x80014f38, "SLUS_008.06");
-    delta[0] = (uint8)(0);
-    delta[1] = (uint8)((0) >> 8);
-    delta[2] = (uint8)(0);
-    delta[3] = (uint8)((0) >> 8);
-    delta[4] = (uint8)(0);
-    delta[5] = (uint8)((0) >> 8);
-    uint32 flags = game_progress.camera_control_flags;
-    if ((flags & 0x200) == 0)
-        return 0;
-    sint32 lower_x = (sint16)game_progress.camera_clip_bounds[0];
-    uint16 clipped[3];
-    clipped[0] = (uint16)((uint32)position[0] | ((uint32)position[1] << 8));
-    clipped[1] = (uint16)((uint32)position[2] | ((uint32)position[3] << 8));
-    clipped[2] = (uint16)((uint32)position[4] | ((uint32)position[5] << 8));
-    sint32 signed_x = (sint16)clipped[0];
-    uint32 selected_x = game_progress.camera_clip_bounds[0];
-    uint32 x_bits = clipped[0];
-    if (lower_x < signed_x)
-        selected_x = x_bits;
-    sint32 upper_x = (sint16)game_progress.camera_clip_bounds[3];
-    uint32 clamped_x = (uint32)upper_x;
-    if ((sint16)(selected_x & 0xffff) < upper_x)
-        clamped_x = selected_x;
-    uint32 selected_y = game_progress.camera_clip_bounds[1];
-    uint32 y_bits = clipped[1];
-    sint32 lower_y = (sint16)game_progress.camera_clip_bounds[1];
-    clipped[0] = (uint16)clamped_x;
-    if (lower_y < (sint16)(y_bits & 0xffff))
-        selected_y = y_bits;
-    sint32 upper_y = (sint16)game_progress.camera_clip_bounds[4];
-    uint32 clamped_y = (uint32)upper_y;
-    if ((sint16)(selected_y & 0xffff) < upper_y)
-        clamped_y = selected_y;
-    uint32 selected_z = game_progress.camera_clip_bounds[2];
-    uint32 z_bits = clipped[2];
-    sint32 lower_z = (sint16)game_progress.camera_clip_bounds[2];
-    clipped[1] = (uint16)clamped_y;
-    if (lower_z < (sint16)(z_bits & 0xffff))
-        selected_z = z_bits;
-    sint32 upper_z = (sint16)game_progress.camera_clip_bounds[5];
-    uint32 clamped_z = (uint32)upper_z;
-    if ((sint16)(selected_z & 0xffff) < upper_z)
-        clamped_z = selected_z;
-    clipped[2] = (uint16)clamped_z;
-    uint32 position_x = ((uint32)position[0] | ((uint32)position[1] << 8));
-    delta[0] = (uint8)(clamped_x - position_x);
-    delta[1] = (uint8)((clamped_x - position_x) >> 8);
-    uint32 local_y = clipped[1];
-    uint32 position_y = ((uint32)position[2] | ((uint32)position[3] << 8));
-    delta[2] = (uint8)(local_y - position_y);
-    delta[3] = (uint8)((local_y - position_y) >> 8);
-    uint32 local_z = clipped[2];
-    uint32 position_z = ((uint32)position[4] | ((uint32)position[5] << 8));
-    uint32 result = local_z - position_z;
-    delta[4] = (uint8)(result);
-    delta[5] = (uint8)((result) >> 8);
-    return result;
-}
-
-uint32 G3CalculateCameraCeilingCorrection(const uint8 *position, uint32 object, uint8 *delta)
+uint32 FollowCamera::CalculateCameraCeilingCorrection(const uint16 *position, uint16 *delta) const
 {
     FUNCTION_MARKER(0x80059d94, "SLUS_008.06");
     delta[0] = 0;
     delta[1] = 0;
     delta[2] = 0;
-    delta[3] = 0;
-    delta[4] = 0;
-    delta[5] = 0;
     uint32 blocked = game_progress.camera_horizontal_lock;
     if (blocked != 0)
         return blocked;
     uint32 enabled = game_progress.camera_saved_tracking_mode;
     if (enabled == 0)
         return 0;
-    uint32 ceiling = (uint16)game_progress.camera_ceiling;
-    uint32 clearance = (uint16)game_progress.camera_tuning[14];
-    sint32 signed_position = (sint16)((uint32)position[4] | ((uint32)position[5] << 8));
-    uint32 position_z = ((uint32)position[4] | ((uint32)position[5] << 8));
-    uint32 threshold = ceiling - clearance;
+    uint32 ceiling_height = (uint16)this->ceiling;
+    uint32 clearance = (uint16)game_progress.camera_tuning.ceiling_clearance;
+    sint32 signed_pos = (sint16)position[2];
+    uint32 pos_z = position[2];
+    uint32 threshold = ceiling_height - clearance;
     sint32 signed_threshold = (sint16)(threshold & 0xffff);
-    if (signed_threshold >= signed_position)
+    if (signed_threshold >= signed_pos)
         return 0;
-    sint32 signed_object = r_s16(object + 4);
-    uint32 object_z = r_u16(object + 4);
+    sint32 signed_object = game_progress.camera_aim.position.xyz.z;
+    uint32 object_z = (uint16)game_progress.camera_aim.position.xyz.z;
     uint32 result;
     if (signed_threshold >= signed_object)
-        result = threshold - position_z;
+        result = threshold - pos_z;
     else
     {
-        if (signed_position < signed_object)
-            object_z = position_z;
-        uint32 limit = game_progress.camera_tuning[15];
+        if (signed_pos < signed_object)
+            object_z = pos_z;
+        uint32 limit = game_progress.camera_tuning.ceiling_step;
         sint32 difference = (sint16)((threshold - object_z) & 0xffff);
-        uint32 selected = uint32(0) - limit;
-        if ((sint32)selected < difference)
-            selected = (uint32)difference;
-        if ((sint32)selected >= (sint32)limit)
-            selected = limit;
-        result = object_z + selected - position_z;
+        uint32 sel = uint32(0) - limit;
+        if ((sint32)sel < difference)
+            sel = (uint32)difference;
+        if ((sint32)sel >= (sint32)limit)
+            sel = limit;
+        result = object_z + sel - pos_z;
     }
-    delta[4] = (uint8)result;
-    delta[5] = (uint8)(result >> 8);
+    delta[2] = (uint16)result;
     return result;
 }
 
-uint32 G3WriteSmoothedCameraPosition(uint8 *vector)
+uint32 CameraSmoothing::WritePosition(uint16 *vector) const
 {
     FUNCTION_MARKER(0x80050b94, "SLUS_008.06");
-    uint32 raw_x = game_progress.camera_smoothing_position[0];
+    uint32 raw_x = this->position[0];
     sint32 x = (sint32)raw_x >> 16;
-    uint32 raw_y = game_progress.camera_smoothing_position[1];
-    uint32 raw_z = game_progress.camera_smoothing_position[2];
+    uint32 raw_y = this->position[1];
+    uint32 raw_z = this->position[2];
     sint32 y = (sint32)raw_y >> 16;
     sint32 z = (sint32)raw_z >> 16;
     if (x < -32767)
         x = -32767;
     if (x > 32767)
         x = 32767;
-    vector[0] = (uint8)x;
-    vector[1] = (uint8)((uint32)x >> 8);
+    vector[0] = (uint16)x;
     if (y < -32767)
         y = -32767;
     if (y > 32767)
         y = 32767;
-    vector[2] = (uint8)y;
-    vector[3] = (uint8)((uint32)y >> 8);
+    vector[1] = (uint16)y;
     if (z < -32767)
         z = -32767;
     uint32 result = z > 32767 ? 1 : 0;
     if (result != 0)
         z = 32767;
-    vector[4] = (uint8)z;
-    vector[5] = (uint8)((uint32)z >> 8);
+    vector[2] = (uint16)z;
     return result;
 }
 
-uint32 G3UpdateCameraSmoothing(const uint8 *vector)
+void CameraSmoothing::Initialize(const uint16 *vector)
+{
+    FUNCTION_MARKER(0x80050c5c, "SLUS_008.06");
+    uint32 x = (uint32)(sint32)(sint16)vector[0];
+    uint32 y = (uint32)(sint32)(sint16)vector[1];
+    uint32 z = (uint32)(sint32)(sint16)vector[2];
+    y <<= 16;
+    x <<= 16;
+    z <<= 16;
+    this->target[0] = x;
+    this->target[1] = y;
+    this->target[2] = z;
+    this->position[0] = x;
+    this->position[1] = y;
+    this->position[2] = z;
+    this->velocity[0] = 0;
+    this->velocity[1] = 0;
+    this->velocity[2] = 0;
+}
+
+uint32 CameraSmoothing::Update(const uint16 *vector)
 {
     FUNCTION_MARKER(0x80050ce4, "SLUS_008.06");
-    uint32 x = (uint32)(sint32)(sint16)((uint32)vector[0] | ((uint32)vector[1] << 8));
-    uint32 y = (uint32)(sint32)(sint16)((uint32)vector[2] | ((uint32)vector[3] << 8));
-    uint32 z = (uint32)(sint32)(sint16)((uint32)vector[4] | ((uint32)vector[5] << 8));
+    uint32 x = (uint32)(sint32)(sint16)vector[0];
+    uint32 y = (uint32)(sint32)(sint16)vector[1];
+    uint32 z = (uint32)(sint32)(sint16)vector[2];
     x <<= 16;
     y <<= 16;
     z <<= 16;
-    game_progress.camera_smoothing_target[0] = x;
-    game_progress.camera_smoothing_target[1] = y;
-    game_progress.camera_smoothing_target[2] = z;
-    uint32 current = game_progress.camera_smoothing_target[0];
-    uint32 previous = game_progress.camera_smoothing_position[0];
+    this->target[0] = x;
+    this->target[1] = y;
+    this->target[2] = z;
+    uint32 current = this->target[0];
+    uint32 previous = this->position[0];
     uint32 dx = current - previous;
     uint32 doubled_x = dx << 1;
-    current = game_progress.camera_smoothing_target[1];
-    previous = game_progress.camera_smoothing_position[1];
+    current = this->target[1];
+    previous = this->position[1];
     uint32 dy = current - previous;
     uint32 doubled_y = dy << 1;
-    current = game_progress.camera_smoothing_target[2];
-    previous = game_progress.camera_smoothing_position[2];
+    current = this->target[2];
+    previous = this->position[2];
     uint32 dz = current - previous;
     uint32 doubled_z = dz << 1;
     uint32 correction_x = (uint32)((sint32)doubled_x / 5);
     uint32 correction_y = (uint32)((sint32)doubled_y / 5);
     uint32 correction_z = (uint32)((sint32)doubled_z / 5);
-    uint32 value = game_progress.camera_smoothing_velocity[0];
+    uint32 value = this->velocity[0];
     uint32 saved_x = value;
-    value = game_progress.camera_smoothing_velocity[1];
+    value = this->velocity[1];
     uint32 saved_y = value;
-    value = game_progress.camera_smoothing_velocity[2];
+    value = this->velocity[2];
     uint32 saved_z = value;
-    value = game_progress.camera_smoothing_velocity[0];
-    game_progress.camera_smoothing_velocity[0] = value + correction_x;
-    value = game_progress.camera_smoothing_velocity[1];
+    value = this->velocity[0];
+    this->velocity[0] = value + correction_x;
+    value = this->velocity[1];
     uint32 correction = correction_y;
-    game_progress.camera_smoothing_velocity[1] = value + correction;
-    value = game_progress.camera_smoothing_velocity[2];
+    this->velocity[1] = value + correction;
+    value = this->velocity[2];
     correction = correction_z;
-    game_progress.camera_smoothing_velocity[2] = value + correction;
-    value = game_progress.camera_smoothing_velocity[0];
+    this->velocity[2] = value + correction;
+    value = this->velocity[0];
     previous = saved_x;
-    game_progress.camera_smoothing_velocity[0] = value - previous;
-    value = game_progress.camera_smoothing_velocity[1];
+    this->velocity[0] = value - previous;
+    value = this->velocity[1];
     previous = saved_y;
-    uint32 increment_x = game_progress.camera_smoothing_velocity[0];
-    game_progress.camera_smoothing_velocity[1] = value - previous;
-    value = game_progress.camera_smoothing_velocity[2];
+    uint32 inc_x = this->velocity[0];
+    this->velocity[1] = value - previous;
+    value = this->velocity[2];
     previous = saved_z;
-    uint32 base_x = game_progress.camera_smoothing_position[0];
-    uint32 prospective_x = base_x + increment_x;
-    game_progress.camera_smoothing_velocity[2] = value - previous;
-    uint32 base_y = game_progress.camera_smoothing_position[1];
-    value = game_progress.camera_smoothing_velocity[1];
+    uint32 base_x = this->position[0];
+    uint32 prospective_x = base_x + inc_x;
+    this->velocity[2] = value - previous;
+    uint32 base_y = this->position[1];
+    value = this->velocity[1];
     uint32 prospective_y = base_y + value;
-    uint32 base_z = game_progress.camera_smoothing_position[2];
-    value = game_progress.camera_smoothing_velocity[2];
+    uint32 base_z = this->position[2];
+    value = this->velocity[2];
     uint32 prospective_z = base_z + value;
-    current = game_progress.camera_smoothing_target[0];
+    current = this->target[0];
     uint32 offset_x = prospective_x - current;
-    current = game_progress.camera_smoothing_target[1];
+    current = this->target[1];
     uint32 offset_y = prospective_y - current;
-    current = game_progress.camera_smoothing_target[2];
+    current = this->target[2];
     uint32 offset_z = prospective_z - current;
     if ((sint32)offset_x < -13107200)
         offset_x = 0xff380000;
@@ -1322,39 +917,137 @@ uint32 G3UpdateCameraSmoothing(const uint8 *vector)
         offset_z = 0xff380000;
     if ((sint32)offset_z > 13107200)
         offset_z = 0x00c80000;
-    current = game_progress.camera_smoothing_target[0];
-    game_progress.camera_smoothing_position[0] = current + offset_x;
-    current = game_progress.camera_smoothing_target[1];
-    game_progress.camera_smoothing_position[1] = current + offset_y;
-    current = game_progress.camera_smoothing_target[2];
+    current = this->target[0];
+    this->position[0] = current + offset_x;
+    current = this->target[1];
+    this->position[1] = current + offset_y;
+    current = this->target[2];
     uint32 result = current + offset_z;
-    game_progress.camera_smoothing_position[2] = result;
+    this->position[2] = result;
     return result;
 }
 
-void G3InitializeCameraSmoothing(const uint8 *vector)
+void OrbitCameraState::Reset(void)
 {
-    FUNCTION_MARKER(0x80050c5c, "SLUS_008.06");
-    uint32 x = (uint32)(sint32)(sint16)((uint32)vector[0] | ((uint32)vector[1] << 8));
-    uint32 y = (uint32)(sint32)(sint16)((uint32)vector[2] | ((uint32)vector[3] << 8));
-    uint32 z = (uint32)(sint32)(sint16)((uint32)vector[4] | ((uint32)vector[5] << 8));
-    y <<= 16;
-    x <<= 16;
-    z <<= 16;
-    game_progress.camera_smoothing_target[0] = x;
-    game_progress.camera_smoothing_target[1] = y;
-    game_progress.camera_smoothing_target[2] = z;
-    game_progress.camera_smoothing_position[0] = x;
-    game_progress.camera_smoothing_position[1] = y;
-    game_progress.camera_smoothing_position[2] = z;
-    game_progress.camera_smoothing_velocity[0] = 0;
-    game_progress.camera_smoothing_velocity[1] = 0;
-    game_progress.camera_smoothing_velocity[2] = 0;
-
+    FUNCTION_MARKER(0x80050F64, "SLUS_008.06");
+    this->Clear();
 }
 
+uint32 OrbitCameraState::Initialize()
+{
+    FUNCTION_MARKER(0x80050f90, "SLUS_008.06");
+    this->Clear();
+    uint32 base_distance = game_progress.camera_base_distance;
+    this->tilt = (uint16)((uint32)-1024);
+    this->target_tilt = (uint16)((uint32)-1024);
+    this->distance = (uint16)(base_distance);
+    this->target_distance = (uint16)(base_distance);
+    uint32 angle = (uint16)game_progress.camera_aim.saved_angles.euler.z;
+    this->yaw = (uint16)(angle);
+    return angle;
+}
 
-uint32 G3OrbitCameraState::Configure(uint32 camera, uint32 command, uint32 guest_stack)
+uint32 OrbitCameraState::BuildPose(uint16 *position, uint16 *angles)
+{
+    FUNCTION_MARKER(0x80050fe8, "SLUS_008.06");
+    sint32 tilt = (sint16)this->tilt;
+    const uint16 *origin = game_progress.camera_tracking.position;
+    if (tilt == -1024)
+    {
+        for (uint32 axis = 0; axis < 3; ++axis)
+        {
+            position[axis] = origin[axis];
+        }
+    }
+    else
+    {
+        uint32 distance = this->distance;
+        uint16 rotated[3] = {0};
+        rotated[1] = (uint16)(uint32(0) - distance);
+        RotateVectorYZ(rotated, (uint32)tilt);
+        uint32 angle = (uint32)(sint16)this->yaw;
+        RotateVectorXY(rotated, angle);
+        for (uint32 axis = 0; axis < 3; ++axis)
+        {
+            uint32 offset = rotated[axis];
+            uint32 coord = origin[axis];
+            position[axis] = (uint16)(offset + coord);
+        }
+    }
+    if (((sint16)this->lower[0] != 0 || (sint16)this->lower[1] != 0 || (sint16)this->lower[2] != 0) && ((sint16)this->upper[0] != 0 || (sint16)this->upper[1] != 0 || (sint16)this->upper[2] != 0))
+    {
+        for (uint32 axis = 0; axis < 3; ++axis)
+        {
+            sint32 lower = (sint16)this->lower[axis];
+            sint32 current = (sint16)position[axis];
+            uint32 sel = this->lower[axis];
+            uint32 cur_bits = position[axis];
+            if (lower < current)
+                sel = cur_bits;
+            sint32 upper = (sint16)this->upper[axis];
+            uint32 result = (uint32)upper;
+            if ((sint16)(sel & 0xffff) < upper)
+                result = sel;
+            position[axis] = (uint16)result;
+        }
+    }
+    uint32 target_bits = this->target_distance;
+    sint32 target = (sint16)this->target_distance;
+    sint32 current = (sint16)this->distance;
+    uint32 cur_bits = this->distance;
+    if (target != current)
+    {
+        sint32 difference = (sint16)((target_bits - cur_bits) & 0xffff);
+        sint32 mag = difference < 0 ? -difference : difference;
+        if (mag < 41)
+            this->distance = (uint16)(target_bits);
+        else if (difference > 0)
+        {
+            uint32 distance = this->distance;
+            this->distance = (uint16)(distance + 40);
+        }
+        else
+            this->distance = (uint16)(cur_bits - 40);
+    }
+    target_bits = this->target_tilt;
+    target = (sint16)this->target_tilt;
+    current = (sint16)this->tilt;
+    cur_bits = this->tilt;
+    if (target != current)
+    {
+        sint32 difference = (sint16)((target_bits - cur_bits) & 0xffff);
+        sint32 mag = difference < 0 ? -difference : difference;
+        if (mag < 41)
+            this->tilt = (uint16)(target_bits);
+        else
+            this->tilt = (uint16)(difference > 0 ? cur_bits + 40 : cur_bits - 40);
+    }
+    uint32 angle = this->tilt;
+    angles[1] = 0;
+    angles[0] = (uint16)angle;
+    angle = this->yaw;
+    angles[2] = (uint16)angle;
+    return angle;
+}
+
+uint32 OrbitCameraState::ApplyPose()
+{
+    FUNCTION_MARKER(0x800512c0, "SLUS_008.06");
+    CameraPose pose;
+    BuildPose(pose.position, pose.angles);
+    return game_progress.ApplyCameraPose(pose);
+}
+
+uint32 OrbitCameraState::AdjustYaw(uint16 change)
+{
+    FUNCTION_MARKER(0x800512f4, "SLUS_008.06");
+    uint32 angle = this->yaw;
+    uint32 result = (angle + change) & 0xfff;
+    this->yaw = (uint16)(result);
+    return result;
+}
+
+uint32 OrbitCameraState::Configure(ScriptFields fields, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x80051314, "SLUS_008.06");
     uint32 frame = guest_stack - 0x40;
@@ -1362,101 +1055,68 @@ uint32 G3OrbitCameraState::Configure(uint32 camera, uint32 command, uint32 guest
     bool has_distance = false;
     bool has_angle = false;
     bool has_bounds = false;
+    ScriptBounds bounds;
     uint32 tilt = 0;
     uint32 distance = 0;
     uint32 angle = 0;
-    uint32 count = r_u32(command + 8);
-    uint32 record = command + 12;
-    uint32 end = command + (count << 2);
-    while (record < end)
+    while (fields.HasField())
     {
-        uint32 word = r_u32(record);
+        uint32 word = fields.Header().prefix;
         uint32 expected = 0x746c6974u;
         if (word == expected)
         {
-            uint32 shifted = r_u32(record + 12) << 12;
+            uint32 shifted = fields.Value() << 12;
             sint64 product = (sint64)(sint32)shifted * (sint32)0xb60b60b7;
             uint32 high = (uint32)((uint64)product >> 32);
             uint32 sum = high + shifted;
             tilt = (uint32)((sint32)sum >> 8) - (uint32)((sint32)shifted >> 31);
             has_tilt = true;
-            goto next_record;
+            goto next_rec;
         }
         expected = 0x74736964u;
         if (word == expected)
         {
-            distance = r_u16(record + 12);
+            distance = (uint16)fields.Value();
             has_distance = true;
-            goto next_record;
+            goto next_rec;
         }
         expected = 0x61746f72u;
         if (word == expected)
         {
-            angle = r_u16(record + 12);
+            angle = (uint16)fields.Value();
             has_angle = true;
-            goto next_record;
+            goto next_rec;
         }
         expected = 0x65657073u;
         if (word == expected)
         {
-            uint32 mode = r_u32(record + 12);
+            uint32 mode = fields.Value();
             expected = 0x74736166u;
             if (mode == expected)
-                game_progress.camera_transition_mode = 0;
+                game_progress.camera_modes.transition_mode = 0;
             else
             {
                 expected = 0x776f6c73u;
                 if (mode == expected)
-                    game_progress.camera_transition_mode = 8;
+                    game_progress.camera_modes.transition_mode = 8;
             }
-            goto next_record;
+            goto next_rec;
         }
         expected = 0x6c6c6f63u;
         if (word == expected)
         {
             has_bounds = true;
-            uint32 words[3];
-            for (uint32 index = 0; index < 3; ++index)
-            {
-                uint32 source = record + 12 + index * 4;
-                uint32 high_address = source + 3;
-                uint32 high_lane = high_address & 3;
-                uint32 high = r_masked_u32(high_address & 0xfffffffc, (1u << (high_lane + 1)) - 1);
-                uint32 low_lane = source & 3;
-                uint32 low = r_masked_u32(source & 0xfffffffc, (15u << low_lane) & 15);
-                words[index] = low_lane == 0 ? low : (high << ((3 - high_lane) * 8)) | (low >> (low_lane * 8));
-            }
-            for (uint32 index = 0; index < 3; ++index)
-            {
-                uint32 destination = frame + 0x10 + index * 4;
-                uint32 high_address = destination + 3;
-                uint32 high_lane = high_address & 3;
-                w_masked_u32(high_address & 0xfffffffc, words[index] >> ((3 - high_lane) * 8), (1u << (high_lane + 1)) - 1);
-                uint32 low_lane = destination & 3;
-                w_masked_u32(destination & 0xfffffffc, words[index] << (low_lane * 8), (15u << low_lane) & 15);
-            }
+            bounds = fields.Bounds();
         }
-    next_record:
-        uint32 step = r_u32(record + 8);
-        record += step << 2;
+    next_rec:
+        fields.Next();
     }
-    uint32 result = G3Function80013C94(camera, 21, frame);
+    uint32 result = game_progress.camera_modes.Select(21, frame);
     if (has_bounds)
     {
-        uint32 words[3];
         for (uint32 index = 0; index < 3; ++index)
         {
-            uint32 source = frame + 0x10 + index * 4;
-            uint32 high_address = source + 3;
-            uint32 high_lane = high_address & 3;
-            uint32 high = r_masked_u32(high_address & 0xfffffffc, (1u << (high_lane + 1)) - 1);
-            uint32 low_lane = source & 3;
-            uint32 low = r_masked_u32(source & 0xfffffffc, (15u << low_lane) & 15);
-            words[index] = low_lane == 0 ? low : (high << ((3 - high_lane) * 8)) | (low >> (low_lane * 8));
-        }
-        for (uint32 index = 0; index < 3; ++index)
-        {
-            this->SetBoundsWord(index, words[index]);
+            this->SetBoundsWord(index, bounds.words[index]);
         }
     }
     if (has_tilt)
@@ -1474,538 +1134,624 @@ uint32 G3OrbitCameraState::Configure(uint32 camera, uint32 command, uint32 guest
     return result;
 }
 
-
-uint32 G3OrbitCameraState::HandleEvent(uint32 object, uint32 game, uint32 event, uint32 payload, uint32 guest_stack)
+uint32 OrbitCameraState::HandleEvent(uint32 event, const CameraEventPayload &data)
 {
     FUNCTION_MARKER(0x8005153C, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x18;
+    uint32 payload = data.value;
     switch (event)
     {
-    case 0:
-        this->Initialize(object, game, payload, payload, frame);
-        return 1;
-    case 1:
-        this->ApplyPose(object, game, payload, payload, frame);
-        return 1;
-    case 4:
-        this->BuildPose(object, game, (uint8 *)psx_addr(payload, 18), payload);
-        return 1;
-    case 6:
-        this->Reset();
-        return 1;
-    case 7:
-        return game_progress.CameraTransitionActive();
-    case 8:
-    case 22:
-        return 1;
-    case 11:
-        this->AdjustYaw(object, game, payload, payload, frame);
-        return 1;
-    case 12:
-    case 13:
-    {
-        uint32 value = game_progress.camera_base_distance;
-        this->target_distance = (uint16)(value);
-        return 1;
-    }
-    case 17:
-    {
-        if ((game_progress.camera_flags & 1) != 0)
+        case 0:
+            this->Initialize();
             return 1;
-        uint32 mode = game_progress.camera_transition_mode;
-        this->target_distance = (uint16)(payload);
-        if (mode == 0)
-            this->distance = (uint16)(payload);
-        return 1;
-    }
-    case 18:
-    {
-        if ((game_progress.camera_flags & 2) != 0)
+        case 1:
+            ApplyPose();
             return 1;
-        uint32 mode = game_progress.camera_transition_mode;
-        this->target_tilt = (uint16)(payload);
-        if (mode == 0)
-            this->tilt = (uint16)(payload);
-        return 1;
-    }
-    case 19:
-        this->yaw = (uint16)(payload & 0xfff);
-        return 1;
-    case 24:
-        return payload == 19;
-    default:
-        return 0;
-    }
-}
-
-
-void G3OrbitCameraState::Reset(void)
-{
-    FUNCTION_MARKER(0x80050F64, "SLUS_008.06");
-    this->Clear();
-}
-
-
-uint32 G3OrbitCameraState::Initialize(uint32 object, uint32 game, uint32 argument2, uint32 argument3, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x80050f90, "SLUS_008.06");
-    this->Clear();
-    uint32 distance = game_progress.camera_base_distance;
-    this->tilt = (uint16)((uint32)-1024);
-    this->target_tilt = (uint16)((uint32)-1024);
-    this->distance = (uint16)(distance);
-    this->target_distance = (uint16)(distance);
-    uint32 angle = r_u16(object + 0x1c);
-    this->yaw = (uint16)(angle);
-    return angle;
-}
-
-
-uint32 G3OrbitCameraState::BuildPose(uint32 object, uint32 game, uint8 *argument2, uint32 argument3)
-{
-    FUNCTION_MARKER(0x80050fe8, "SLUS_008.06");
-    sint32 tilt = (sint16)this->tilt;
-    const uint8 *origin = (const uint8 *)game_progress.camera_tracking.position;
-    uint8 *output = argument2;
-    if (tilt == -1024)
-    {
-        uint32 word = ReadLe32(origin);
-        sint32 height = (sint16)ReadLe16(origin + 4);
-        WriteLe32(output, word);
-        WriteLe16(output + 4, (uint32)height);
-    }
-    else
-    {
-        uint32 distance = this->distance;
-        uint8 rotated[6] = {0};
-        WriteLe16(rotated + 2, uint32(0) - distance);
-        G3VectorRotateYZ(rotated, (uint32)tilt);
-        uint32 angle = (uint32)(sint16)this->yaw;
-        G3VectorRotateXY(rotated, angle);
-        for (uint32 axis = 0; axis < 3; ++axis)
+        case 4:
         {
-            uint32 offset = ReadLe16(rotated + axis * 2);
-            uint32 coordinate = ReadLe16(origin + axis * 2);
-            WriteLe16(output + axis * 2, offset + coordinate);
+            BuildPose(data.pose->position, data.pose->angles);
+            return 1;
+        }
+        case 6:
+            this->Reset();
+            return 1;
+        case 7:
+            return game_progress.CameraTransitionActive();
+        case 8:
+        case 22:
+            return 1;
+        case 11:
+            AdjustYaw((uint16)payload);
+            return 1;
+        case 12:
+        case 13:
+        {
+            uint32 value = game_progress.camera_base_distance;
+            this->target_distance = (uint16)(value);
+            return 1;
+        }
+        case 17:
+        {
+            if ((game_progress.camera_modes.mode_flags & 1) != 0)
+                return 1;
+            uint32 mode = game_progress.camera_modes.transition_mode;
+            this->target_distance = (uint16)(payload);
+            if (mode == 0)
+                this->distance = (uint16)(payload);
+            return 1;
+        }
+        case 18:
+        {
+            if ((game_progress.camera_modes.mode_flags & 2) != 0)
+                return 1;
+            uint32 mode = game_progress.camera_modes.transition_mode;
+            this->target_tilt = (uint16)(payload);
+            if (mode == 0)
+                this->tilt = (uint16)(payload);
+            return 1;
+        }
+        case 19:
+            this->yaw = (uint16)(payload & 0xfff);
+            return 1;
+        case 24:
+            return payload == 19;
+        default:
+            return 0;
+    }
+}
+
+struct CameraTargetRecord
+{
+    uint16 origin[3];
+    uint16 origin_pad;
+    uint16 endpoint[3];
+    uint16 endpoint_pad;
+    uint16 focus[3];
+};
+
+typedef char CameraTargetLayout[sizeof(CameraTargetRecord) == 22 && offsetof(CameraTargetRecord, endpoint) == 8 && offsetof(CameraTargetRecord, focus) == 16 ? 1 : -1];
+
+void CameraTracking::CopyObjectPosition(const ObjectPose &pose, uint32 height)
+{
+    position[0] = (uint16)pose.pos.xyz.x;
+    position[1] = (uint16)pose.pos.xyz.y;
+    position[2] = (uint16)((uint16)pose.pos.xyz.z + height);
+}
+
+void CameraFrustum::ClearProjectionVectors()
+{
+    for (uint32 index = 0; index < 5; ++index)
+    {
+        proj_vectors[index].vx = 0;
+        proj_vectors[index].vy = 0;
+        proj_vectors[index].vz = 0;
+        proj_vectors[index].pad = 0;
+    }
+}
+
+uint32 CameraFrustum::BuildPlaneNormals()
+{
+    FUNCTION_MARKER(0x80012fa4, "SLUS_008.06");
+    uint16 width = (uint16)scr_distance;
+    SVECTOR corners[4] = {
+        {-160, -120, (sint16)width, 0},
+        {160,  -120, (sint16)width, 0},
+        {-160, 120,  (sint16)width, 0},
+        {160,  120,  (sint16)width, 0},
+    };
+    uint32 product = 240 * (uint32)(sint32)(sint16)width;
+    proj_vectors[0].vx = (sint16)(0);
+    proj_vectors[0].vy = (sint16)(0);
+    proj_vectors[1].vy = (sint16)(0);
+    proj_vectors[1].vz = (sint16)(9);
+    proj_vectors[0].vz = (sint16)(0x1000);
+    sint32 component = (sint32)product >> 12;
+    sint32 mag = component < 0 ? -component : component;
+    proj_vectors[1].vx = (sint16)((uint32)component);
+    sint32 maximum = mag > 9 ? mag : 9;
+    sint32 middle = mag > 9 ? 9 : mag;
+    sint32 divisor = (30 * maximum + 12 * middle) / 8;
+    if (divisor != 0)
+    {
+        sint32 x = proj_vectors[1].vx;
+        uint32 normalized_x = (uint32)(x * 0x4000 / divisor);
+        sint32 y = proj_vectors[1].vy;
+        uint32 normalized_y = (uint32)(y * 0x4000 / divisor);
+        sint32 z = proj_vectors[1].vz;
+        uint32 normalized_z = (uint32)(z * 0x4000 / divisor);
+        proj_vectors[1].vx = (sint16)(normalized_x);
+        proj_vectors[1].vy = (sint16)(normalized_y);
+        proj_vectors[1].vz = (sint16)(normalized_z);
+    }
+    uint32 result = 0;
+    for (uint32 plane = 0; plane < 3; ++plane)
+    {
+        const SVECTOR &corner0 = corners[plane == 0 ? 1 : plane == 1 ? 0 : 3];
+        const SVECTOR &corner1 = corners[plane == 0 ? 3 : plane == 1 ? 1 : 2];
+        SVECTOR &output = proj_vectors[plane + 2];
+        uint32 corner0_y_bits = plane == 1 ? (uint16)corner0.vy : (uint32)(sint32)corner0.vy;
+        sint32 corner1_z = corner1.vz;
+        sint32 corner0_y = (sint16)(corner0_y_bits & 0xffff);
+        uint32 product_yz = (uint32)corner0_y * (uint32)corner1_z;
+        uint32 corner0_z_bits = plane == 1 ? (uint16)corner0.vz : (uint32)(sint32)corner0.vz;
+        sint32 corner0_z = (sint16)(corner0_z_bits & 0xffff);
+        sint32 corner1_y = corner1.vy;
+        uint32 product_zy = (uint32)corner0_z * (uint32)corner1_y;
+        sint32 corner0_x = corner0.vx;
+        uint32 product_xz = (uint32)corner0_x * (uint32)corner1_z;
+        sint32 corner1_x = corner1.vx;
+        uint32 product_zx = (uint32)corner0_z * (uint32)corner1_x;
+        uint32 product_xy = (uint32)corner0_x * (uint32)corner1_y;
+        uint32 x_bits = (uint32)((sint32)(product_yz - product_zy) >> 12);
+        uint32 product_yx = (uint32)corner0_y * (uint32)corner1_x;
+        sint32 absolute_x = (sint16)(x_bits & 0xffff);
+        if (absolute_x < 0)
+            absolute_x = -absolute_x;
+        uint32 y_bits = 0 - (uint32)((sint32)(product_xz - product_zx) >> 12);
+        sint32 absolute_y = (sint16)(y_bits & 0xffff);
+        if (absolute_y < 0)
+            absolute_y = -absolute_y;
+        output.vx = (sint16)(x_bits);
+        output.vy = (sint16)(y_bits);
+        uint32 z_bits = (uint32)((sint32)(product_xy - product_yx) >> 12);
+        sint32 absolute_z = (sint16)(z_bits & 0xffff);
+        if (absolute_z < 0)
+            absolute_z = -absolute_z;
+        sint32 minimum = (sint16)absolute_x;
+        middle = (sint16)absolute_y;
+        maximum = (sint16)absolute_z;
+        output.vz = (sint16)(z_bits);
+        if (minimum > middle)
+        {
+            sint32 temporary = minimum;
+            minimum = middle;
+            middle = temporary;
+        }
+        if (middle > maximum)
+        {
+            sint32 temporary = middle;
+            middle = maximum;
+            maximum = temporary;
+        }
+        if (minimum > middle)
+        {
+            sint32 temporary = minimum;
+            minimum = middle;
+            middle = temporary;
+        }
+        result = (uint32)(9 * minimum);
+        divisor = (30 * maximum + 12 * middle + (sint32)result) / 8;
+        if (divisor != 0)
+        {
+            sint32 x = output.vx;
+            uint32 normalized_x = (uint32)(x * 0x4000 / divisor);
+            sint32 y = output.vy;
+            uint32 normalized_y = (uint32)(y * 0x4000 / divisor);
+            sint32 z = output.vz;
+            result = (uint32)(z * 0x4000 / divisor);
+            output.vx = (sint16)(normalized_x);
+            output.vy = (sint16)(normalized_y);
+            output.vz = (sint16)(result);
         }
     }
-    if (((sint16)this->lower[0] != 0 || (sint16)this->lower[1] != 0 || (sint16)this->lower[2] != 0) && ((sint16)this->upper[0] != 0 || (sint16)this->upper[1] != 0 || (sint16)this->upper[2] != 0))
-    {
-        for (uint32 axis = 0; axis < 3; ++axis)
-        {
-            sint32 lower = (sint16)this->lower[axis];
-            sint32 current = (sint16)ReadLe16(output + axis * 2);
-            uint32 selected = this->lower[axis];
-            uint32 current_bits = ReadLe16(output + axis * 2);
-            if (lower < current)
-                selected = current_bits;
-            sint32 upper = (sint16)this->upper[axis];
-            uint32 result = (uint32)upper;
-            if ((sint16)(selected & 0xffff) < upper)
-                result = selected;
-            WriteLe16(output + axis * 2, result);
-        }
-    }
-    uint32 target_bits = this->target_distance;
-    sint32 target = (sint16)this->target_distance;
-    sint32 current = (sint16)this->distance;
-    uint32 current_bits = this->distance;
-    if (target != current)
-    {
-        sint32 difference = (sint16)((target_bits - current_bits) & 0xffff);
-        sint32 magnitude = difference < 0 ? -difference : difference;
-        if (magnitude < 41)
-            this->distance = (uint16)(target_bits);
-        else if (difference > 0)
-        {
-            uint32 distance = this->distance;
-            this->distance = (uint16)(distance + 40);
-        }
-        else
-            this->distance = (uint16)(current_bits - 40);
-    }
-    target_bits = this->target_tilt;
-    target = (sint16)this->target_tilt;
-    current = (sint16)this->tilt;
-    current_bits = this->tilt;
-    if (target != current)
-    {
-        sint32 difference = (sint16)((target_bits - current_bits) & 0xffff);
-        sint32 magnitude = difference < 0 ? -difference : difference;
-        if (magnitude < 41)
-            this->tilt = (uint16)(target_bits);
-        else
-            this->tilt = (uint16)(difference > 0 ? current_bits + 40 : current_bits - 40);
-    }
-    uint32 angle = this->tilt;
-    WriteLe16(output + 0xe, 0);
-    WriteLe16(output + 0xc, angle);
-    angle = this->yaw;
-    WriteLe16(output + 0x10, angle);
-    return angle;
-}
-
-
-uint32 G3OrbitCameraState::ApplyPose(uint32 object, uint32 game, uint32 argument2, uint32 argument3, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x800512c0, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x30;
-    uint8 pose[20];
-    this->BuildPose(object, game, pose, argument3);
-    WriteLe16(pose + 18, r_u16(frame + 0x22));
-    return game_progress.ApplyCameraPose(object, pose);
-}
-
-
-uint32 G3OrbitCameraState::AdjustYaw(uint32 object, uint32 game, uint32 argument2, uint32 argument3, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x800512f4, "SLUS_008.06");
-    uint32 angle = this->yaw;
-    uint32 change = r_u16(argument2 + 6);
-    uint32 result = (angle + change) & 0xfff;
-    this->yaw = (uint16)(result);
     return result;
 }
 
-
-uint32 GameProgress::AdvanceCameraTransition()
+void CameraPlaneSet::LoadGte(uint32 first_register) const
 {
-    FUNCTION_MARKER(0x80055A24, "SLUS_008.06");
-    uint32 mode = this->camera_transition_mode;
-    if ((sint32)mode < 0)
-        mode = 0u - mode;
-    sint32 divisor = (sint16)mode;
+    // the fifth control word also carries the high half after the normals
+    uint32 words[5];
+    memcpy(words, this, sizeof(words));
+    for (uint32 i = 0; i < 5; ++i)
+    {
+        xport_gte_write_control(first_register + i, words[i]);
+    }
+}
+
+void CameraFrustum::UpdateProjectionVectors(MATRIX &inverse, const sint16 (&position)[4])
+{
+    FUNCTION_MARKER(0x80014164, "SLUS_008.06");
+    SVECTOR transformed;
+    ApplyMatrixSV(&inverse, &proj_vectors[0], &transformed);
+    memcpy(planes[0].normal[0], &transformed, sizeof(planes[0].normal[0]));
+    ApplyMatrixSV(&inverse, &proj_vectors[1], &transformed);
+    memcpy(planes[0].normal[1], &transformed, sizeof(planes[0].normal[1]));
+    ApplyMatrixSV(&inverse, &proj_vectors[2], &transformed);
+    memcpy(planes[0].normal[2], &transformed, sizeof(planes[0].normal[2]));
+    ApplyMatrixSV(&inverse, &proj_vectors[3], &transformed);
+    memcpy(planes[1].normal[0], &transformed, sizeof(planes[1].normal[0]));
+    ApplyMatrixSV(&inverse, &proj_vectors[4], &transformed);
+    memcpy(planes[1].normal[1], &transformed, sizeof(planes[1].normal[1]));
+    for (uint32 plane = 0; plane < 2; ++plane)
+    {
+        uint32 xy = (uint16)position[0] | ((uint32)(uint16)position[1] << 16);
+        uint32 z_pad = (uint16)position[2] | ((uint32)(uint16)position[3] << 16);
+        VECTOR origin = RotatePackedVector(planes[plane].normal, xy, z_pad);
+        planes[plane].origin[0] = (uint32)origin.vx;
+        planes[plane].origin[1] = (uint32)origin.vy;
+        planes[plane].origin[2] = (uint32)origin.vz;
+    }
+}
+
+uint32 CameraFrustum::ContainsSphere(uint32 xy, uint32 z_radius) const
+{
+    FUNCTION_MARKER(0x8003A4B8, "SLUS_008.06");
+    for (uint32 pass = 0; pass < 2; ++pass)
+    {
+        planes[pass].LoadGte(0);
+        xport_gte_write_data(0, xy);
+        xport_gte_write_data(1, z_radius);
+        xport_gte_execute(0x486012);
+        uint32 x = xport_gte_read_data(25);
+        uint32 y = xport_gte_read_data(26);
+        uint32 z = xport_gte_read_data(27);
+        if (pass == 0)
+        {
+            uint32 origin = planes[0].origin[0];
+            x -= origin;
+            uint32 radius = z_radius >> 16;
+            uint32 lower = 0u - radius;
+            if ((sint32)lower >= (sint32)x)
+                return 0;
+            uint32 upper = far_distance;
+            upper += radius;
+            if ((sint32)x >= (sint32)upper)
+                return 0;
+            origin = planes[0].origin[1];
+            if ((sint32)lower >= (sint32)(y - origin))
+                return 0;
+            origin = planes[0].origin[2];
+            if ((sint32)lower >= (sint32)(z - origin))
+                return 0;
+        }
+        else
+        {
+            uint32 origin = planes[1].origin[0];
+            uint32 radius = z_radius >> 16;
+            uint32 lower = 0u - radius;
+            if ((sint32)lower >= (sint32)(x - origin))
+                return 0;
+            origin = planes[1].origin[1];
+            return (sint32)lower < (sint32)(y - origin) ? 1 : 0;
+        }
+    }
+    return 0;
+}
+
+void CameraFrustum::SetFarDistance(uint32 value)
+{
+    FUNCTION_MARKER(0x8004d8b0, "SLUS_008.06");
+    far_distance = value;
+}
+
+void CameraViewMatrices::BuildView()
+{
+    FUNCTION_MARKER(0x80030FF0, "SLUS_008.06");
+    MATRIX rotation = {0};
+    MATRIX basis = {0};
+    uint16 origin[3];
+    if ((game_progress.main_flags & 8) == 0)
+    {
+        if (game_progress.camera_modes.ViewMode() == 0)
+        {
+            MATRIX *source = ActiveRotation();
+            TransposeMatrix(source, &rotation);
+        }
+        else
+            SetIdentityRotation(rotation);
+        RotateMatrixRowsZ(0u - (uint32)game_progress.camera_aim.angles.euler.z, rotation);
+        RotateMatrixRowsY(0u - (uint32)game_progress.camera_aim.angles.euler.y, rotation);
+        RotateMatrixRowsX(0u - (uint32)game_progress.camera_aim.angles.euler.x, rotation);
+        origin[0] = (uint16)game_progress.camera_aim.position.xyz.x;
+        origin[1] = (uint16)game_progress.camera_aim.position.xyz.y;
+        origin[2] = (uint16)game_progress.camera_aim.position.xyz.z;
+    }
+    else
+    {
+        uint16 angles[4];
+        game_progress.CopyCameraVector(origin);
+        game_progress.CopyCameraVectorWithPadding(angles);
+        SetIdentityRotation(rotation);
+        RotateMatrixRowsZ(0u - (uint32)(sint16)angles[2], rotation);
+        RotateMatrixRowsY(0u - (uint32)(sint16)angles[1], rotation);
+        RotateMatrixRowsX(0u - (uint32)(sint16)angles[0], rotation);
+        game_progress.SetCameraVector();
+        game_progress.camera_aim.position.xyz.x = (sint16)(origin[0]);
+        game_progress.camera_aim.position.xyz.y = (sint16)(origin[1]);
+        game_progress.camera_aim.position.xyz.z = (sint16)(origin[2]);
+    }
+    uint32 xy = (uint16)(0u - origin[0]) | ((uint32)(uint16)(0u - origin[1]) << 16);
+    uint32 z_pad = (uint16)(0u - origin[2]);
+    basis.m[0][0] = 4096;
+    basis.m[0][1] = 0;
+    basis.m[0][2] = 0;
+    basis.m[1][0] = 0;
+    basis.m[1][1] = 0;
+    basis.m[1][2] = -4096;
+    basis.m[2][0] = 0;
+    basis.m[2][1] = 4096;
+    basis.m[2][2] = 0;
+    MulMatrix0(&basis, &rotation, &projection);
+    MulMatrix0(&basis, &rotation, &view);
+    sint32 row_x = projection.m[0][0] * 512;
+    sint32 row_y = projection.m[0][1] * 512;
+    sint32 row_z = projection.m[0][2] * 512;
+    projection.m[0][0] = (sint16)(row_x / 320);
+    projection.m[0][1] = (sint16)(row_y / 320);
+    projection.m[0][2] = (sint16)(row_z / 320);
+    uint16 scale[4];
+    game_progress.GetCameraScale(scale);
+    sint32 element = projection.m[0][0];
+    for (uint32 index = 0; index != 9; ++index)
+    {
+        sint32 row_scale = (sint16)scale[index / 3];
+        uint32 product = (uint32)element * (uint32)row_scale;
+        sint32 next = 0;
+        if (index != 8)
+            next = projection.m[(index + 1) / 3][(index + 1) % 3];
+        projection.m[index / 3][index % 3] = (sint16)((sint32)product >> 12);
+        element = next;
+    }
+    VECTOR translation = RotatePackedVector(projection.m, xy, z_pad);
+    TransMatrix(&projection, &translation);
+    translation = RotatePackedVector(view.m, xy, z_pad);
+    TransMatrix(&view, &translation);
+}
+
+void CameraViewMatrices::UpdateProjection()
+{
+    FUNCTION_MARKER(0x8004D968, "SLUS_008.06");
+    BuildView();
+    SetMatrixScaleFlag(view, 0);
+    InvertTransform(inverse, view);
+    game_progress.frustum.UpdateProjectionVectors(inverse, game_progress.camera_aim.position.component);
+}
+
+MATRIX *CameraViewMatrices::PrimaryRotation()
+{
+    FUNCTION_MARKER(0x8004d9b0, "SLUS_008.06");
+    return primary_rot;
+}
+
+void CameraViewMatrices::SetRotationScale(uint32 value)
+{
+    FUNCTION_MARKER(0x8004d9d0, "SLUS_008.06");
+    rot_scale = (uint16)(value);
+}
+
+uint32 CameraViewMatrices::SurfaceActive() const
+{
+    FUNCTION_MARKER(0x8004d9e0, "SLUS_008.06");
+    return surface_active != 0 ? 1 : 0;
+}
+
+MATRIX *CameraViewMatrices::ActiveRotation()
+{
+    FUNCTION_MARKER(0x8004D9F0, "SLUS_008.06");
+    return active_rot;
+}
+
+uint32 CameraViewMatrices::ResetSurfaceRotation(const sint16 *vector)
+{
+    FUNCTION_MARKER(0x800509E0, "SLUS_008.06");
+    MATRIX *saved = primary_rot;
+    static const sint16 up[3] = {0, 0, 4096};
+    surface_active = 0;
+    uint32 angle = AngleBetweenDirections(up, vector);
+    UpdateRotationScale((uint32)(sint32)(sint16)angle);
+    InitializeCameraRotation(rots[1]);
+    return SetIdentityRotation(*saved);
+}
+
+uint32 CameraViewMatrices::UpdateRotationScale(uint32 angle)
+{
+    FUNCTION_MARKER(0x80050A78, "SLUS_008.06");
+    sint32 scale = (sint16)rot_scale;
+    if (scale == 4096)
+    {
+        for (uint32 index = 0; index < 4; ++index)
+        {
+            rots[0][index] = rots[1][index];
+        }
+    }
+    else
+    {
+        sint16 camera_angles[4];
+        MatrixToEulerAngles(*active_rot, camera_angles, 0x15);
+        CameraAnglesToRotation(camera_angles, rots[0]);
+    }
+    if ((sint32)(angle << 16) < 0)
+        angle = 0u - angle;
+    uint32 signed_angle = (uint32)(sint32)(sint16)angle;
+    uint32 scaled = ((signed_angle << 4) - signed_angle) << 4;
+    if ((sint32)scaled < 0)
+        scaled += 4095;
+    uint32 divisor = (uint32)((sint32)scaled >> 12) + 16;
     if (divisor == 0)
-    {
-        uint32 distance = this->camera_distance_target;
-        this->camera_current_distance = distance;
-        return distance;
-    }
-    sint32 angle_limit = 1800 / divisor;
-    uint32 first = this->camera_current_yaw;
-    uint32 second = this->camera_current_pitch;
-    uint32 second_target = this->camera_target_pitch;
-    uint32 distance = this->camera_current_distance;
-    uint32 distance_target = this->camera_distance_target;
-    uint32 second_delta = second - second_target;
-    uint32 distance_delta = distance - distance_target;
-    sint32 distance_limit = 300 / divisor;
-    uint32 first_target = this->camera_target_yaw;
-    sint32 first_delta = (sint16)(first - first_target);
-    sint32 first_step = -angle_limit;
-    if (first_step < first_delta)
-        first_step = first_delta;
-    if (first_step < angle_limit)
-        angle_limit = first_step;
-    sint32 second_step = -distance_limit;
-    if (second_step < (sint16)second_delta)
-        second_step = (sint16)second_delta;
-    sint32 selected_second = distance_limit;
-    if (second_step < selected_second)
-        selected_second = second_step;
-    sint32 distance_step = -distance_limit;
-    if (distance_step < (sint32)distance_delta)
-        distance_step = (sint32)distance_delta;
-    if (distance_step < distance_limit)
-        distance_limit = distance_step;
-    this->camera_current_yaw = (uint16)(first - (uint32)angle_limit);
-    this->camera_current_pitch = (uint16)(second - (uint32)selected_second);
-    uint32 result = distance - (uint32)(sint32)(sint16)distance_limit;
-    this->camera_current_distance = result;
+        divisor = 1;
+    uint32 quotient = (uint32)((sint64)(sint32)signed_angle / (sint32)divisor);
+    rot_factor = (uint16)(quotient);
+    sint32 narrowed = (sint32)(sint16)quotient;
+    uint32 result = narrowed == 0 ? 4096u : (uint32)((sint64)4096 / narrowed);
+    rot_factor = (uint16)(result);
+    result = rot_factor;
+    rot_scale = (uint16)(result);
     return result;
 }
 
-
-uint32 GameProgress::InitializeCameraTransition(void)
+uint32 GameProgress::SetCameraProjection(uint32 width)
 {
-    FUNCTION_MARKER(0x800555AC, "SLUS_008.06");
-    uint32 source = this->camera_target_resource;
-    if (source != 0)
+    FUNCTION_MARKER(0x8001380c, "SLUS_008.06");
+    SetGeomScreen((sint32)width);
+    this->frustum.scr_distance = width;
+    this->frustum.BuildPlaneNormals();
+    return this->level_allocations.fog.UpdateDepthTable(this->level_bindings.Level());
+}
+
+uint32 GameProgress::ResetCameraState(uint32 guest_stack)
+{
+    FUNCTION_MARKER(0x80013d38, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x30;
+    uint32 sum_x = 0;
+    uint32 sum_y = 0;
+    uint32 sum_z = 0;
+    XASSERT(this->level_bindings.camera_bound);
+    CameraAim empty_aim = {0};
+    this->camera_aim = empty_aim;
+    CameraFrustum empty_frustum = {0};
+    this->frustum = empty_frustum;
+    this->camera_tracking.Clear();
+    this->camera_modes.transition_mode = 0;
+    this->camera_modes.mode_flags = 0;
+    this->camera_modes.hold_frames = 0;
+    this->camera_zoom_idx = 0;
+    this->camera_modes.active_mode = 0;
+    this->movement_camera_yaw = 0;
+    this->ClearCameraHistory();
+    this->ClearCameraInputTimers();
+    this->ClearCameraBaseParameters();
+    this->ClearCameraClipBounds();
+    this->ClearCameraShakeAndCycle();
+    this->ClearCameraCoefficients();
+    this->camera_modes.view_mode = 0;
+    this->camera_matrices.surface_active = 0;
+    this->camera_distance_target = 0;
+    this->path_camera.reference = 0;
+    this->camera_target_res = 0;
+    this->camera_matrices.primary_rot = 0;
+    this->camera_matrices.active_rot = 0;
+    this->camera_secondary_reference = 0;
+    this->ClearCameraPresets();
+    this->ClearCameraParameters();
+    this->camera_modes.ClearPreviousPosition();
+    this->ClearCameraVectors();
+    this->camera_matrices.ClearRotationParameters();
+    CameraModes::Broadcast(6, 0, frame);
+    uint32 index = 0;
+    do
     {
-        const uint8 *target = (const uint8 *)psx_addr(source, 22);
-        uint32 value = ReadLe16(target);
-        this->camera_origin_x = (uint16)(value);
-        value = ReadLe16(target + 2);
-        this->camera_origin_y = (uint16)(value);
-        value = ReadLe16(target + 4);
-        this->camera_origin_z = (uint16)(value);
-        value = ReadLe16(target + 8);
-        this->camera_endpoint_x = (uint16)(value);
-        value = ReadLe16(target + 0x0a);
-        this->camera_endpoint_y = (uint16)(value);
-        value = ReadLe16(target + 0x0c);
-        this->camera_endpoint_z = (uint16)(value);
-        sint32 first = (sint16)ReadLe16(target + 0x14);
-        sint32 second = (sint16)ReadLe16(target + 4);
-        uint32 selected = ReadLe16(target + 0x14);
-        uint32 candidate = ReadLe16(target + 4);
-        if (second < first)
-            selected = candidate;
-        this->camera_height_min = (uint16)(selected);
-        first = (sint16)ReadLe16(target + 0x14);
-        second = (sint16)ReadLe16(target + 4);
-        selected = ReadLe16(target + 0x14);
-        candidate = ReadLe16(target + 4);
-        if (first < second)
-            selected = candidate;
-        this->camera_height_max = (uint16)(selected);
-    }
-    uint32 first = this->camera_target_yaw;
-    uint32 second = this->camera_target_pitch;
-    uint32 distance = this->camera_distance_target;
-    this->camera_current_yaw = (uint16)(first);
-    this->camera_current_pitch = (uint16)(second);
-    this->camera_current_distance = distance;
-    return first;
-}
-
-
-uint32 GameProgress::ComputeCameraPosition(uint8 *output, const uint8 *position)
-{
-    FUNCTION_MARKER(0x80055674, "SLUS_008.06");
-    uint32 pitch = 0u - (uint32)(sint16)this->camera_current_pitch;
-    uint32 flags = this->camera_flags;
-    if ((flags & 1) != 0)
+        sint16 *point = this->camera_modes.shake_offsets[index];
+        uint32 random = game_random.Next();
+        uint32 x = (uint32)((sint32)random % 256) - 0x80;
+        point[0] = (sint16)x;
+        random = game_random.Next();
+        uint32 y = (uint32)((sint32)random % 256) - 0x80;
+        point[1] = (sint16)y;
+        random = game_random.Next();
+        uint32 z = (uint32)((sint32)random % 256) - 0x80;
+        sum_z += (uint32)(sint32)(sint16)(z & 0xffff);
+        x = (uint32)(sint32)point[0];
+        point[2] = (sint16)z;
+        y = (uint32)(sint32)point[1];
+        sum_x += x;
+        sum_y += y;
+        ++index;
+    } while (index < 0x0f);
+    this->camera_modes.shake_offsets[15][0] = (sint16)(uint32(0) - sum_x);
+    this->camera_modes.shake_offsets[15][1] = (sint16)(uint32(0) - sum_y);
+    this->camera_modes.shake_offsets[15][2] = (sint16)(uint32(0) - sum_z);
+    MATRIX *matrix = &this->camera_matrices.surface;
+    this->camera_distance_presets[0] = 0x44c;
+    this->camera_distance_presets[1] = 0x640;
+    this->camera_distance_presets[2] = 0x8ca;
+    this->camera_pitch_presets[0] = 0xfd2;
+    this->camera_pitch_presets[1] = 0xf7d;
+    this->camera_pitch_presets[2] = 0xf55;
+    this->frustum.reset_parameter = 0x32;
+    this->frustum.far_distance = 0x2fa8;
+    MATRIX *other_matrix = &this->camera_matrices.initial;
+    this->camera_matrices.active_rot = other_matrix;
+    this->camera_matrices.primary_rot = matrix;
+    this->camera_matrices.rot_scale = (uint16)(0x1000);
+    this->camera_matrices.rot_factor = (uint16)(0x1000);
+    SetIdentityRotation(*matrix);
+    other_matrix = this->camera_matrices.active_rot;
+    SetIdentityRotation(*other_matrix);
+    InitializeCameraRotation(this->camera_matrices.rots[0]);
+    InitializeCameraRotation(this->camera_matrices.rots[1]);
+    this->camera_modes.transition_mode = 0x10;
+    this->camera_parameters[0] = 0x200;
+    this->camera_parameters[1] = 0x1000;
+    uint32 first_limit = (uint16)this->camera_distance_presets[1];
+    uint32 second_limit = (uint16)this->camera_pitch_presets[1];
+    this->camera_zoom_idx = 1;
+    this->camera_base_distance = (uint16)(first_limit);
+    this->camera_base_pitch = (uint16)(second_limit);
+    this->camera_aim.saved_angles.euler.x = (sint16)(second_limit);
+    for (uint32 axis = 0; axis < 4; ++axis)
     {
-        uint32 word = ((uint32)this->camera_origin_x | ((uint32)this->camera_origin_y << 16));
-        word = ((uint32)this->camera_origin_x | ((uint32)this->camera_origin_y << 16));
-        uint32 z = (uint32)(sint16)this->camera_origin_z;
-        WriteLe32(output, word);
-        WriteLe16(output + 4, z);
-        return 1;
+        this->camera_aim.target_angles.component[axis] = this->camera_aim.saved_angles.component[axis];
     }
-    uint32 yaw = this->camera_current_yaw;
-    sint32 reverse = (sint16)this->camera_reverse;
-    if (reverse == 1)
-        yaw = 0u - (uint32)(sint32)(sint16)yaw;
-    uint16 difference[3];
-    uint32 coordinate = ReadLe16(position);
-    uint32 origin = this->camera_origin_x;
-    difference[0] = (uint16)(coordinate - origin);
-    coordinate = ReadLe16(position + 2);
-    origin = this->camera_origin_y;
-    difference[2] = 0;
-    difference[1] = (uint16)(coordinate - origin);
-    uint32 length = (uint32)(sint32)(sint16)G3VectorLengthXY((const uint8 *)difference);
-    uint32 requested = length - (uint32)(sint32)(sint16)yaw;
-    uint32 lower = (uint32)(sint16)this->camera_radius_min;
-    if ((sint32)lower < (sint32)requested)
-        lower = requested;
-    uint32 limited = (uint32)(sint16)this->camera_radius_max;
-    if ((sint32)lower < (sint32)limited)
-        limited = lower;
-    uint32 adjustment = limited - length;
-    if ((sint32)adjustment < 0)
-        adjustment = 0u - adjustment;
-    uint32 signed_pitch = (uint32)(sint32)(sint16)pitch;
-    uint32 sine = G3Function8005B590(signed_pitch);
-    uint32 cosine = G3Function8005B470(signed_pitch);
-    uint32 product = (uint32)(sint32)(sint16)adjustment * sine;
-    uint32 height;
-    if (cosine == 0)
-        height = (sint32)product < 0 ? 1u : 0xffffffff;
-    else if (product == 0x80000000 && cosine == 0xffffffff)
-        height = 0x80000000;
-    else
-        height = (uint32)((sint32)product / (sint32)cosine);
-    uint32 lower_z = (uint32)(sint16)this->camera_height_min;
-    uint32 target_z = ReadLe16(position + 4);
-    uint32 candidate = target_z + height;
-    if ((sint32)lower_z < (sint16)candidate)
-        lower_z = candidate;
-    uint32 final_z = (uint32)(sint16)this->camera_height_max;
-    if ((sint16)lower_z < (sint32)final_z)
-        final_z = lower_z;
-    uint32 ratio = 0;
-    if (length != 0)
-        ratio = (uint32)((sint32)(limited << 12) / (sint32)length);
-    uint32 delta_x = (uint32)(sint16)difference[0];
-    uint32 product_x = ratio * delta_x;
-    uint32 delta_y = (uint32)(sint16)difference[1];
-    uint32 product_y = ratio * delta_y;
-    uint32 delta_z = (uint32)(sint16)difference[2];
-    uint32 product_z = ratio * delta_z;
-    uint32 base_x = this->camera_origin_x;
-    uint32 projected_x = (uint32)((sint32)product_x >> 12);
-    uint32 result_x = base_x + projected_x;
-    WriteLe16(output, result_x);
-    uint32 base_y = this->camera_origin_y;
-    uint32 projected_y = (uint16)((sint32)product_y >> 12);
-    WriteLe16(output + 4, final_z);
-    uint32 result = base_y + projected_y;
-    WriteLe16(output + 2, result);
-    return result;
-}
-
-
-uint32 GameProgress::ComputeCameraRotation(uint8 *output, const uint8 *state, const uint8 *position)
-{
-    FUNCTION_MARKER(0x800558B4, "SLUS_008.06");
-    G3VectorDirectionAndDistance(output, position, state);
-    uint32 angle = ReadLe16(output);
-    uint32 offset = (uint16)this->camera_current_distance;
-    WriteLe16(output, angle + offset);
-    uint32 flags = this->camera_flags;
-    if ((flags & 2) != 0)
+    for (uint32 axis = 0; axis < 4; ++axis)
     {
-        angle = this->camera_endpoint_x;
-        WriteLe16(output, angle);
+        this->camera_aim.angles.component[axis] = this->camera_aim.saved_angles.component[axis];
     }
-    flags = this->camera_flags;
-    uint32 result = flags & 4;
-    if (result != 0)
+    this->camera_modes.view_mode = 0;
+    this->camera_parameters[8] = 0x0bb8;
+    this->camera_coefficients[2] = (uint16)(0x1000);
+    this->camera_coefficients[1] = (uint16)(0x1000);
+    this->camera_coefficients[0] = (uint16)(0x1000);
+    SetCameraProjection(0x140);
+    this->camera_tracking.subject = &player_lifecycle.default_slot;
+    this->UpdateTrackedCameraPosition(1, frame);
+    this->camera_modes.Change(0x10, 0, frame);
+    uint32 enabled = this->HasSavedPosition();
+    if (enabled != 0)
     {
-        result = this->camera_endpoint_z;
-        WriteLe16(output + 4, result);
+        uint32 scale = (uint32)(sint32)(sint16)this->level_bindings.Level().start_heading;
+        SetCameraYaw(scale, frame);
     }
-    return result;
+    uint32 state = this->camera_modes.active_mode;
+    CameraHandler target = CameraModes::HandlerFor(state);
+    if (target != 0)
+    {
+        CameraModes::Invoke(target, 0x10, 0, frame);
+    }
+    this->camera_modes.view_mode = 1;
+    this->camera_modes.effect_timer = 0x64;
+    return 0x64;
 }
 
-
-uint32 GameProgress::UpdateCameraPoseDirection(uint8 *state, uint8 *rotation, const uint8 *position)
+uint32 GameProgress::SetCameraParameter(uint32 index, uint32 value, uint32 guest_stack)
 {
-    FUNCTION_MARKER(0x80055940, "SLUS_008.06");
-    this->ComputeCameraPosition(state, position);
-    return this->ComputeCameraRotation(rotation, state, position);
-}
-
-
-uint32 GameProgress::ApplyCameraTransition(uint32 object, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x80055B40, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x38;
-    uint16 position[3] = {camera_tracking.position[0], camera_tracking.position[1], (uint16)(camera_tracking.position[2] - 0x100)};
-    uint8 pose[24];
-    this->UpdateCameraTransitionPose(pose, (const uint8 *)position);
-    WriteLe16(pose + 18, r_u16(frame + 0x22));
-    game_progress.ApplyCameraPose(object, pose);
-    return this->AdvanceCameraTransition();
-}
-
-
-uint32 GameProgress::HasCameraTransition(void)
-{
-    FUNCTION_MARKER(0x80055BAC, "SLUS_008.06");
-    return this->camera_transition_mode != 0;
-}
-
-
-uint32 GameProgress::UpdateCameraTransitionPose(uint8 *state, const uint8 *position)
-{
-    FUNCTION_MARKER(0x80055990, "SLUS_008.06");
-    uint32 word = ReadLe32(position);
-    uint32 z = (uint32)(sint16)ReadLe16(position + 4);
-    WriteLe32(state + 6, word);
-    WriteLe16(state + 0x0a, z);
-    z = ReadLe16(state + 0x0a);
-    WriteLe16(state + 0x0a, z + 0x100);
-    this->UpdateCameraPoseDirection(state, state + 0x0c, state + 6);
-    uint16 difference_vector[3];
-    uint32 target = ReadLe16(state + 6);
-    uint32 origin = ReadLe16(state);
-    difference_vector[0] = (uint16)(target - origin);
-    target = ReadLe16(state + 8);
-    origin = ReadLe16(state + 2);
-    difference_vector[1] = (uint16)(target - origin);
-    target = ReadLe16(state + 0x0a);
-    origin = ReadLe16(state + 4);
-    difference_vector[2] = (uint16)(target - origin);
-    uint32 distance = G3VectorLength((const uint8 *)difference_vector);
-    WriteLe32(state + 0x14, distance);
-    return distance;
-}
-
-
-uint32 GameProgress::HandleCameraTransitionEvent(uint32 object, uint32 event, uint32 payload, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x80055F18, "SLUS_008.06");
+    FUNCTION_MARKER(0x800140e4, "SLUS_008.06");
     uint32 frame = guest_stack - 0x20;
-    switch (event)
-    {
-    case 0:
-        this->InitializeCameraTransition();
-        return 1;
-    case 1:
-        this->ApplyCameraTransition(object, frame);
-        return 1;
-    case 4:
-    {
-        uint16 position[3] = {camera_tracking.position[0], camera_tracking.position[1], (uint16)(camera_tracking.position[2] - 0x100)};
-        this->UpdateCameraTransitionPose((uint8 *)psx_addr(payload, 24), (const uint8 *)position);
-        return 1;
-    }
-    case 6:
-        this->ResetCameraTransition();
-        return 1;
-    case 7:
-        return this->HasCameraTransition();
-    case 17:
-    {
-        uint32 mode = this->camera_transition_mode;
-        this->camera_target_yaw = (uint16)(payload);
-        if (mode == 0)
-            this->camera_current_yaw = (uint16)(payload);
-        return 1;
-    }
-    case 18:
-    {
-        uint32 mode = this->camera_transition_mode;
-        this->camera_target_pitch = (uint16)(payload);
-        if (mode == 0)
-            this->camera_current_pitch = (uint16)(payload);
-        return 1;
-    }
-    case 21:
-    case 22:
-        return 1;
-    case 24:
-        return payload == 0x13;
-    default:
+    uint32 slot = index & 0x3fffffff;
+    if (slot < 12)
+        camera_parameters[slot] = value;
+    else if (slot < 21)
+        camera_distance_presets[slot - 12] = value;
+    else if (slot < 30)
+        camera_pitch_presets[slot - 21] = value;
+    else if (slot == 30)
+        camera_script_tail = value;
+    else
+        abort();
+    ApplyZoomPreset();
+    uint32 state = camera_modes.active_mode;
+    CameraHandler target = CameraModes::HandlerFor(state);
+    if (target == 0)
         return 0;
-    }
+    return CameraModes::Invoke(target, 0x0d, index, frame);
 }
 
-
-void GameProgress::ResetCameraTransition(void)
-{
-    FUNCTION_MARKER(0x80055580, "SLUS_008.06");
-    this->camera_target_yaw = 0;
-    this->camera_target_pitch = 0;
-    this->camera_current_yaw = 0;
-    this->camera_current_pitch = 0;
-    this->camera_current_distance = 0;
-    this->camera_radius_max = 0;
-    this->camera_radius_min = 0;
-    this->camera_height_max = 0;
-    this->camera_height_min = 0;
-    this->camera_origin_x = 0;
-    this->camera_origin_y = 0;
-    this->camera_origin_z = 0;
-    this->camera_endpoint_x = 0;
-    this->camera_endpoint_y = 0;
-    this->camera_endpoint_z = 0;
-    this->camera_reverse = 0;
-}
-
-
-uint32 GameProgress::ApplyCameraTarget(uint32 object, uint32 flags, uint32 guest_stack)
+uint32 GameProgress::ApplyCameraTarget(uint32 flags, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x800142f4, "SLUS_008.06");
-    uint32 source = this->camera_target_resource;
+    uint32 source = this->camera_target_res;
     uint32 frame = guest_stack - 0x28;
     if (source == 0)
         return 0;
-    const uint8 *target = (const uint8 *)psx_addr(source, 22);
-    if ((flags & 1) != 0 && (this->camera_flags & 1) == 0)
+    const CameraTargetRecord &target = ScriptCommand<CameraTargetRecord>(source);
+    if ((flags & 1) != 0 && (this->camera_modes.mode_flags & 1) == 0)
     {
         uint16 difference[3];
         for (uint32 axis = 0; axis < 3; ++axis)
         {
-            uint32 first = ReadLe16(target + axis * 2);
-            uint32 second = ReadLe16(target + 0x10 + axis * 2);
-            difference[axis] = (uint16)(first - second);
+            uint32 origin_coord = target.origin[axis];
+            uint32 focus_coord = target.focus[axis];
+            difference[axis] = (uint16)(origin_coord - focus_coord);
         }
-        uint32 distance = G3VectorLength((const uint8 *)difference);
+        uint32 distance = FixedVectorLength(difference[0], difference[1], difference[2]);
         uint32 upper = this->camera_parameters[1];
         if ((sint32)upper < (sint32)distance)
             distance = upper;
@@ -2015,250 +1761,28 @@ uint32 GameProgress::ApplyCameraTarget(uint32 object, uint32 flags, uint32 guest
             if ((sint32)distance < (sint32)lower)
                 distance = lower;
         }
-        uint32 game = this->game_root_address;
         this->camera_base_distance = (uint16)(distance);
-        G3Function80053F98(object, game, 0x11, distance, frame);
+        CameraModes::Broadcast(0x11, distance, frame);
     }
-    if ((flags & 2) != 0 && (this->camera_flags & 2) == 0)
+    if ((flags & 2) != 0 && (this->camera_modes.mode_flags & 2) == 0)
     {
-        uint32 angle = (uint32)(sint16)ReadLe16(target + 8);
-        uint32 game = this->game_root_address;
+        uint32 angle = (uint32)(sint16)target.endpoint[0];
         angle &= 0xfff;
         this->camera_base_pitch = (uint16)(angle);
-        G3Function80053F98(object, game, 0x12, angle, frame);
+        CameraModes::Broadcast(0x12, angle, frame);
     }
     if ((flags & 4) != 0)
     {
-        uint32 value = (uint32)(sint16)ReadLe16(target + 0xc);
-        return G3Function80014298(object, value, frame);
+        uint32 value = (uint32)(sint16)target.endpoint[2];
+        return SetCameraYaw(value, frame);
     }
     return 0;
 }
 
-
 void GameProgress::SetCameraTargetResource(uint32 source)
 {
     FUNCTION_MARKER(0x80014450, "SLUS_008.06");
-    this->camera_target_resource = source;
-}
-
-
-uint32 GameProgress::ConfigureCameraTransition(uint32 camera, uint32 command, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x80055bbc, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x28;
-    uint32 inverse = 0;
-    uint32 minimum = 0xffffffff;
-    uint32 maximum = 0xffffffff;
-    uint32 distance = this->camera_base_distance;
-    uint32 tilt = this->camera_base_pitch;
-    this->camera_distance_target = 0;
-    this->camera_target_yaw = (uint16)(distance);
-    this->camera_target_pitch = (uint16)(tilt);
-    uint32 count = r_u32(command + 8);
-    uint32 record = command + 12;
-    uint32 end = command + (count << 2);
-    uint32 path = 0;
-    if (record < end)
-    {
-        uint32 maximum_key = 0x7278616du;
-        uint32 path_key = 0x74617369u;
-        uint32 inverse_key = 0x65766e69u;
-        uint32 minimum_key = 0x726e696du;
-        uint32 distance_key = 0x74736964u;
-        uint32 tilt_key = 0x746c6974u;
-        do
-        {
-            uint32 word = r_u32(record);
-            uint32 second;
-            uint32 expected;
-            uint32 value;
-            if (word == path_key)
-            {
-                path = r_u32(record + 12);
-                goto next_record;
-            }
-            if (word == inverse_key)
-            {
-                second = r_u32(record + 4);
-                expected = 0x5f657372u;
-                if (second == expected)
-                {
-                    inverse = 1;
-                    goto next_record;
-                }
-            }
-            word = r_u32(record);
-            if (word == maximum_key)
-            {
-                second = r_u32(record + 4);
-                expected = 0x5f5f6461u;
-                if (second == expected)
-                {
-                    maximum = r_u32(record + 12);
-                    if ((sint32)maximum < 0)
-                        maximum = uint32(0) - maximum;
-                    goto next_record;
-                }
-                word = r_u32(record);
-            }
-            if (word == minimum_key)
-            {
-                second = r_u32(record + 4);
-                expected = 0x5f5f6461u;
-                if (second == expected)
-                {
-                    minimum = r_u32(record + 12);
-                    if ((sint32)minimum < 0)
-                        minimum = uint32(0) - minimum;
-                    goto next_record;
-                }
-            }
-            word = r_u32(record);
-            if (word == distance_key)
-            {
-                second = r_u32(record + 4);
-                expected = 0x65636e61u;
-                if (second == expected)
-                {
-                    value = r_u32(record + 12);
-                    if ((sint32)value < 0)
-                        value = uint32(0) - value;
-                    this->camera_target_yaw = (uint16)(value);
-                    goto next_record;
-                }
-                word = r_u32(record);
-            }
-            if (word == tilt_key)
-            {
-                second = r_u32(record + 4);
-                expected = 0x5f5f5f5fu;
-                if (second == expected)
-                {
-                    value = r_u32(record + 12);
-                    if ((sint32)value < 0)
-                        value = uint32(0) - value;
-                    this->camera_target_pitch = (uint16)(uint32(0) - value);
-                    goto next_record;
-                }
-            }
-            word = r_u32(record);
-            expected = 0x746c6974u;
-            if (word == expected)
-            {
-                second = r_u32(record + 4);
-                expected = 0x7366666fu;
-                if (second == expected)
-                {
-                    value = r_u32(record + 12);
-                    if ((sint32)value < 0)
-                        value = uint32(0) - value;
-                    this->camera_distance_target = value;
-                    goto next_record;
-                }
-            }
-            word = r_u32(record);
-            expected = 0x65657073u;
-            if (word == expected)
-            {
-                value = r_u32(record + 12);
-                expected = 0x74736166u;
-                if (value == expected)
-                    this->camera_transition_mode = 0;
-                else
-                {
-                    expected = 0x776f6c73u;
-                    if (value == expected)
-                        this->camera_transition_mode = 8;
-                    else
-                    {
-                        expected = 0x7265766fu;
-                        if (value == expected)
-                            this->camera_transition_mode = (uint32)-8;
-                    }
-                }
-            }
-        next_record:
-            uint32 step = r_u32(record + 8);
-            record += step << 2;
-        }
-        while (record < end);
-    }
-    if (path != 0)
-        this->camera_target_resource = path;
-    uint32 result = this->camera_target_resource;
-    if (result == 0)
-        return 0;
-    G3Function80013C94(camera, 2, frame);
-    this->camera_reverse = (uint16)(inverse);
-    if ((sint32)minimum >= 0)
-        this->camera_radius_min = (uint16)(minimum);
-    if ((sint32)maximum >= 0)
-        this->camera_radius_max = (uint16)(maximum);
-    sint32 signed_maximum = (sint16)this->camera_radius_max;
-    sint32 signed_minimum = (sint16)this->camera_radius_min;
-    uint32 minimum_bits = this->camera_radius_min;
-    result = signed_maximum < signed_minimum;
-    if (result != 0)
-        this->camera_radius_max = (uint16)(minimum_bits);
-    return result;
-}
-
-
-uint32 GameProgress::ApplyCameraPose(uint32 object, const uint8 *packed)
-{
-    FUNCTION_MARKER(0x8005a248, "SLUS_008.06");
-    {
-        uint32 destination = object;
-        uint32 value = ReadLe16(packed) | ((uint32)ReadLe16(packed + 2) << 16);
-        uint32 tail = (uint32)(sint32)(sint16)ReadLe16(packed + 4);
-        uint32 high_address = destination + 3;
-        uint32 high_byte = high_address & 3;
-        uint32 preserve = high_byte == 3 ? 0 : uint32(0xffffffff) << ((high_byte + 1) << 3);
-        uint32 previous = r_u32(high_address & ~uint32(3));
-        w_u32(high_address & ~uint32(3), (previous & preserve) | (value >> ((3 - high_byte) << 3)));
-        uint32 low_byte = destination & 3;
-        preserve = low_byte == 0 ? 0 : uint32(0xffffffff) >> ((4 - low_byte) << 3);
-        previous = r_u32(destination & ~uint32(3));
-        w_u32(destination & ~uint32(3), (previous & preserve) | (value << (low_byte << 3)));
-        w_u16(destination + 4, tail);
-    }
-    uint32 first = ReadLe16(packed + 12) | ((uint32)ReadLe16(packed + 14) << 16);
-    uint32 second = ReadLe16(packed + 16) | ((uint32)ReadLe16(packed + 18) << 16);
-    for (uint32 field = 0; field < 2; ++field)
-    {
-        uint32 destination = object + 0x10 + field * 4;
-        uint32 value = field == 0 ? first : second;
-        uint32 high_address = destination + 3;
-        uint32 high_byte = high_address & 3;
-        uint32 preserve = high_byte == 3 ? 0 : uint32(0xffffffff) << ((high_byte + 1) << 3);
-        uint32 previous = r_u32(high_address & ~uint32(3));
-        w_u32(high_address & ~uint32(3), (previous & preserve) | (value >> ((3 - high_byte) << 3)));
-        uint32 low_byte = destination & 3;
-        preserve = low_byte == 0 ? 0 : uint32(0xffffffff) >> ((4 - low_byte) << 3);
-        previous = r_u32(destination & ~uint32(3));
-        w_u32(destination & ~uint32(3), (previous & preserve) | (value << (low_byte << 3)));
-    }
-    uint32 x = r_u16(object + 0x10);
-    uint32 y = r_u16(object + 0x12);
-    uint32 z = r_u16(object + 0x14);
-    w_u16(object + 0x1c, z);
-    uint32 result = (uint32)(sint32)(sint16)(z & 0xffff);
-    w_u16(object + 8, x);
-    w_u16(object + 10, y);
-    w_u16(object + 12, z);
-    w_u16(object + 0x18, x);
-    w_u16(object + 0x1a, y);
-    this->camera_state_parameter = result;
-    return result;
-}
-
-
-void G3CameraTracking::CopyObjectPosition(uint32 object, uint32 height)
-{
-    position[0] = r_u16(object + 0x58);
-    position[1] = r_u16(object + 0x5a);
-    position[2] = (uint16)(r_u16(object + 0x5c) + height);
+    this->camera_target_res = source;
 }
 
 uint32 GameProgress::UpdateTrackedCameraPosition(uint32 reset, uint32 guest_stack)
@@ -2267,369 +1791,143 @@ uint32 GameProgress::UpdateTrackedCameraPosition(uint32 reset, uint32 guest_stac
     uint32 frame = guest_stack - 0x28;
     for (uint32 axis = 0; axis < 3; ++axis)
     {
-        camera_tracking.previous_position[axis] = camera_tracking.position[axis];
+        camera_tracking.prev_pos[axis] = camera_tracking.position[axis];
     }
-    uint32 object = camera_tracking.object_address;
-    uint32 target = r_u32(object + 0xec);
+    ObjectSlot &object_recipient = ObjectSlot::Checked(camera_tracking.subject);
+    ObjectEventHandler target = object_recipient.state.render.event_handler;
     uint32 accepted = 0;
-    if (target != 0)
+    if (!target.Empty())
     {
         // retain the event payload bits across the level module boundary
-        accepted = G3DispatchStateEvent(target, object, game_root_address, 0x7ed, 0x80096b38, frame);
+        accepted = target.Invoke(&object_recipient, &game_progress, 0x7ed, 0x80096b38, frame);
     }
     if (accepted == 0)
-        camera_tracking.CopyObjectPosition(camera_tracking.object_address, 0);
+        camera_tracking.CopyObjectPosition(ObjectSlot::Checked(camera_tracking.subject).state.render.pose, 0);
     camera_tracking.moved = 0;
     for (uint32 axis = 0; axis < 3; ++axis)
     {
         uint16 current = camera_tracking.position[axis];
         if (reset != 0)
-            camera_tracking.previous_position[axis] = current;
-        sint32 delta = (sint16)(current - camera_tracking.previous_position[axis]);
+            camera_tracking.prev_pos[axis] = current;
+        sint32 delta = (sint16)(current - camera_tracking.prev_pos[axis]);
         if (delta <= -3 || delta >= 3)
             camera_tracking.moved = 1;
     }
     return 1;
 }
 
-
-uint32 G3CameraBlendState::HandleEvent(uint32 object, uint32 game, uint32 event, uint32 payload, uint32 guest_stack)
+uint32 GameProgress::ApplyZoomPreset()
 {
-    FUNCTION_MARKER(0x8004E5F8, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x28;
-    switch (event)
+    FUNCTION_MARKER(0x80014900, "SLUS_008.06");
+    uint32 flags = camera_modes.mode_flags;
+    if ((flags & 1) == 0)
     {
-    case 0:
-        this->Initialize(object, payload);
-        return 1;
-    case 1:
-        this->Update(object, game, frame);
-        return 1;
-    case 2:
-    {
-        uint32 previous_mode = this->mode;
-        this->Finish(object, frame);
-        if (payload == previous_mode)
-            return 1;
-        uint32 mode = game_progress.camera_current_state;
-        G3CameraHandler target = G3CameraStateHandler(mode);
-        if (target == 0)
-            return 0;
-        return G3InvokeCameraHandler(target, object, game, 2, payload, frame);
+        uint32 index = camera_zoom_idx;
+        uint32 value = (uint16)camera_distance_presets[(index & 0x3fffffff) < 9 ? (index & 0x3fffffff) : 1];
+        camera_base_distance = (uint16)(value);
     }
-    case 6:
-        this->Reset();
-        return 1;
-    case 11:
-        this->ForwardInput(object, payload, frame);
-        return 1;
-    case 22:
+    if ((flags & 2) == 0)
     {
-        this->Finish(object, frame);
-        uint32 mode = game_progress.camera_current_state;
-        G3CameraHandler target = G3CameraStateHandler(mode);
-        if (target == 0)
-            return 0;
-        return G3InvokeCameraHandler(target, object, game, 22, payload, frame);
+        uint32 index = camera_zoom_idx;
+        uint32 value = (uint16)camera_pitch_presets[(index & 0x3fffffff) < 9 ? (index & 0x3fffffff) : 1];
+        camera_base_pitch = (uint16)(value);
+        return value;
     }
-    case 24:
-    {
-        uint32 mode = this->mode;
-        G3CameraHandler target = G3CameraStateHandler(mode);
-        return G3InvokeCameraHandler(target, object, game, 24, payload, frame);
-    }
-    default:
+    return flags & 2;
+}
+
+uint32 GameProgress::InputCameraHeading() const
+{
+    FUNCTION_MARKER(0x80014F00, "SLUS_008.06");
+    uint32 flags = main_flags;
+    if ((flags & 8) != 0)
+        return (uint32)(sint16)camera_vectors[1][2];
+    return (uint32)camera_aim.saved_angles.euler.z;
+}
+
+uint32 GameProgress::CalculateCameraBoundsCorrection(const uint16 *position, uint16 *delta) const
+{
+    FUNCTION_MARKER(0x80014f38, "SLUS_008.06");
+    delta[0] = 0;
+    delta[1] = 0;
+    delta[2] = 0;
+    uint32 flags = this->camera_control_flags;
+    if ((flags & 0x200) == 0)
         return 0;
-    }
+    sint32 lower_x = (sint16)this->camera_clip_bounds[0];
+    uint16 clipped[3];
+    clipped[0] = (uint16)position[0];
+    clipped[1] = (uint16)position[1];
+    clipped[2] = (uint16)position[2];
+    sint32 signed_x = (sint16)clipped[0];
+    uint32 sel_x = this->camera_clip_bounds[0];
+    uint32 x_bits = clipped[0];
+    if (lower_x < signed_x)
+        sel_x = x_bits;
+    sint32 upper_x = (sint16)this->camera_clip_bounds[3];
+    uint32 clamped_x = (uint32)upper_x;
+    if ((sint16)(sel_x & 0xffff) < upper_x)
+        clamped_x = sel_x;
+    uint32 sel_y = this->camera_clip_bounds[1];
+    uint32 y_bits = clipped[1];
+    sint32 lower_y = (sint16)this->camera_clip_bounds[1];
+    clipped[0] = (uint16)clamped_x;
+    if (lower_y < (sint16)(y_bits & 0xffff))
+        sel_y = y_bits;
+    sint32 upper_y = (sint16)this->camera_clip_bounds[4];
+    uint32 clamped_y = (uint32)upper_y;
+    if ((sint16)(sel_y & 0xffff) < upper_y)
+        clamped_y = sel_y;
+    uint32 sel_z = this->camera_clip_bounds[2];
+    uint32 z_bits = clipped[2];
+    sint32 lower_z = (sint16)this->camera_clip_bounds[2];
+    clipped[1] = (uint16)clamped_y;
+    if (lower_z < (sint16)(z_bits & 0xffff))
+        sel_z = z_bits;
+    sint32 upper_z = (sint16)this->camera_clip_bounds[5];
+    uint32 clamped_z = (uint32)upper_z;
+    if ((sint16)(sel_z & 0xffff) < upper_z)
+        clamped_z = sel_z;
+    clipped[2] = (uint16)clamped_z;
+    uint32 pos_x = position[0];
+    delta[0] = (uint16)(clamped_x - pos_x);
+    uint32 local_y = clipped[1];
+    uint32 pos_y = position[1];
+    delta[1] = (uint16)(local_y - pos_y);
+    uint32 local_z = clipped[2];
+    uint32 pos_z = position[2];
+    uint32 result = local_z - pos_z;
+    delta[2] = (uint16)result;
+    return result;
 }
 
-
-void G3CameraBlendState::Reset(void)
+void GameProgress::UpdateCameraMatrices(uint32 guest_stack)
 {
-    FUNCTION_MARKER(0x8004DF5C, "SLUS_008.06");
-    this->Clear();
-}
-
-
-uint32 G3CameraBlendState::Initialize(uint32 object, uint32 mode)
-{
-    FUNCTION_MARKER(0x8004DF88, "SLUS_008.06");
-    this->Clear();
-    uint32 previous_mode = game_progress.camera_current_state;
-    this->mode = mode;
-    this->rate = 0;
-    this->progress = 0x1000;
-    this->previous_mode = previous_mode;
-    uint32 words[2];
-    for (uint32 index = 0; index < 2; ++index)
-    {
-        uint32 source = object + 0x10 + index * 4;
-        uint32 high_address = source + 3;
-        uint32 high_lane = high_address & 3;
-        uint32 high = r_masked_u32(high_address & 0xfffffffc, (1u << (high_lane + 1)) - 1);
-        uint32 low_lane = source & 3;
-        uint32 low = r_masked_u32(source & 0xfffffffc, (15u << low_lane) & 15);
-        words[index] = low_lane == 0 ? low : (high << ((3 - high_lane) * 8)) | (low >> (low_lane * 8));
-    }
-    for (uint32 index = 0; index < 2; ++index)
-    {
-        WriteLe32((uint8 *)this->previous_rotation + index * 4, words[index]);
-    }
-    uint32 high_address = object + 3;
-    uint32 high_lane = high_address & 3;
-    uint32 high = r_masked_u32(high_address & 0xfffffffc, (1u << (high_lane + 1)) - 1);
-    uint32 low_lane = object & 3;
-    uint32 low = r_masked_u32(object & 0xfffffffc, (15u << low_lane) & 15);
-    uint32 word = low_lane == 0 ? low : (high << ((3 - high_lane) * 8)) | (low >> (low_lane * 8));
-    uint32 z = (uint32)r_s16(object + 4);
-    WriteLe32((uint8 *)this->previous_position, word);
-    this->previous_position[2] = (uint16)z;
-    this->active = 1;
-    this->duration = 30;
-    return 30;
-}
-
-
-uint32 G3CameraBlendState::Update(uint32 object, uint32 game, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x8004E03C, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x70;
-    uint32 mode = this->mode;
-    G3CameraHandler target = G3CameraStateHandler(mode);
-    w_u32(frame + 0x58, 0);
-    G3InvokeCameraHandler(target, object, game, 4, frame + 0x28, frame);
-    uint32 coordinate = r_u16(frame + 0x28);
-    uint32 delta_x = coordinate - r_u16(object);
-    sint32 x = (sint16)delta_x;
-    uint32 squared_x = (uint32)(x * x);
-    w_u16(frame + 0x20, delta_x);
-    coordinate = r_u16(frame + 0x2a);
-    uint32 delta_y = coordinate - r_u16(object + 2);
-    sint32 y = (sint16)delta_y;
-    uint32 squared_y = (uint32)(y * y);
-    w_u16(frame + 0x22, delta_y);
-    coordinate = r_u16(frame + 0x2c);
-    uint32 delta_z = coordinate - r_u16(object + 4);
-    sint32 z = (sint16)delta_z;
-    uint32 squared_z = (uint32)(z * z);
-    uint32 requested_angle = (uint32)r_s16(frame + 0x34);
-    w_u16(frame + 0x24, delta_z);
-    uint32 current_angle = (uint32)r_s16(object + 0x18);
-    uint32 squared_length = squared_x + squared_y + squared_z;
-    uint32 difference = G3Function80038B48(current_angle, requested_angle);
-    bool close = false;
-    if (this->active != 0 && (sint32)squared_length < 64)
-    {
-        sint32 signed_difference = (sint16)difference;
-        uint32 magnitude = signed_difference < 0 ? 0u - (uint32)signed_difference : (uint32)signed_difference;
-        if ((sint32)magnitude < 8)
-        {
-            w_u32(frame + 0x58, 1);
-            close = true;
-        }
-    }
-    uint8 pose[24];
-    for (uint32 index = 0; index < 24; ++index)
-        pose[index] = r_u8(frame + 0x40 + index);
-    uint8 completion[4];
-    WriteLe32(completion, r_u32(frame + 0x58));
-    if (!close)
-    {
-        uint32 progress = this->gate;
-        uint32 result = this->Blend((const uint8 *)psx_addr(frame + 0x28, 6), (const uint8 *)psx_addr(frame + 0x34, 6), (const uint8 *)this->previous_position, (const uint8 *)this->previous_rotation, pose, pose + 12, progress, completion);
-        w_u32(frame + 0x58, ReadLe32(completion));
-        if (result == 0)
-            return result;
-    }
-    uint32 completed = ReadLe32(completion);
-    this->active = 0;
-    if (completed != 0)
-    {
-        uint32 words[4];
-        for (uint32 index = 0; index < 4; ++index)
-            words[index] = r_u32(frame + 0x28 + index * 4);
-        for (uint32 index = 0; index < 4; ++index)
-            w_u32(frame + 0x40 + index * 4, words[index]);
-        words[0] = r_u32(frame + 0x38);
-        words[1] = r_u32(frame + 0x3c);
-        w_u32(frame + 0x50, words[0]);
-        w_u32(frame + 0x54, words[1]);
-        this->Finish(object, frame);
-        for (uint32 index = 0; index < 24; ++index)
-            pose[index] = r_u8(frame + 0x40 + index);
-    }
-    return game_progress.ApplyCameraPose(object, pose);
-}
-
-
-uint32 G3CameraBlendState::Finish(uint32 object, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x8004E1F4, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x18;
-    uint32 state = this->mode;
-    G3Function80015098(state);
-    uint32 mode = game_progress.camera_current_state;
-    G3CameraHandler target = G3CameraStateHandler(mode);
-    if (target == 0)
-        return 0;
-    uint32 game = game_progress.game_root_address;
-    uint32 payload = game_progress.camera_transition_mode;
-    return G3InvokeCameraHandler(target, object, game, 16, payload, frame);
-}
-
-
-uint32 G3CameraBlendState::ForwardInput(uint32 object, uint32 payload, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x8004E260, "SLUS_008.06");
+    FUNCTION_MARKER(0x80026E80, "SLUS_008.06");
     uint32 frame = guest_stack - 0x20;
-    uint32 state = this->mode;
-    G3Function80015098(state);
-    uint32 mode = game_progress.camera_current_state;
-    G3CameraHandler target = G3CameraStateHandler(mode);
-    if (target == 0)
-        return 0;
-    uint32 game = game_progress.game_root_address;
-    return G3InvokeCameraHandler(target, object, game, 11, payload, frame);
+    this->camera_stage = 1;
+    camera_modes.UpdateFrame(frame);
+    camera_matrices.UpdateProjection();
+    this->camera_stage = 1;
 }
 
-
-uint32 G3CameraBlendState::Blend(const uint8 *position, const uint8 *rotation, const uint8 *previous_position, const uint8 *previous_rotation, uint8 *output_position, uint8 *output_rotation, uint32 gated, uint8 *completed)
+void GameProgress::SetCameraGate(uint32 mode)
 {
-    FUNCTION_MARKER(0x8004E2F4, "SLUS_008.06");
-    WriteLe32(completed, 0);
-    if (gated != 0 && game_progress.camera_tracking.moved == 0)
-        return 0;
-    uint16 difference[3];
-    uint16 scaled[3];
-    uint16 rotation_difference[3];
-    for (uint32 index = 0; index < 3; ++index)
-    {
-        uint32 coordinate = ReadLe16(position + index * 2);
-        uint32 previous = ReadLe16(previous_position + index * 2);
-        difference[index] = (uint16)(coordinate - previous);
-    }
-    for (uint32 index = 0; index < 3; ++index)
-    {
-        uint32 angle = ReadLe16(rotation + index * 2);
-        uint32 previous = ReadLe16(previous_rotation + index * 2);
-        rotation_difference[index] = (uint16)(angle - previous);
-    }
-    uint32 distance = G3VectorLength((const uint8 *)difference);
-    uint32 angle = rotation_difference[0] & 0xfff;
-    rotation_difference[0] = (uint16)angle;
-    if (angle >= 0x800)
-        rotation_difference[0] = (uint16)(angle - 0x1000);
-    angle = rotation_difference[2] & 0xfff;
-    rotation_difference[2] = (uint16)angle;
-    if (angle >= 0x800)
-        rotation_difference[2] = (uint16)(angle - 0x1000);
-    if (distance == 0 && (sint16)rotation_difference[0] == 0 && (sint16)rotation_difference[1] == 0 && (sint16)rotation_difference[2] == 0)
-    {
-        WriteLe32(completed, 1);
-        return 1;
-    }
-    uint32 duration = this->duration;
-    uint32 step = duration == 0 ? 0xffffffff : (uint32)(4096 / (sint32)duration);
-    uint32 rate = (uint32)(sint16)this->rate;
-    uint32 progress = (uint32)(sint16)this->progress;
-    uint32 previous;
-    uint32 coordinate;
-    uint32 change = G3Function80064680(progress, rate, step);
-    change = (uint32)(sint16)change;
-    uint32 magnitude = (sint32)change < 0 ? 0u - change : change;
-    if ((sint32)magnitude < 9)
-    {
-        WriteLe32(completed, 1);
-        return 1;
-    }
-    progress = this->progress + change;
-    uint32 weight = 0x1000u - progress;
-    uint32 product = weight * distance;
-    this->progress = progress;
-    if ((sint32)product < 0)
-        product += 0xfff;
-    uint32 length = (uint32)((sint32)(product << 4) >> 16);
-    G3VectorScaleToLength((uint8 *)scaled, length, (const uint8 *)difference);
-    for (uint32 index = 0; index < 3; ++index)
-    {
-        coordinate = scaled[index];
-        previous = ReadLe16(previous_position + index * 2);
-        WriteLe16(output_position + index * 2, coordinate + previous);
-    }
-    uint32 pitch = (uint32)(sint16)rotation_difference[0] * weight;
-    if ((sint32)pitch < 0)
-        pitch += 0xfff;
-    uint32 yaw = (uint32)(sint16)rotation_difference[2] * weight;
-    pitch = (uint32)((sint32)pitch >> 12);
-
-
-    if ((sint32)yaw < 0)
-        yaw += 0xfff;
-    yaw = (uint32)((sint32)yaw >> 12);
-
-    previous = ReadLe16(previous_rotation);
-    WriteLe16(output_rotation, pitch + previous);
-    coordinate = 0;
-    previous = ReadLe16(previous_rotation + 2);
-    WriteLe16(output_rotation + 2, coordinate + previous);
-    coordinate = (uint16)yaw;
-    previous = ReadLe16(previous_rotation + 4);
-    WriteLe16(output_rotation + 4, coordinate + previous);
-    return 1;
+    FUNCTION_MARKER(0x8004d8a0, "SLUS_008.06");
+    this->camera_gate = (uint16)(mode);
 }
 
-
-uint32 G3CameraBlendState::SetGate(uint32 transition)
+uint32 GameProgress::InitializeLevelCamera(const LevelHeader &level, uint32 guest_stack)
 {
-    FUNCTION_MARKER(0x8004E2D0, "SLUS_008.06");
-    this->gate = transition == 0xffffffff;
-    return 1;
-}
-
-static uint32 UpdateProjectionVectors(uint32 object)
-{
-    FUNCTION_MARKER(0x80014164, "SLUS_008.06");
-    uint32 matrix = r_u32(object + 0x80);
-    ApplyMatrixSV((MATRIX *)psx_addr(matrix, 20), &game_progress.projection_vectors[0], (SVECTOR *)psx_addr(object + 0x20, 6));
-    matrix = r_u32(object + 0x80);
-    ApplyMatrixSV((MATRIX *)psx_addr(matrix, 20), &game_progress.projection_vectors[1], (SVECTOR *)psx_addr(object + 0x26, 6));
-    matrix = r_u32(object + 0x80);
-    ApplyMatrixSV((MATRIX *)psx_addr(matrix, 20), &game_progress.projection_vectors[2], (SVECTOR *)psx_addr(object + 0x2c, 6));
-    matrix = r_u32(object + 0x80);
-    ApplyMatrixSV((MATRIX *)psx_addr(matrix, 20), &game_progress.projection_vectors[3], (SVECTOR *)psx_addr(object + 0x40, 6));
-    matrix = r_u32(object + 0x80);
-    ApplyMatrixSV((MATRIX *)psx_addr(matrix, 20), &game_progress.projection_vectors[4], (SVECTOR *)psx_addr(object + 0x46, 6));
-    uint32 xy = r_u32(object);
-    uint32 z_pad = r_u32(object + 4);
-    VECTOR first = RotatePackedVector((const uint8 *)psx_addr(object + 0x20, 18), xy, z_pad);
-    w_u32(object + 0x60, first.vx);
-    w_u32(object + 0x64, first.vy);
-    w_u32(object + 0x68, first.vz);
-    xy = r_u32(object);
-    z_pad = r_u32(object + 4);
-    VECTOR second = RotatePackedVector((const uint8 *)psx_addr(object + 0x40, 18), xy, z_pad);
-    w_u32(object + 0x6c, second.vx);
-    w_u32(object + 0x70, second.vy);
-    w_u32(object + 0x74, second.vz);
-    return object + 0x6c;
-}
-
-void GameProgress::CopyCameraVector(uint16 *destination) const
-{
-    FUNCTION_MARKER(0x8004DA00, "SLUS_008.06");
-    for (uint32 axis = 0; axis < 3; ++axis)
-    {
-        destination[axis] = this->camera_vectors[0][axis];
-    }
-}
-
-void GameProgress::CopyCameraVectorWithPadding(uint16 *destination) const
-{
-    FUNCTION_MARKER(0x8004DA30, "SLUS_008.06");
-    for (uint32 axis = 0; axis < 4; ++axis)
-    {
-        destination[axis] = this->camera_vectors[1][axis];
-    }
+    FUNCTION_MARKER(0x8004d8b8, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x20;
+    ResetCameraState(frame);
+    frustum.BuildPlaneNormals();
+    uint32 value = level.start_position[2];
+    this->camera_matrices.rot_parameter = (uint16)(value);
+    value = level.start_position[2];
+    this->camera_matrices.rot_setting = (uint16)(value);
+    return value;
 }
 
 void GameProgress::GetCameraScale(uint16 *scale) const
@@ -2650,121 +1948,798 @@ void GameProgress::SetCameraScale(const uint16 *scale)
     }
 }
 
-static void BuildCameraViewMatrices(uint32 camera, uint32 guest_stack)
+void GameProgress::CopyCameraVector(uint16 *destination) const
 {
-    FUNCTION_MARKER(0x80030FF0, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x98;
-    uint32 matrix = r_u32(camera + 0x78);
-    MATRIX rotation;
-    MATRIX basis;
-    uint16 origin[3];
-    if ((game_progress.main_flags & 8) == 0)
+    FUNCTION_MARKER(0x8004DA00, "SLUS_008.06");
+    for (uint32 axis = 0; axis < 3; ++axis)
     {
-        if (G3Function8004D9C0() == 0)
+        destination[axis] = this->camera_vectors[0][axis];
+    }
+}
+
+void GameProgress::CopyCameraVectorWithPadding(uint16 *destination) const
+{
+    FUNCTION_MARKER(0x8004DA30, "SLUS_008.06");
+    for (uint32 axis = 0; axis < 4; ++axis)
+    {
+        destination[axis] = this->camera_vectors[1][axis];
+    }
+}
+
+uint32 GameProgress::SetCameraVector()
+{
+    FUNCTION_MARKER(0x8004DA68, "SLUS_008.06");
+    this->camera_vectors[2][0] = (uint16)((uint16)game_progress.camera_aim.position.xyz.x);
+    this->camera_vectors[2][1] = (uint16)((uint16)game_progress.camera_aim.position.xyz.y);
+    uint32 z = (uint16)game_progress.camera_aim.position.xyz.z;
+    this->camera_vectors[2][2] = (uint16)(z);
+    return z;
+}
+
+uint32 GameProgress::MovementCameraYaw() const
+{
+    FUNCTION_MARKER(0x8004db1c, "SLUS_008.06");
+    return this->movement_camera_yaw;
+}
+
+uint32 GameProgress::SetCameraTrackingPreference(uint32 enabled, uint32 guest_stack)
+{
+    FUNCTION_MARKER(0x8004df00, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x18;
+    this->camera_tracking_preference = enabled;
+    return CameraModes::Broadcast(0x1a, enabled, frame);
+}
+
+uint32 GameProgress::CameraTrackingEnabled(void)
+{
+    FUNCTION_MARKER(0x8004df3c, "SLUS_008.06");
+    return this->camera_tracking_preference != 0 ? 1 : 0;
+}
+
+uint32 GameProgress::SetCameraBypass(uint32 enabled, uint32 preserved_result)
+{
+    FUNCTION_MARKER(0x8004df4c, "SLUS_008.06");
+    this->camera_bypass = enabled;
+    return preserved_result;
+}
+
+uint32 GameProgress::AlignCameraToSurface(const sint16 *direction, const sint16 *reference)
+{
+    FUNCTION_MARKER(0x800500c0, "SLUS_008.06");
+    sint16 camera_angles[4];
+    MATRIX &matrix = *camera_matrices.primary_rot;
+    ObjectSlot *view = game_progress.level_bindings.player;
+    uint32 mode = this->camera_modes.view_mode;
+    uint32 camera_angle = (uint16)game_progress.camera_aim.saved_angles.euler.z;
+    if (mode == 0)
+    {
+        uint32 angle = AngleBetweenDirections(direction, reference);
+        angle = (uint32)((sint32)(angle << 16) >> 16);
+        this->camera_matrices.UpdateRotationScale(angle);
+        sint16 rot_axis[3];
+        uint32 dir_coord = (uint32)direction[1];
+        uint32 reference_coord = (uint32)reference[2];
+        uint32 product = dir_coord * reference_coord;
+        dir_coord = (uint32)direction[2];
+        reference_coord = (uint32)reference[1];
+        uint32 difference = product - dir_coord * reference_coord;
+        rot_axis[0] = (sint16)(0 - (uint32)((sint32)difference >> 12));
+        dir_coord = (uint32)direction[0];
+        reference_coord = (uint32)reference[2];
+        product = dir_coord * reference_coord;
+        dir_coord = (uint32)direction[2];
+        reference_coord = (uint32)reference[0];
+        difference = product - dir_coord * reference_coord;
+        rot_axis[1] = (sint16)((uint32)((sint32)difference >> 12));
+        dir_coord = (uint32)direction[0];
+        reference_coord = (uint32)reference[1];
+        product = dir_coord * reference_coord;
+        dir_coord = (uint32)direction[1];
+        reference_coord = (uint32)reference[0];
+        difference = product - dir_coord * reference_coord;
+        rot_axis[2] = (sint16)(0 - (uint32)((sint32)difference >> 12));
+        RotateMatrixAboutAxis(rot_axis, matrix, angle);
+        uint32 projected[2][3];
+        uint32 column_x = (uint32)matrix.m[0][0];
+        uint32 column_y = (uint32)matrix.m[1][0];
+        uint32 column_z = (uint32)matrix.m[2][0];
+        uint32 dir_x = (uint32)direction[0];
+        uint32 dot = column_x * dir_x;
+        dir_coord = (uint32)direction[1];
+        dot += column_y * dir_coord;
+        dir_coord = (uint32)direction[2];
+        dot += column_z * dir_coord;
+        dot = (uint32)((sint32)dot >> 12);
+        product = dot * dir_x;
+        uint32 x = column_x - (uint32)((sint32)product >> 12);
+        projected[0][0] = x;
+        dir_coord = (uint32)direction[1];
+        product = dot * dir_coord;
+        uint32 y = column_y - (uint32)((sint32)product >> 12);
+        projected[0][1] = y;
+        dir_coord = (uint32)direction[2];
+        product = dot * dir_coord;
+        uint32 z = column_z - (uint32)((sint32)product >> 12);
+        projected[0][2] = z;
+        for (uint32 pass = 0; pass < 2; ++pass)
         {
-            uint32 source = G3Function8004D9F0();
-            TransposeMatrix((MATRIX *)psx_addr(source, 18), &rotation);
+            uint32 *local = projected[0];
+            if (pass == 1)
+            {
+                dir_coord = (uint32)direction[1];
+                uint32 proj_z = projected[0][2];
+                product = dir_coord * proj_z;
+                uint32 proj_y = projected[0][1];
+                dir_coord = (uint32)direction[2];
+                difference = product - dir_coord * proj_y;
+                x = (uint32)((sint32)(difference << 4) >> 16);
+                projected[1][0] = x;
+                dir_coord = (uint32)direction[0];
+                product = dir_coord * proj_z;
+                uint32 proj_x = projected[0][0];
+                dir_coord = (uint32)direction[2];
+                difference = product - dir_coord * proj_x;
+                y = 0 - (uint32)((sint32)difference >> 12);
+                y = (uint32)((sint32)(y << 16) >> 16);
+                projected[1][1] = y;
+                dir_coord = (uint32)direction[0];
+                product = dir_coord * proj_y;
+                dir_coord = (uint32)direction[1];
+                difference = product - dir_coord * proj_x;
+                z = (uint32)((sint32)(difference << 4) >> 16);
+                projected[1][2] = z;
+                local = projected[1];
+            }
+            uint32 absolute_x = (sint32)x < 0 ? 0 - x : x;
+            uint32 absolute_y = (sint32)y < 0 ? 0 - y : y;
+            uint32 absolute_z = (sint32)z < 0 ? 0 - z : z;
+            sint32 minimum = (sint16)absolute_x;
+            sint32 middle = (sint16)absolute_y;
+            sint32 maximum = (sint16)absolute_z;
+            if (minimum > middle)
+            {
+                sint32 temporary = minimum;
+                minimum = middle;
+                middle = temporary;
+            }
+            if (middle > maximum)
+            {
+                sint32 temporary = middle;
+                middle = maximum;
+                maximum = temporary;
+            }
+            if (minimum > middle)
+            {
+                sint32 temporary = minimum;
+                minimum = middle;
+                middle = temporary;
+            }
+            sint32 length = (30 * maximum + 12 * middle + 9 * minimum) / 8;
+            if (length != 0)
+            {
+                uint32 numerator = local[0] << 14;
+                uint32 normalized_x = (uint32)((sint64)(sint32)numerator / length);
+                numerator = local[1] << 14;
+                uint32 normalized_y = (uint32)((sint64)(sint32)numerator / length);
+                numerator = local[2] << 14;
+                uint32 normalized_z = (uint32)((sint64)(sint32)numerator / length);
+                local[0] = (uint32)(sint32)(sint16)normalized_x;
+                local[1] = (uint32)(sint32)(sint16)normalized_y;
+                local[2] = (uint32)(sint32)(sint16)normalized_z;
+            }
+        }
+        uint32 component = (uint16)projected[0][0];
+        matrix.m[0][0] = (sint16)component;
+        component = (uint16)projected[1][0];
+        matrix.m[0][1] = (sint16)component;
+        component = (uint16)direction[0];
+        matrix.m[0][2] = (sint16)component;
+        component = (uint16)projected[0][1];
+        matrix.m[1][0] = (sint16)component;
+        component = (uint16)projected[1][1];
+        matrix.m[1][1] = (sint16)component;
+        component = (uint16)direction[1];
+        matrix.m[1][2] = (sint16)component;
+        component = (uint16)projected[0][2];
+        matrix.m[2][0] = (sint16)component;
+        component = (uint16)projected[1][2];
+        matrix.m[2][1] = (sint16)component;
+        component = (uint16)direction[2];
+        matrix.m[2][2] = (sint16)component;
+        MatrixToEulerAngles(matrix, camera_angles, 0x15);
+        CameraAnglesToRotation(camera_angles, this->camera_matrices.rots[1]);
+        BuildRotationMatrix((uint16)camera_angles[0], (uint16)camera_angles[1], (uint16)camera_angles[2], matrix);
+        this->camera_matrices.surface_active = 1;
+        return 1;
+    }
+    uint32 dir_y = (uint32)direction[1];
+    uint32 dir_x = (uint32)direction[0];
+    uint32 angle = AngleFromXY(dir_y, dir_x) + 0x400;
+    uint32 signed_camera_angle = (uint32)((sint32)(camera_angle << 16) >> 16);
+    uint32 signed_angle = (uint32)((sint32)(angle << 16) >> 16);
+    uint32 difference = AngleDifference(signed_camera_angle, signed_angle);
+    sint32 turn = (sint16)difference;
+    if (turn != 0 && (this->follow_camera.motion_flags & 0x800) == 0)
+    {
+        this->CancelCameraSearch();
+        uint32 flags = this->follow_camera.tracking_input.flags & 0xffffff3f;
+        this->follow_camera.tracking_input.flags = (uint32)(flags);
+        this->follow_camera.tracking_input.flags = (uint32)(flags | (turn > 0 ? 0x40 : 0x80));
+        this->follow_camera.tracking_input.turn_duration = (uint32)(0x20);
+        this->follow_camera.tracking_input.turn_angle = (uint32)(signed_angle - 0x400);
+    }
+    sint32 horizontal = direction[0];
+    if (horizontal < 0)
+        horizontal = -horizontal;
+    bool vertical = horizontal < 5;
+    if (vertical)
+    {
+        horizontal = direction[1];
+        if (horizontal < 0)
+            horizontal = -horizontal;
+        vertical = horizontal < 5;
+    }
+    if (vertical)
+    {
+        if (direction[2] >= 0)
+        {
+            SetIdentityRotation(matrix);
+            uint32 heading = (uint16)game_progress.camera_aim.saved_angles.euler.z;
+            ObjectSlot::Checked(view).state.render.pose.angles.euler.z = (sint16)(heading - 0x400);
         }
         else
-            SetIdentityRotation((uint8 *)&rotation);
-        RotateMatrixRowsZ(0u - (uint32)r_s16(camera + 0xc), (uint8 *)&rotation);
-        RotateMatrixRowsY(0u - (uint32)r_s16(camera + 0xa), (uint8 *)&rotation);
-        RotateMatrixRowsX(0u - (uint32)r_s16(camera + 8), (uint8 *)&rotation);
-        origin[0] = r_u16(camera);
-        origin[1] = r_u16(camera + 2);
-        origin[2] = r_u16(camera + 4);
+        {
+            matrix.m[0][0] = (sint16)0x1000;
+            matrix.m[0][1] = (sint16)0;
+            matrix.m[0][2] = (sint16)0;
+            matrix.m[1][0] = (sint16)0;
+            matrix.m[1][1] = (sint16)0xfffff000;
+            matrix.m[1][2] = (sint16)0;
+            matrix.m[2][0] = (sint16)0;
+            matrix.m[2][1] = (sint16)0;
+            matrix.m[2][2] = (sint16)0xfffff000;
+        }
+        MatrixToEulerAngles(matrix, camera_angles, 0x15);
+        CameraAnglesToRotation(camera_angles, this->camera_matrices.rots[1]);
+        BuildRotationMatrix((uint16)camera_angles[0], (uint16)camera_angles[1], (uint16)camera_angles[2], matrix);
+        MATRIX *result = camera_matrices.primary_rot;
+        this->camera_matrices.surface_active = 0;
+        camera_matrices.active_rot = result;
+        return result == &camera_matrices.surface ? CameraViewMatrices::surface_token : CameraViewMatrices::initial_token;
     }
-    else
-    {
-        uint16 angles[4];
-        game_progress.CopyCameraVector(origin);
-        game_progress.CopyCameraVectorWithPadding(angles);
-        SetIdentityRotation((uint8 *)&rotation);
-        RotateMatrixRowsZ(0u - (uint32)(sint16)angles[2], (uint8 *)&rotation);
-        RotateMatrixRowsY(0u - (uint32)(sint16)angles[1], (uint8 *)&rotation);
-        RotateMatrixRowsX(0u - (uint32)(sint16)angles[0], (uint8 *)&rotation);
-        game_progress.SetCameraVector(camera);
-        w_u16(camera, origin[0]);
-        w_u16(camera + 2, origin[1]);
-        w_u16(camera + 4, origin[2]);
-    }
-    uint32 xy = (uint16)(0u - origin[0]) | ((uint32)(uint16)(0u - origin[1]) << 16);
-    uint32 z_pad = (uint16)(0u - origin[2]);
-    basis.m[0][0] = 4096;
-    basis.m[0][1] = 0;
-    basis.m[0][2] = 0;
-    basis.m[1][0] = 0;
-    basis.m[1][1] = 0;
-    basis.m[1][2] = -4096;
-    basis.m[2][0] = 0;
-    basis.m[2][1] = 4096;
-    basis.m[2][2] = 0;
-    WriteLe16((uint8 *)&rotation + 18, r_u16(frame + 0x22));
-    WriteLe16((uint8 *)&basis + 18, r_u16(frame + 0x42));
-    MulMatrix0(&basis, &rotation, (MATRIX *)psx_addr(matrix, 20));
-    uint32 second_matrix = r_u32(camera + 0x7c);
-    MulMatrix0(&basis, &rotation, (MATRIX *)psx_addr(second_matrix, 20));
-    sint32 row_x = r_s16(matrix) * 512;
-    sint32 row_y = r_s16(matrix + 2) * 512;
-    sint32 row_z = r_s16(matrix + 4) * 512;
-    w_u16(matrix, row_x / 320);
-    w_u16(matrix + 2, row_y / 320);
-    w_u16(matrix + 4, row_z / 320);
-    uint16 scale[4];
-    game_progress.GetCameraScale(scale);
-    sint32 element = r_s16(matrix);
-    for (uint32 index = 0; index != 9; ++index)
-    {
-        sint32 row_scale = (sint16)scale[index / 3];
-        uint32 product = (uint32)element * (uint32)row_scale;
-        sint32 next = 0;
-        if (index != 8)
-            next = r_s16(matrix + (index + 1) * 2);
-        w_u16(matrix + index * 2, (sint32)product >> 12);
-        element = next;
-    }
-    VECTOR translation = RotatePackedVector((const uint8 *)psx_addr(matrix, 18), xy, z_pad);
-    TransMatrix((MATRIX *)psx_addr(matrix, 32), &translation);
-    second_matrix = r_u32(camera + 0x7c);
-    translation = RotatePackedVector((const uint8 *)psx_addr(second_matrix, 18), xy, z_pad);
-    second_matrix = r_u32(camera + 0x7c);
-    TransMatrix((MATRIX *)psx_addr(second_matrix, 32), &translation);
+    sint16 tangent[3];
+    sint16 binormal[3];
+    dir_y = 0 - (uint32)direction[1];
+    tangent[0] = (sint16)dir_y;
+    dir_x = (uint32)direction[0];
+    tangent[2] = (sint16)0;
+    tangent[1] = (sint16)dir_x;
+    uint32 dir_z = (uint32)direction[2];
+    uint32 product = 0 - dir_z * dir_x;
+    binormal[0] = (sint16)((uint32)((sint32)product >> 12));
+    dir_z = (uint32)direction[2];
+    uint32 signed_y = (uint32)((sint32)(dir_y << 16) >> 16);
+    product = 0 - dir_z * signed_y;
+    binormal[1] = (sint16)(0 - (uint32)((sint32)product >> 12));
+    uint32 dir_coord = (uint32)direction[0];
+    product = dir_coord * dir_x;
+    dir_coord = (uint32)direction[1];
+    difference = product - dir_coord * signed_y;
+    binormal[2] = (sint16)((uint32)((sint32)difference >> 12));
+    matrix.m[0][0] = (sint16)dir_y;
+    uint32 component = (uint16)binormal[0];
+    matrix.m[0][1] = (sint16)component;
+    component = (uint16)direction[0];
+    matrix.m[0][2] = (sint16)component;
+    component = (uint16)tangent[1];
+    matrix.m[1][0] = (sint16)component;
+    component = (uint16)binormal[1];
+    matrix.m[1][1] = (sint16)component;
+    component = (uint16)direction[1];
+    matrix.m[1][2] = (sint16)component;
+    component = (uint16)tangent[2];
+    matrix.m[2][0] = (sint16)component;
+    component = (uint16)binormal[2];
+    matrix.m[2][1] = (sint16)component;
+    component = (uint16)direction[2];
+    matrix.m[2][2] = (sint16)component;
+    MatrixToEulerAngles(matrix, camera_angles, 0x15);
+    CameraAnglesToRotation(camera_angles, this->camera_matrices.rots[1]);
+    BuildRotationMatrix((uint16)camera_angles[0], (uint16)camera_angles[1], (uint16)camera_angles[2], matrix);
+    MATRIX *cur_matrix = camera_matrices.primary_rot;
+    this->camera_matrices.surface_active = 1;
+    camera_matrices.active_rot = cur_matrix;
+    return 1;
 }
 
-static uint32 UpdateCameraProjection(uint32 camera, uint32 guest_stack)
+uint32 GameProgress::CancelCameraSearch(void)
 {
-    FUNCTION_MARKER(0x8004D968, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x18;
-    BuildCameraViewMatrices(camera, frame);
-    uint32 matrix = r_u32(camera + 0x7c);
-    w_u16(matrix + 0x12, 0);
-    uint32 inverse = r_u32(camera + 0x80);
-    matrix = r_u32(camera + 0x7c);
-    G3Function800313E0((uint8 *)psx_addr(inverse, 32), (const uint8 *)psx_addr(matrix, 32), frame);
-    return UpdateProjectionVectors(camera);
-}
-
-uint32 GameProgress::UpdateCameraMatrices(uint32 game, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x80026E80, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x20;
-    this->camera_stage = 1;
-    G3Function8001471C(game, frame);
-    uint32 camera = r_u32(game + 0x4c);
-    uint32 result = UpdateCameraProjection(camera, frame);
-    this->camera_stage = 1;
+    FUNCTION_MARKER(0x800524e4, "SLUS_008.06");
+    uint32 flags = this->follow_camera.motion_flags;
+    this->follow_camera.search.count = 0;
+    this->follow_camera.motion_speed = (uint32)(0);
+    uint32 result = flags & 0xffffca1f;
+    this->follow_camera.motion_flags = result;
     return result;
 }
 
-uint32 GameProgress::InitializeLevelCamera(uint32 object, const G3LevelHeader &level, uint32 guest_stack)
+void GameProgress::ResetCameraTransition(void)
 {
-    FUNCTION_MARKER(0x8004d8b8, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x20;
-    G3Function80013D38(object, frame);
-    G3Function80012FA4(object, frame);
-    uint32 value = level.start_position[2];
-    this->camera_matrix_parameter = (uint16)(value);
-    value = level.start_position[2];
-    this->camera_matrix_setting = (uint16)(value);
-    return value;
+    FUNCTION_MARKER(0x80055580, "SLUS_008.06");
+    this->camera_target_yaw = 0;
+    this->camera_target_pitch = 0;
+    this->camera_cur_yaw = 0;
+    this->camera_cur_pitch = 0;
+    this->camera_cur_distance = 0;
+    this->camera_radius_max = 0;
+    this->camera_radius_min = 0;
+    this->camera_height_max = 0;
+    this->camera_height_min = 0;
+    this->camera_ox = 0;
+    this->camera_oy = 0;
+    this->camera_oz = 0;
+    this->camera_endpoint_x = 0;
+    this->camera_endpoint_y = 0;
+    this->camera_endpoint_z = 0;
+    this->camera_reverse = 0;
+}
+
+uint32 GameProgress::InitializeCameraTransition(void)
+{
+    FUNCTION_MARKER(0x800555AC, "SLUS_008.06");
+    uint32 source = this->camera_target_res;
+    if (source != 0)
+    {
+        const CameraTargetRecord &target = ScriptCommand<CameraTargetRecord>(source);
+        camera_ox = target.origin[0];
+        camera_oy = target.origin[1];
+        camera_oz = target.origin[2];
+        camera_endpoint_x = target.endpoint[0];
+        camera_endpoint_y = target.endpoint[1];
+        camera_endpoint_z = target.endpoint[2];
+        sint16 oz = (sint16)target.origin[2];
+        sint16 focus_z = (sint16)target.focus[2];
+        camera_height_min = (uint16)(oz < focus_z ? oz : focus_z);
+        camera_height_max = (uint16)(oz > focus_z ? oz : focus_z);
+    }
+    uint32 target_yaw = this->camera_target_yaw;
+    uint32 target_pitch = this->camera_target_pitch;
+    uint32 distance = this->camera_distance_target;
+    this->camera_cur_yaw = (uint16)(target_yaw);
+    this->camera_cur_pitch = (uint16)(target_pitch);
+    this->camera_cur_distance = distance;
+    return target_yaw;
+}
+
+uint32 GameProgress::ComputeCameraPosition(uint16 *output, const uint16 *position)
+{
+    FUNCTION_MARKER(0x80055674, "SLUS_008.06");
+    uint32 pitch = 0u - (uint32)(sint16)this->camera_cur_pitch;
+    uint32 flags = this->camera_modes.mode_flags;
+    if ((flags & 1) != 0)
+    {
+        output[0] = this->camera_ox;
+        output[1] = this->camera_oy;
+        output[2] = this->camera_oz;
+        return 1;
+    }
+    uint32 yaw = this->camera_cur_yaw;
+    sint32 reverse = (sint16)this->camera_reverse;
+    if (reverse == 1)
+        yaw = 0u - (uint32)(sint32)(sint16)yaw;
+    uint16 difference[3];
+    uint32 coord = position[0];
+    uint32 origin = this->camera_ox;
+    difference[0] = (uint16)(coord - origin);
+    coord = position[1];
+    origin = this->camera_oy;
+    difference[2] = 0;
+    difference[1] = (uint16)(coord - origin);
+    uint32 length = (uint32)(sint32)(sint16)FixedPlanarLength(difference);
+    uint32 requested = length - (uint32)(sint32)(sint16)yaw;
+    uint32 lower = (uint32)(sint16)this->camera_radius_min;
+    if ((sint32)lower < (sint32)requested)
+        lower = requested;
+    uint32 limited = (uint32)(sint16)this->camera_radius_max;
+    if ((sint32)lower < (sint32)limited)
+        limited = lower;
+    uint32 adjustment = limited - length;
+    if ((sint32)adjustment < 0)
+        adjustment = 0u - adjustment;
+    uint32 signed_pitch = (uint32)(sint32)(sint16)pitch;
+    uint32 sine = FixedSine(signed_pitch);
+    uint32 cosine = FixedCosine(signed_pitch);
+    uint32 product = (uint32)(sint32)(sint16)adjustment * sine;
+    uint32 height;
+    if (cosine == 0)
+        height = (sint32)product < 0 ? 1u : 0xffffffff;
+    else if (product == 0x80000000 && cosine == 0xffffffff)
+        height = 0x80000000;
+    else
+        height = (uint32)((sint32)product / (sint32)cosine);
+    uint32 lower_z = (uint32)(sint16)this->camera_height_min;
+    uint32 target_z = position[2];
+    uint32 candidate = target_z + height;
+    if ((sint32)lower_z < (sint16)candidate)
+        lower_z = candidate;
+    uint32 final_z = (uint32)(sint16)this->camera_height_max;
+    if ((sint16)lower_z < (sint32)final_z)
+        final_z = lower_z;
+    uint32 ratio = 0;
+    if (length != 0)
+        ratio = (uint32)((sint32)(limited << 12) / (sint32)length);
+    uint32 delta_x = (uint32)(sint16)difference[0];
+    uint32 product_x = ratio * delta_x;
+    uint32 delta_y = (uint32)(sint16)difference[1];
+    uint32 product_y = ratio * delta_y;
+    uint32 delta_z = (uint32)(sint16)difference[2];
+    uint32 product_z = ratio * delta_z;
+    uint32 base_x = this->camera_ox;
+    uint32 proj_x = (uint32)((sint32)product_x >> 12);
+    uint32 result_x = base_x + proj_x;
+    output[0] = (uint16)result_x;
+    uint32 base_y = this->camera_oy;
+    uint32 proj_y = (uint16)((sint32)product_y >> 12);
+    output[2] = (uint16)final_z;
+    uint32 result = base_y + proj_y;
+    output[1] = (uint16)result;
+    return result;
+}
+
+uint32 GameProgress::ComputeCameraRotation(uint16 *output, const uint16 *state, const uint16 *position)
+{
+    FUNCTION_MARKER(0x800558B4, "SLUS_008.06");
+    ComputeDirectionAndDistance(output, position, state);
+    uint32 angle = output[0];
+    uint32 offset = (uint16)this->camera_cur_distance;
+    output[0] = (uint16)(angle + offset);
+    uint32 flags = this->camera_modes.mode_flags;
+    if ((flags & 2) != 0)
+    {
+        angle = this->camera_endpoint_x;
+        output[0] = (uint16)angle;
+    }
+    flags = this->camera_modes.mode_flags;
+    uint32 result = flags & 4;
+    if (result != 0)
+    {
+        result = this->camera_endpoint_z;
+        output[2] = (uint16)result;
+    }
+    return result;
+}
+
+uint32 GameProgress::UpdateCameraPoseDirection(uint16 *state, uint16 *rotation, const uint16 *position)
+{
+    FUNCTION_MARKER(0x80055940, "SLUS_008.06");
+    this->ComputeCameraPosition(state, position);
+    return this->ComputeCameraRotation(rotation, state, position);
+}
+
+uint32 GameProgress::UpdateCameraTransitionPose(CameraPose &pose, const uint16 *position)
+{
+    FUNCTION_MARKER(0x80055990, "SLUS_008.06");
+    pose.pivot[0] = position[0];
+    pose.pivot[1] = position[1];
+    pose.pivot[2] = (uint16)(position[2] + 0x100);
+    UpdateCameraPoseDirection(pose.position, pose.angles, pose.pivot);
+    uint16 difference_vector[3];
+    for (uint32 axis = 0; axis < 3; ++axis)
+    {
+        difference_vector[axis] = (uint16)(pose.pivot[axis] - pose.position[axis]);
+    }
+    uint32 distance = FixedVectorLength(difference_vector[0], difference_vector[1], difference_vector[2]);
+    pose.distance = distance;
+    return distance;
+}
+
+uint32 GameProgress::AdvanceCameraTransition()
+{
+    FUNCTION_MARKER(0x80055A24, "SLUS_008.06");
+    uint32 mode = this->camera_modes.transition_mode;
+    if ((sint32)mode < 0)
+        mode = 0u - mode;
+    sint32 divisor = (sint16)mode;
+    if (divisor == 0)
+    {
+        uint32 distance = this->camera_distance_target;
+        this->camera_cur_distance = distance;
+        return distance;
+    }
+    sint32 angle_limit = 1800 / divisor;
+    uint32 cur_yaw = this->camera_cur_yaw;
+    uint32 cur_pitch = this->camera_cur_pitch;
+    uint32 target_pitch = this->camera_target_pitch;
+    uint32 distance = this->camera_cur_distance;
+    uint32 distance_target = this->camera_distance_target;
+    uint32 pitch_delta = cur_pitch - target_pitch;
+    uint32 distance_delta = distance - distance_target;
+    sint32 distance_limit = 300 / divisor;
+    uint32 target_yaw = this->camera_target_yaw;
+    sint32 yaw_delta = (sint16)(cur_yaw - target_yaw);
+    sint32 yaw_step = -angle_limit;
+    if (yaw_step < yaw_delta)
+        yaw_step = yaw_delta;
+    if (yaw_step < angle_limit)
+        angle_limit = yaw_step;
+    sint32 pitch_step = -distance_limit;
+    if (pitch_step < (sint16)pitch_delta)
+        pitch_step = (sint16)pitch_delta;
+    sint32 clamped_pitch_step = distance_limit;
+    if (pitch_step < clamped_pitch_step)
+        clamped_pitch_step = pitch_step;
+    sint32 distance_step = -distance_limit;
+    if (distance_step < (sint32)distance_delta)
+        distance_step = (sint32)distance_delta;
+    if (distance_step < distance_limit)
+        distance_limit = distance_step;
+    this->camera_cur_yaw = (uint16)(cur_yaw - (uint32)angle_limit);
+    this->camera_cur_pitch = (uint16)(cur_pitch - (uint32)clamped_pitch_step);
+    uint32 result = distance - (uint32)(sint32)(sint16)distance_limit;
+    this->camera_cur_distance = result;
+    return result;
+}
+
+uint32 GameProgress::ApplyCameraTransition()
+{
+    FUNCTION_MARKER(0x80055B40, "SLUS_008.06");
+    uint16 position[3] = {camera_tracking.position[0], camera_tracking.position[1], (uint16)(camera_tracking.position[2] - 0x100)};
+    CameraPose pose;
+    UpdateCameraTransitionPose(pose, position);
+    game_progress.ApplyCameraPose(pose);
+    return this->AdvanceCameraTransition();
+}
+
+uint32 GameProgress::HasCameraTransition(void)
+{
+    FUNCTION_MARKER(0x80055BAC, "SLUS_008.06");
+    return this->camera_modes.transition_mode != 0;
+}
+
+uint32 GameProgress::ConfigureCameraTransition(ScriptFields fields, uint32 guest_stack)
+{
+    FUNCTION_MARKER(0x80055bbc, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x28;
+    uint32 inverse = 0;
+    uint32 minimum = 0xffffffff;
+    uint32 maximum = 0xffffffff;
+    uint32 distance = this->camera_base_distance;
+    uint32 tilt = this->camera_base_pitch;
+    this->camera_distance_target = 0;
+    this->camera_target_yaw = (uint16)(distance);
+    this->camera_target_pitch = (uint16)(tilt);
+    uint32 path = 0;
+    if (fields.HasField())
+    {
+        uint32 maximum_key = 0x7278616du;
+        uint32 path_key = 0x74617369u;
+        uint32 inverse_key = 0x65766e69u;
+        uint32 minimum_key = 0x726e696du;
+        uint32 distance_key = 0x74736964u;
+        uint32 tilt_key = 0x746c6974u;
+        do
+        {
+            uint32 key_prefix = fields.Header().prefix;
+            uint32 key_suffix;
+            uint32 expected_key_word;
+            uint32 value;
+            if (key_prefix == path_key)
+            {
+                path = fields.Value();
+                goto next_rec;
+            }
+            if (key_prefix == inverse_key)
+            {
+                key_suffix = fields.Header().suffix;
+                expected_key_word = 0x5f657372u;
+                if (key_suffix == expected_key_word)
+                {
+                    inverse = 1;
+                    goto next_rec;
+                }
+            }
+            key_prefix = fields.Header().prefix;
+            if (key_prefix == maximum_key)
+            {
+                key_suffix = fields.Header().suffix;
+                expected_key_word = 0x5f5f6461u;
+                if (key_suffix == expected_key_word)
+                {
+                    maximum = fields.Value();
+                    if ((sint32)maximum < 0)
+                        maximum = uint32(0) - maximum;
+                    goto next_rec;
+                }
+                key_prefix = fields.Header().prefix;
+            }
+            if (key_prefix == minimum_key)
+            {
+                key_suffix = fields.Header().suffix;
+                expected_key_word = 0x5f5f6461u;
+                if (key_suffix == expected_key_word)
+                {
+                    minimum = fields.Value();
+                    if ((sint32)minimum < 0)
+                        minimum = uint32(0) - minimum;
+                    goto next_rec;
+                }
+            }
+            key_prefix = fields.Header().prefix;
+            if (key_prefix == distance_key)
+            {
+                key_suffix = fields.Header().suffix;
+                expected_key_word = 0x65636e61u;
+                if (key_suffix == expected_key_word)
+                {
+                    value = fields.Value();
+                    if ((sint32)value < 0)
+                        value = uint32(0) - value;
+                    this->camera_target_yaw = (uint16)(value);
+                    goto next_rec;
+                }
+                key_prefix = fields.Header().prefix;
+            }
+            if (key_prefix == tilt_key)
+            {
+                key_suffix = fields.Header().suffix;
+                expected_key_word = 0x5f5f5f5fu;
+                if (key_suffix == expected_key_word)
+                {
+                    value = fields.Value();
+                    if ((sint32)value < 0)
+                        value = uint32(0) - value;
+                    this->camera_target_pitch = (uint16)(uint32(0) - value);
+                    goto next_rec;
+                }
+            }
+            key_prefix = fields.Header().prefix;
+            expected_key_word = 0x746c6974u;
+            if (key_prefix == expected_key_word)
+            {
+                key_suffix = fields.Header().suffix;
+                expected_key_word = 0x7366666fu;
+                if (key_suffix == expected_key_word)
+                {
+                    value = fields.Value();
+                    if ((sint32)value < 0)
+                        value = uint32(0) - value;
+                    this->camera_distance_target = value;
+                    goto next_rec;
+                }
+            }
+            key_prefix = fields.Header().prefix;
+            expected_key_word = 0x65657073u;
+            if (key_prefix == expected_key_word)
+            {
+                value = fields.Value();
+                expected_key_word = 0x74736166u;
+                if (value == expected_key_word)
+                    this->camera_modes.transition_mode = 0;
+                else
+                {
+                    expected_key_word = 0x776f6c73u;
+                    if (value == expected_key_word)
+                        this->camera_modes.transition_mode = 8;
+                    else
+                    {
+                        expected_key_word = 0x7265766fu;
+                        if (value == expected_key_word)
+                            this->camera_modes.transition_mode = (uint32)-8;
+                    }
+                }
+            }
+        next_rec:
+            fields.Next();
+        } while (fields.HasField());
+    }
+    if (path != 0)
+        this->camera_target_res = path;
+    uint32 result = this->camera_target_res;
+    if (result == 0)
+        return 0;
+    game_progress.camera_modes.Select(2, frame);
+    this->camera_reverse = (uint16)(inverse);
+    if ((sint32)minimum >= 0)
+        this->camera_radius_min = (uint16)(minimum);
+    if ((sint32)maximum >= 0)
+        this->camera_radius_max = (uint16)(maximum);
+    sint32 signed_maximum = (sint16)this->camera_radius_max;
+    sint32 signed_minimum = (sint16)this->camera_radius_min;
+    uint32 minimum_bits = this->camera_radius_min;
+    result = signed_maximum < signed_minimum;
+    if (result != 0)
+        this->camera_radius_max = (uint16)(minimum_bits);
+    return result;
+}
+
+uint32 GameProgress::HandleCameraTransitionEvent(uint32 event, const CameraEventPayload &data)
+{
+    FUNCTION_MARKER(0x80055F18, "SLUS_008.06");
+    uint32 payload = data.value;
+    switch (event)
+    {
+        case 0:
+            this->InitializeCameraTransition();
+            return 1;
+        case 1:
+            this->ApplyCameraTransition();
+            return 1;
+        case 4:
+        {
+            uint16 position[3] = {camera_tracking.position[0], camera_tracking.position[1], (uint16)(camera_tracking.position[2] - 0x100)};
+            UpdateCameraTransitionPose(*data.pose, position);
+            return 1;
+        }
+        case 6:
+            this->ResetCameraTransition();
+            return 1;
+        case 7:
+            return this->HasCameraTransition();
+        case 17:
+        {
+            uint32 mode = this->camera_modes.transition_mode;
+            this->camera_target_yaw = (uint16)(payload);
+            if (mode == 0)
+                this->camera_cur_yaw = (uint16)(payload);
+            return 1;
+        }
+        case 18:
+        {
+            uint32 mode = this->camera_modes.transition_mode;
+            this->camera_target_pitch = (uint16)(payload);
+            if (mode == 0)
+                this->camera_cur_pitch = (uint16)(payload);
+            return 1;
+        }
+        case 21:
+        case 22:
+            return 1;
+        case 24:
+            return payload == 0x13;
+        default:
+            return 0;
+    }
+}
+
+uint32 GameProgress::ActivateCameraOverride()
+{
+    FUNCTION_MARKER(0x800560cc, "SLUS_008.06");
+    this->camera_override_active = 1;
+    camera_aim.CopyPosition(camera_override_pos);
+    return 1;
+}
+
+uint32 GameProgress::CameraTransitionActive(void)
+{
+    FUNCTION_MARKER(0x80056924, "SLUS_008.06");
+    uint32 mode = this->camera_modes.transition_mode;
+    return mode != 0 ? 1 : 0;
+}
+
+uint32 GameProgress::ApplyCameraPose(const CameraPose &pose, bool has_angle_padding)
+{
+    FUNCTION_MARKER(0x8005a248, "SLUS_008.06");
+    for (uint32 axis = 0; axis < 3; ++axis)
+    {
+        camera_aim.position.component[axis] = (sint16)pose.position[axis];
+    }
+    for (uint32 axis = 0; axis < 3; ++axis)
+    {
+        camera_aim.target_angles.component[axis] = (sint16)pose.angles[axis];
+    }
+    // only full rotation copies supply the fourth halfword
+    if (has_angle_padding)
+        camera_aim.target_angles.euler.aux = (sint16)pose.angles[3];
+    uint32 x = (uint16)camera_aim.target_angles.euler.x;
+    uint32 y = (uint16)camera_aim.target_angles.euler.y;
+    uint32 z = (uint16)camera_aim.target_angles.euler.z;
+    camera_aim.saved_angles.euler.z = (sint16)(z);
+    uint32 result = (uint32)(sint32)(sint16)(z & 0xffff);
+    camera_aim.angles.euler.x = (sint16)(x);
+    camera_aim.angles.euler.y = (sint16)(y);
+    camera_aim.angles.euler.z = (sint16)(z);
+    camera_aim.saved_angles.euler.x = (sint16)(x);
+    camera_aim.saved_angles.euler.y = (sint16)(y);
+    this->movement_camera_yaw = result;
+    return result;
 }

@@ -1,117 +1,73 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <limits.h>
 #include <string.h>
+
 #include "xport.h"
 #include "psx.h"
 #include "game_functions.h"
 #include "voice_stream.h"
 #include "archive_directory.h"
+#include "costume_state.h"
+#include "level_code_registry.h"
 
-G3ArchiveDirectoryState archive_directory;
+ArchiveDirectoryState archive_directory;
 #include "archive_queue.h"
 
-G3ArchiveQueueState archive_queue;
+ArchiveQueueState archive_queue;
 
-void G3ArchiveFileView::Clear()
+void ObjectArchive::Clear()
 {
-    G3LoadedArchiveFile empty = {0};
-    file = empty;
+    Detach();
+    OwnedArchiveFile::Clear();
+}
+
+void ObjectArchive::Detach()
+{
+    if (this == &level_res)
+    {
+        level_code_registry.DetachResources();
+        // loading screens still use the previous level status
+        LevelBindings &bindings = game_progress.level_bindings;
+        if (bindings.level_status == LevelBindings::ActiveLevel)
+            bindings.level_status = LevelBindings::ReleasedLevel;
+        game_progress.level_allocations.lights.Clear();
+        player_lifecycle.default_slot.state.render.light_src = 0;
+        object_pool.timed_slot.state.render.light_src = 0;
+        for (uint32 i = 0; i < ObjectPool::capacity; ++i)
+        {
+            object_pool.slots[i].state.render.light_src = 0;
+        }
+    }
+    if (file.data)
+    {
+        // drop borrowed names and texture tracks before releasing their file
+        uintptr start = (uintptr)file.data;
+        if ((uintptr)game_progress.model_reflection_plane - start < file.bytes)
+            game_progress.model_reflection_plane = 0;
+        if ((uintptr)costume_state.prev_name - start < file.bytes)
+            costume_state.prev_name = 0;
+        game_progress.effect_pool.DetachArchive(file);
+    }
     depth = 0;
 }
 
-void G3ArchiveFileView::InvalidateSpan(uint32 address, uint32 bytes)
+void ObjectArchive::InvalidateSpan(uint32 address, uint32 bytes)
 {
+    // detached loading icons no longer belong to a mempack allocation
+    if (this == &level_res && depth == 0)
+        return;
     if (file.bytes != 0 && bytes != 0 && (address - file.address < file.bytes || file.address - address < bytes))
         Clear();
 }
 
-uint32 G3ArchiveDirectoryState::FileBytes(const uint8 *filename)
+void OwnedArchiveFile::ReadSectors(const uint8 *filename, uint32 guest_stack)
 {
-    FUNCTION_MARKER(0x80064d38, "SLUS_008.06");
-    uint32 index = this->FindFile(filename);
-    uint32 count = this->count;
-    if (index == count)
-        return 0;
-    return this->entries[index].file_bytes;
-}
-
-uint32 G3ArchiveNameHash80065448(const uint8 *filename)
-{
-    FUNCTION_MARKER(0x80065448, "SLUS_008.06");
-    uint32 sum = 0;
-    uint32 mixed = 0;
-    uint32 index = 0;
-    uint32 character = *filename;
-    while (character != 0)
-    {
-        uint32 value = character;
-        if (character - 0x61 < 0x1a)
-            value &= 0xdf;
-        uint32 product = value * index;
-        sum += value;
-        ++filename;
-        ++index;
-        character = *filename;
-        mixed ^= product;
-    }
-    return (index << 24) | (sum << 12) | mixed;
-}
-
-uint32 G3ArchiveDirectoryState::FindFile(const uint8 *filename)
-{
-    FUNCTION_MARKER(0x800654ac, "SLUS_008.06");
-    uint32 hash = G3ArchiveNameHash80065448(filename);
-    uint32 low = 0;
-    uint32 high = this->count;
-    if ((sint32)high >= 0)
-    {
-        do
-        {
-            uint32 sum = low + high;
-            uint32 middle = (sum >> 1) | (sum & 0x80000000);
-            uint32 candidate = this->entries[middle].name_hash;
-            if ((sint32)hash < (sint32)candidate)
-                high = middle - 1;
-            else
-            {
-                low = middle + 1;
-                if ((sint32)candidate >= (sint32)hash)
-                    return middle;
-            }
-        } while ((sint32)high >= (sint32)low);
-    }
-    uint32 path_bytes = 0;
-    while (filename[path_bytes] != 0)
-        ++path_bytes;
-    ++path_bytes;
-    {
-#ifndef NDEBUG
-    printf("CD ERROR: file %s not in bigfile\n", (const char *)filename);
-#endif
-    }
-    return this->count;
-}
-
-uint32 G3FindArchiveFile800654AC(uint32 filename)
-{
-    uint32 name_bytes = 0;
-    while (r_u8(filename + name_bytes) != 0)
-        ++name_bytes;
-    return archive_directory.FindFile((const uint8 *)psx_addr(filename, name_bytes + 1));
-}
-
-struct G3ArchiveAllocation
-{
-    G3LoadedArchiveFile file;
-    uint32 capacity;
-};
-
-static G3ArchiveAllocation G3ReadArchiveFile(const uint8 *filename, uint32 guest_stack)
-{
+    Clear();
     uint32 frame = guest_stack - 0x40;
     while (voice_stream.phase != 0)
     {
-        voice_stream.Update(frame);
+        voice_stream.Update();
     }
     uint32 index = archive_directory.FindFile(filename);
     uint32 file_bytes = archive_directory.entries[index].file_bytes;
@@ -133,100 +89,123 @@ static G3ArchiveAllocation G3ReadArchiveFile(const uint8 *filename, uint32 guest
     uint32 checksum = archive_directory.entries[index].checksum;
     uint32 file_offset = archive_directory.entries[index].file_offset;
     uint32 sector_offset = (uint32)((sint32)file_offset >> 11);
-    uint8 *native_output = allocated_bytes != 0 ? (uint8 *)psx_addr(output, allocated_bytes) : 0;
+    uint8 *native_output = 0;
+    if (allocated_bytes != 0)
+    {
+        native_output = (uint8 *)calloc(1, allocated_bytes);
+        if (!native_output)
+            abort();
+    }
     uint32 request = archive_queue.QueueRead(sector_offset, native_output, allocated_bytes, read_sectors, 1, checksum, packed_bytes);
-    G3WaitArchiveRead8002C830(request, frame);
+    game_progress.WaitForArchiveRead(request, frame);
     file_bytes = archive_directory.entries[index].file_bytes;
-    if ((sint32)file_bytes < (sint32)allocated_bytes)
-        game_progress.mempack.Release(allocated_bytes - file_bytes);
-    G3ArchiveAllocation allocation = {{native_output, file_bytes < allocated_bytes ? file_bytes : allocated_bytes, output}, allocated_bytes};
-    return allocation;
+    file.data = native_output;
+    file.bytes = file_bytes < allocated_bytes ? file_bytes : allocated_bytes;
+    file.address = output;
+    capacity = allocated_bytes;
 }
 
-G3LoadedArchiveFile G3LoadFileByNativeName(const uint8 *filename, uint32 guest_stack)
+OwnedArchiveFile::OwnedArchiveFile() : file(), capacity(0)
 {
-    return G3ReadArchiveFile(filename, guest_stack).file;
 }
 
-uint32 G3RelocateObjectOffsets(const uint8 *table, uint32 table_bytes, uint8 *object, uint32 object_bytes, uint32 data_offset, uint32 data, uint32 base)
+OwnedArchiveFile::~OwnedArchiveFile()
+{
+    Clear();
+}
+
+void OwnedArchiveFile::Clear()
+{
+    free(file.data);
+    file.data = 0;
+    file.bytes = 0;
+    file.address = 0;
+    capacity = 0;
+}
+
+void OwnedArchiveFile::ReadFile(const uint8 *filename, uint32 guest_stack)
+{
+    ReadSectors(filename, guest_stack);
+    ReleasePadding();
+}
+
+void OwnedArchiveFile::Take(OwnedArchiveFile &source)
+{
+    if (&source == this)
+        return;
+    Clear();
+    file = source.file;
+    capacity = source.capacity;
+    source.file.data = 0;
+    source.Clear();
+}
+
+void OwnedArchiveFile::ReleasePadding() const
+{
+    if (file.bytes < capacity)
+        game_progress.mempack.Release(capacity - file.bytes);
+}
+
+uint32 LoadedArchiveFile::RelocateObjectOffsets(uint32 count, uint32 data_offset)
 {
     FUNCTION_MARKER(0x800351ec, "SLUS_008.06");
-    uint32 cursor = 0;
-    if (cursor < table_bytes)
+    const uint8 *table = this->data + 4;
+    uint8 *payload = this->data + data_offset;
+    uint32 payload_bytes = this->bytes - data_offset;
+    for (uint32 i = 0; i < count; ++i)
     {
-        do
-        {
-            const uint8 *word = table + cursor;
-            uint32 offset;
-            memcpy(&offset, word, sizeof(offset));
-            if ((sint32)offset < 0)
-                offset += 3;
-            uint32 aligned = (uint32)((sint32)offset >> 2) << 2;
-            uint32 address = data + aligned;
-            uint32 target_offset = data_offset + aligned;
-            uint8 *target = object != 0 && target_offset <= object_bytes && object_bytes - target_offset >= 4
-                ? object + target_offset : (uint8 *)psx_addr(address, 4);
-            uint32 value;
-            memcpy(&value, target, sizeof(value));
-            cursor += 4;
-            value += base;
-            memcpy(target, &value, sizeof(value));
-        } while (cursor < table_bytes);
+        uint32 offset;
+        memcpy(&offset, table + i * 4, sizeof(offset));
+        if ((sint32)offset < 0)
+            offset += 3;
+        uint32 aligned = (uint32)((sint32)offset >> 2) << 2;
+        if (aligned > payload_bytes || payload_bytes - aligned < 4)
+            abort();
+        uint32 value;
+        memcpy(&value, payload + aligned, sizeof(value));
+        value += this->address;
+        memcpy(payload + aligned, &value, sizeof(value));
     }
     return 0;
 }
 
-static G3LoadedArchiveFile G3FinishLoadObject(uint8 *object, uint32 allocation_bytes, const G3LoadedArchiveFile &source_file)
+static void FinishLoadObject(OwnedArchiveFile &allocation)
 {
-    uint32 file = source_file.address;
+    LoadedArchiveFile &file = allocation.file;
+    if (file.bytes < 4)
+        abort();
     uint32 count;
-    memcpy(&count, object, sizeof(count));
-    uint32 rounded = count + 0x200;
-    if ((sint32)rounded < 0)
-        rounded = count + 0x3ff;
-    uint32 sectors = (uint32)((sint32)rounded >> 9);
-    uint32 words = sectors << 9;
-    uint32 bytes = sectors << 11;
-    uint32 table_address = file + 4;
-    uint32 table_end = table_address + (count << 2);
-    uint32 table_bytes = table_address < table_end ? table_end - table_address : 0;
-    const uint8 *table = table_bytes == 0 ? 0 : object != 0 && allocation_bytes >= 4 && table_bytes <= allocation_bytes - 4
-        ? object + 4 : (const uint8 *)psx_addr(table_address, table_bytes);
-    G3RelocateObjectOffsets(table, table_bytes, object, allocation_bytes, bytes, file + bytes, file);
+    memcpy(&count, file.data, sizeof(count));
+    if (count > (file.bytes - 4) / 4)
+        abort();
+    const uint32 object_sector_bytes = 0x800;
+    uint32 sectors = (count + 0x200) >> 9;
+    if (sectors > file.bytes / object_sector_bytes)
+        abort();
+    uint32 bytes = sectors * object_sector_bytes;
+    file.RelocateObjectOffsets(count, bytes);
+    // compaction includes the sector padding before the next memory pack allocation
     uint32 size = game_progress.mempack.last_allocation_size;
-    uint32 end = file + (((uint32)((sint32)size >> 2) - words) << 2);
-    if (file < end)
-    {
-        uint32 copy_bytes = end - file;
-        bool within_object = object != 0 && copy_bytes <= allocation_bytes && bytes <= allocation_bytes && copy_bytes <= allocation_bytes - bytes;
-        uint8 *destination = within_object ? object : (uint8 *)psx_addr(file, copy_bytes);
-        const uint8 *source = within_object ? object + bytes : (const uint8 *)psx_addr(file + bytes, copy_bytes);
-        memmove(destination, source, copy_bytes);
-    }
-    game_progress.mempack.Release(words << 2);
-    uint32 payload_bytes = bytes <= source_file.bytes ? source_file.bytes - bytes : 0;
-    G3LoadedArchiveFile payload = {object, payload_bytes, file};
-    return payload;
+    if (size < file.bytes || size > allocation.capacity)
+        abort();
+    memmove(file.data, file.data + bytes, size - bytes);
+    game_progress.mempack.Release(bytes);
+    file.bytes -= bytes;
 }
 
-
-
-G3LoadedArchiveFile G3LoadObjectByNativeName(const uint8 *filename, uint32 guest_stack)
+void ObjectArchive::LoadObject(const uint8 *filename, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x8002c760, "SLUS_008.06");
     uint32 frame = guest_stack - 0x30;
-    G3ArchiveAllocation allocation = G3ReadArchiveFile(filename, frame);
-    // compaction uses the sector padding before the next memory pack allocation
-    uint32 allocation_bytes = game_progress.mempack.last_allocation_size;
-    uint32 mapped_bytes = allocation_bytes >= 4 ? allocation_bytes : 4;
-    uint8 *object = mapped_bytes <= allocation.capacity ? allocation.file.data
-        : (uint8 *)psx_addr(allocation.file.address, mapped_bytes);
-    return G3FinishLoadObject(object, allocation_bytes, allocation.file);
+    OwnedArchiveFile incoming;
+    incoming.ReadFile(filename, frame);
+    FinishLoadObject(incoming);
+    Clear();
+    Take(incoming);
+    depth = game_progress.mempack.depth;
 }
 
-static char g3_bigfile_path[260];
-
-uint32 G3ArchiveQueueState::ClearPending(void)
+uint32 ArchiveQueueState::ClearPending(void)
 {
     FUNCTION_MARKER(0x80064de8, "SLUS_008.06");
     uint32 pending = this->receive_pending;
@@ -235,25 +214,25 @@ uint32 G3ArchiveQueueState::ClearPending(void)
     return pending;
 }
 
-static bool G3ReadBigfileRequest(G3ArchiveRequest *request)
+bool ArchiveRequest::ReadBigfile() const
 {
-    uint64 offset = (uint64)request->sector_offset * 0x800;
-    uint64 bytes = (uint64)request->sectors * 0x800;
-    if (g3_bigfile_path[0] == 0 || offset > LONG_MAX || bytes > 0xffffffff)
+    uint64 offset = (uint64)this->sector_offset * 0x800;
+    uint64 bytes = (uint64)this->sectors * 0x800;
+    if (archive_directory.bigfile_path[0] == 0 || offset > LONG_MAX || bytes > 0xffffffff)
     {
         {
 #ifndef NDEBUG
-        fprintf(stderr, "BIGFILE read has an invalid path or range\n");
+            fprintf(stderr, "BIGFILE read has an invalid path or range\n");
 #endif
         }
         return false;
     }
-    FILE *file = xport_fopen(g3_bigfile_path, "rb");
+    FILE *file = xport_fopen(archive_directory.bigfile_path, "rb");
     if (file == 0)
     {
         {
 #ifndef NDEBUG
-        fprintf(stderr, "BIGFILE open failed: %s\n", g3_bigfile_path);
+            fprintf(stderr, "BIGFILE open failed: %s\n", archive_directory.bigfile_path);
 #endif
         }
         return false;
@@ -268,8 +247,8 @@ static bool G3ReadBigfileRequest(G3ArchiveRequest *request)
     size_t received = 0;
     if (valid && bytes != 0)
     {
-        if (request->input != 0 && bytes <= request->input_capacity)
-            received = xport_fread(request->input, 1, (size_t)bytes, file);
+        if (this->input != 0 && bytes <= this->input_capacity)
+            received = xport_fread(this->input, 1, (size_t)bytes, file);
         valid = received == (size_t)bytes;
 #if !defined(XPORT_XCRT)
         valid = valid && ferror(file) == 0;
@@ -278,45 +257,18 @@ static bool G3ReadBigfileRequest(G3ArchiveRequest *request)
     if (fclose(file) != 0)
         valid = false;
     if (!valid)
-        {
+    {
 #ifndef NDEBUG
-        fprintf(stderr, "BIGFILE seek/range/read failed: %s, sector %u, sectors %u, received %u\n", g3_bigfile_path, request->sector_offset, request->sectors, (uint32)received);
+        fprintf(stderr, "BIGFILE seek/range/read failed: %s, sector %u, sectors %u, received %u\n", archive_directory.bigfile_path, this->sector_offset, this->sectors, (uint32)received);
 #endif
-        }
+    }
     return valid;
 }
 
-uint32 G3ArchiveQueueState::QueueRead(uint32 sector_offset, uint8 *output, uint32 capacity, uint32 sectors, uint32 checksum_mode, uint32 expected_checksum, uint32 packed_bytes)
+uint32 ArchiveQueueState::QueueRawSectors(uint32 sector_offset, uint8 *input, uint32 capacity, uint32 sectors)
 {
-    FUNCTION_MARKER(0x800652c8, "SLUS_008.06");
-    uint32 index = this->producer_index;
-    G3ArchiveRequest *request = &this->requests[index];
-    while (request->status != 0)
-    {
-        this->Pump();
-    }
-    request->sectors = sectors;
-    // packed input occupies the final sectors of the output allocation
-    uint32 input_bytes = sectors << 11;
-    request->input = output != 0 && input_bytes <= capacity ? output + (capacity - input_bytes) : 0;
-    request->input_capacity = input_bytes;
-    request->output = output;
-    request->output_capacity = capacity;
-    request->sector_offset = sector_offset;
-    request->status = 1;
-    request->checksum_mode = checksum_mode;
-    request->expected_checksum = expected_checksum;
-    request->packed_bytes = packed_bytes;
-    index = this->producer_index;
-    this->producer_index = (index + 1) & 3;
-    this->Pump();
-    return index;
-}
-
-uint32 G3ArchiveQueueState::QueueRawSectors(uint32 sector_offset, uint8 *input, uint32 capacity, uint32 sectors)
-{
-    uint32 index = this->producer_index;
-    G3ArchiveRequest *request = &this->requests[index];
+    uint32 index = this->producer_idx;
+    ArchiveRequest *request = &this->requests[index];
     while (request->status != 0)
     {
         this->Pump();
@@ -331,15 +283,15 @@ uint32 G3ArchiveQueueState::QueueRawSectors(uint32 sector_offset, uint8 *input, 
     request->checksum_mode = 0;
     request->expected_checksum = 0;
     request->packed_bytes = 0;
-    this->producer_index = (index + 1) & 3;
+    this->producer_idx = (index + 1) & 3;
     this->Pump();
     return index;
 }
 
-void G3BigfileInitialize80064900(const char *filename)
+void ArchiveDirectoryState::LoadDirectory(const char *filename)
 {
     FUNCTION_MARKER(0x80064900, "SLUS_008.06");
-    g3_bigfile_path[0] = 0;
+    this->bigfile_path[0] = 0;
     char path[260] = "DATA/";
     uint32 input = filename[0] == '\\' ? 1 : 0;
     uint32 output = 5;
@@ -349,39 +301,41 @@ void G3BigfileInitialize80064900(const char *filename)
         if (value == 0 || value == ';')
             break;
         if (output + 1 >= sizeof(path))
-            {
+        {
 #ifndef NDEBUG
-        printf("BIGFILE path is too long\n");
+            printf("BIGFILE path is too long\n");
 #endif
-        return;
-    }
+            return;
+        }
         path[output++] = value == '\\' ? '/' : (char)value;
     }
     path[output] = 0;
     size_t file_bytes = 0;
     if (!xport_file_size(path, &file_bytes))
-        {
+    {
 #ifndef NDEBUG
         printf("CD ERROR: bigfile '%s' not found\n", path);
 #endif
         return;
     }
     if (file_bytes < 0x2000)
-        {
+    {
 #ifndef NDEBUG
         printf("BIGFILE directory is truncated: %s\n", path);
 #endif
         return;
     }
-    memcpy(g3_bigfile_path, path, output + 1);
+    memcpy(this->bigfile_path, path, output + 1);
     archive_queue.receive_pending = 0;
-    // Archive offsets are relative to the extracted file
-    archive_directory.sector_base = 0;
+    // archive offsets are relative to the extracted file
+    this->sector_base = 0;
     for (uint32 index = 0; index < 4; ++index)
+    {
         archive_queue.requests[index].status = 0;
+    }
     archive_queue.current = &archive_queue.requests[0];
-    archive_queue.consumer_index = 0;
-    archive_queue.producer_index = 0;
+    archive_queue.consumer_idx = 0;
+    archive_queue.producer_idx = 0;
     game_progress.mempack.Push();
     game_progress.mempack.Allocate(0x2000);
     uint8 buffer[0x2000];
@@ -394,17 +348,96 @@ void G3BigfileInitialize80064900(const char *filename)
     uint32 entries;
     memcpy(&entries, buffer, sizeof(entries));
     if (entries > (0x2000 - 4) / 24)
-        {
+    {
 #ifndef NDEBUG
         printf("BIGFILE directory count exceeds its read buffer\n");
 #endif
         return;
     }
-    archive_directory.count = entries;
-    memcpy(archive_directory.entries, buffer + 4, entries * sizeof(G3ArchiveDirectoryEntry));
+    this->count = entries;
+    memcpy(this->entries, buffer + 4, entries * sizeof(ArchiveDirectoryEntry));
 }
 
-uint32 G3ArchiveQueueState::ChecksumSectors(uint32 mode, uint32 sectors)
+uint32 ArchiveDirectoryState::FileBytes(const uint8 *filename)
+{
+    FUNCTION_MARKER(0x80064d38, "SLUS_008.06");
+    uint32 index = this->FindFile(filename);
+    uint32 count = this->count;
+    if (index == count)
+        return 0;
+    return this->entries[index].file_bytes;
+}
+
+uint32 ArchiveDirectoryState::FileSector(const uint8 *filename)
+{
+    FUNCTION_MARKER(0x80064d8c, "SLUS_008.06");
+    uint32 index = FindFile(filename);
+    if (index == count)
+        return 0;
+    uint32 offset = entries[index].file_offset;
+    return sector_base + (uint32)((sint32)offset >> 11);
+}
+
+uint32 ArchiveDirectoryState::HashName(const uint8 *filename)
+{
+    FUNCTION_MARKER(0x80065448, "SLUS_008.06");
+    uint32 sum = 0;
+    uint32 mixed = 0;
+    uint32 index = 0;
+    uint32 character = *filename;
+    while (character != 0)
+    {
+        uint32 value = character;
+        if (character - 0x61 < 0x1a)
+            value &= 0xdf;
+        uint32 product = value * index;
+        sum += value;
+        ++filename;
+        ++index;
+        character = *filename;
+        mixed ^= product;
+    }
+    return (index << 24) | (sum << 12) | mixed;
+}
+
+uint32 ArchiveDirectoryState::FindFile(const uint8 *filename)
+{
+    FUNCTION_MARKER(0x800654ac, "SLUS_008.06");
+    uint32 hash = ArchiveDirectoryState::HashName(filename);
+    uint32 low = 0;
+    uint32 high = this->count;
+    if ((sint32)high >= 0)
+    {
+        do
+        {
+            uint32 sum = low + high;
+            uint32 middle = (sum >> 1) | (sum & 0x80000000);
+            uint32 candidate = this->entries[middle].name_hash;
+            if ((sint32)hash < (sint32)candidate)
+                high = middle - 1;
+            else
+            {
+                low = middle + 1;
+                if ((sint32)candidate >= (sint32)hash)
+                    return middle;
+            }
+        } while ((sint32)high >= (sint32)low);
+    }
+    uint32 path_bytes = 0;
+    while (filename[path_bytes] != 0)
+    {
+        ++path_bytes;
+    }
+    ++path_bytes;
+    {
+#ifndef NDEBUG
+        printf("CD ERROR: file %s not in bigfile\n", (const char *)filename);
+#endif
+    }
+    return this->count;
+}
+
+uint32 ArchiveQueueState::ChecksumSectors(uint32 mode, uint32 sectors)
 {
     FUNCTION_MARKER(0x80064ea8, "SLUS_008.06");
     uint32 count;
@@ -449,34 +482,34 @@ enum ArchiveBarrierStatus
     BarrierActive = 6
 };
 
-uint32 G3ArchiveQueueState::QueueBarrier()
+uint32 ArchiveQueueState::QueueBarrier()
 {
-    uint32 index = producer_index;
+    uint32 index = producer_idx;
     while (requests[index].status != 0)
     {
         Pump();
     }
     requests[index].status = BarrierQueued;
-    producer_index = (index + 1) & 3;
+    producer_idx = (index + 1) & 3;
     Pump();
     return index;
 }
 
-void G3ArchiveQueueState::CompleteRequest()
+void ArchiveQueueState::CompleteRequest()
 {
     current->input = 0;
     current->input_capacity = 0;
     current->output = 0;
     current->output_capacity = 0;
     current->status = 0;
-    consumer_index = (consumer_index + 1) & 3;
-    current = &requests[consumer_index];
+    consumer_idx = (consumer_idx + 1) & 3;
+    current = &requests[consumer_idx];
 }
 
-uint32 G3ArchiveQueueState::Pump(void)
+uint32 ArchiveQueueState::Pump(void)
 {
     FUNCTION_MARKER(0x80064f44, "SLUS_008.06");
-    G3ArchiveRequest *request = this->current;
+    ArchiveRequest *request = this->current;
     // start and finish on separate pumps to retain the loading frame
     if (request->status == BarrierQueued)
     {
@@ -555,7 +588,7 @@ uint32 G3ArchiveQueueState::Pump(void)
         this->receive_pending = 1;
         this->ClearPending();
         // publish sectors only after the complete file range arrives
-        if (G3ReadBigfileRequest(request))
+        if (request->ReadBigfile())
             this->received_sectors = request->sectors;
         else
             request->status = 4;
@@ -564,7 +597,7 @@ uint32 G3ArchiveQueueState::Pump(void)
     {
         {
 #ifndef NDEBUG
-        printf("CD ERROR: seek/read/checksum error\n");
+            printf("CD ERROR: seek/read/checksum error\n");
 #endif
         }
         request->status = 1;
@@ -573,7 +606,43 @@ uint32 G3ArchiveQueueState::Pump(void)
     return request->status == 3 ? 0 : 0x800b0000;
 }
 
-uint32 G3ArchiveQueueState::UnpackStream(uint32 bytes, uint32 margin)
+uint32 ArchiveQueueState::QueueRead(uint32 sector_offset, uint8 *output, uint32 capacity, uint32 sectors, uint32 checksum_mode, uint32 expected_checksum, uint32 packed_bytes)
+{
+    FUNCTION_MARKER(0x800652c8, "SLUS_008.06");
+    uint32 index = this->producer_idx;
+    ArchiveRequest *request = &this->requests[index];
+    while (request->status != 0)
+    {
+        this->Pump();
+    }
+    request->sectors = sectors;
+    // packed input occupies the final sectors of the output allocation
+    uint32 input_bytes = sectors << 11;
+    request->input = output != 0 && input_bytes <= capacity ? output + (capacity - input_bytes) : 0;
+    request->input_capacity = input_bytes;
+    request->output = output;
+    request->output_capacity = capacity;
+    request->sector_offset = sector_offset;
+    request->status = 1;
+    request->checksum_mode = checksum_mode;
+    request->expected_checksum = expected_checksum;
+    request->packed_bytes = packed_bytes;
+    index = this->producer_idx;
+    this->producer_idx = (index + 1) & 3;
+    this->Pump();
+    return index;
+}
+
+uint32 ArchiveQueueState::QueueFileSectors(const uint8 *filename, uint32 sector, uint8 *destination, uint32 mode)
+{
+    FUNCTION_MARKER(0x800653cc, "SLUS_008.06");
+    uint32 index = archive_directory.FindFile(filename);
+    sint32 offset = (sint32)archive_directory.entries[index].file_offset;
+    uint32 start = (uint32)(offset >> 11) + sector;
+    return this->QueueRawSectors(start, destination, mode == 5 ? 0x2800 : 0x2000, mode);
+}
+
+uint32 ArchiveQueueState::UnpackStream(uint32 bytes, uint32 margin)
 {
     FUNCTION_MARKER(0x80065554, "SLUS_008.06");
     uint32 input = this->unpack_input;
@@ -648,17 +717,8 @@ uint32 G3ArchiveQueueState::UnpackStream(uint32 bytes, uint32 margin)
     return residue;
 }
 
-uint32 G3ArchiveQueueState::RequestStatus(uint32 request)
+uint32 ArchiveQueueState::RequestStatus(uint32 request)
 {
     FUNCTION_MARKER(0x80065650, "SLUS_008.06");
     return this->requests[request].status;
-}
-
-uint32 G3ArchiveQueueState::QueueFileSectors(const uint8 *filename, uint32 sector, uint8 *destination, uint32 mode)
-{
-    FUNCTION_MARKER(0x800653cc, "SLUS_008.06");
-    uint32 index = archive_directory.FindFile(filename);
-    sint32 offset = (sint32)archive_directory.entries[index].file_offset;
-    uint32 start = (uint32)(offset >> 11) + sector;
-    return this->QueueRawSectors(start, destination, mode == 5 ? 0x2800 : 0x2000, mode);
 }

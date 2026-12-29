@@ -1,29 +1,10 @@
 #include <stdlib.h>
 #include <string.h>
+
 #include "xport.h"
 #include "psx.h"
 #include "game_functions.h"
 #include "level_selection.h"
-
-struct G3ResultStringSource
-{
-    const uint8 *native_text;
-    uint32 original_address;
-};
-
-static sint32 G3ResultStringArgument(void *context, PsxFormatArgumentKind kind, PsxFormatArgument *argument)
-{
-    if (kind != PSX_FORMAT_STRING_REFERENCE)
-        return 0;
-    const G3ResultStringSource *source = (const G3ResultStringSource *)context;
-    static char empty[] = "";
-    if (source->native_text != 0)
-        argument->reference = xport_host_ref((void *)source->native_text);
-    else
-        argument->reference = source->original_address != 0 ? xport_guest_ref(source->original_address) : xport_host_ref(empty);
-    argument->value = source->original_address;
-    return 1;
-}
 
 void HudState::Clear()
 {
@@ -69,258 +50,140 @@ uint32 HudState::HideAll()
     return 0;
 }
 
-static uint32 CountLevelRewards(HudCounter &state, uint32 level)
-{
-    FUNCTION_MARKER(0x80047df4, "SLUS_008.06");
-    if (level >= 28)
-        level = 0;
-    uint32 game = game_progress.game_root_address;
-    uint32 bits = game_progress.ReadLevelMark(game, level);
-    uint32 count = 0;
-    while (bits != 0)
-    {
-        bits &= bits - 1;
-        ++count;
-    }
-    game = game_progress.game_root_address;
-    uint32 flags = game_progress.level_completion_flags;
-    if ((flags & (uint32(1) << level)) != 0)
-        ++count;
-    // the level panel reuses counter animation fields for reward totals
-    state.animation_step = (uint16)count;
-    uint32 total = G3LevelCategory(level);
-    state.horizontal_offset = (uint16)(total + 1);
-    bits = (uint32)(sint32)(sint16)game_progress.ReadLevelItemMask(game, 0, level);
-    count = 0;
-    while (bits != 0)
-    {
-        bits &= bits - 1;
-        ++count;
-    }
-    game = game_progress.game_root_address;
-    state.angle = (uint16)count;
-    uint32 result = game + level * 2;
-    bits = (uint32)(sint32)(sint16)game_progress.ReadLevelItemMask(game, 1, level);
-    count = 0;
-    while (bits != 0)
-    {
-        result = bits - 1;
-        bits &= result;
-        ++count;
-    }
-    state.displayed = (uint16)count;
-    return result;
-}
-
-uint32 HudState::Show(uint32 kind, uint32 value)
-{
-    FUNCTION_MARKER(0x80047ee4, "SLUS_008.06");
-    HudCounter &state = counters[kind];
-    sint32 phase = (sint16)state.phase;
-    if (phase == HudCounter::disabled)
-        return 5;
-    if (phase == HudCounter::leaving || phase == HudCounter::hidden)
-    {
-        state.horizontal_offset = 144;
-        uint32 elapsed = phase == HudCounter::leaving ? 72 - state.vertical_offset : 72;
-        state.vertical_offset = (uint16)elapsed;
-        state.phase = HudCounter::entering;
-        state.animation_step = 0;
-        if (kind == 6)
-            state.vertical_offset = (uint16)(value << 2);
-    }
-    else if (phase == HudCounter::visible)
-        state.hold_frames = 90;
-    uint32 result = 11;
-    if (kind == 11)
-        result = CountLevelRewards(state, value);
-    state.target = (uint16)value;
-    if (kind == 0)
-    {
-        result = value - 1;
-        state.target = (uint16)result;
-    }
-    return result;
-}
-
-uint32 HudState::ShowLevel(uint32 level)
-{
-    FUNCTION_MARKER(0x80047fc8, "SLUS_008.06");
-    for (uint32 index = 0; index < 12; ++index)
-    {
-        HudCounter &state = counters[index];
-        sint32 phase = (sint16)state.phase;
-        if (level == 0xffffffff ? phase < 0 : phase > 0)
-            state.phase = (uint16)(0 - (uint32)phase);
-    }
-    if (level == 0xffffffff)
-    {
-        counters[11].phase = HudCounter::disabled;
-        return 5;
-    }
-    counters[11].phase = HudCounter::hidden;
-    return Show(11, level);
-}
-
-uint32 HudState::CycleLevel(uint32 forward)
-{
-    FUNCTION_MARKER(0x8004806c, "SLUS_008.06");
-    uint32 step = forward != 0 ? 1 : 0xffffffff;
-    uint32 previous = (uint32)(sint16)counters[11].target;
-    uint32 selected = previous + step;
-    // the preceding zero is read when stepping back from level zero
-    static const sint32 required_items[29] = {0, 1, 3, 5, 7, 9, 11, 13, 16, 19, 22, 26, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 13, 22, 0};
-    for (;;)
-    {
-        if ((sint32)selected < 11 || selected - 23 < 4)
-        {
-            sint32 available = (sint32)game_progress.item_count_c;
-            sint32 required = selected + 1 < 29 ? required_items[selected + 1] : r_s32(0x8009e864 + selected * 4);
-            if (available >= required)
-                break;
-        }
-        else if (selected >= 28)
-            break;
-        selected += step;
-    }
-    if (selected >= 28)
-        return 0;
-    counters[11].target = (uint16)selected;
-    ShowLevel(selected);
-    return selected != previous ? 1 : 0;
-}
-
 typedef char IconTriangleSizeCheck[sizeof(POLY_FT3) == 32 ? 1 : -1];
 
-static uint32 DrawTexturedIcon(uint32 x, uint32 y, const HudSprite &icon, uint32 resource, uint32 *second_glyph, uint32 *third_glyph)
+uint32 HudSprite::DrawResource(uint32 resource, uint32 *fmt_arg1, uint32 *fmt_arg2) const
+{
+    FUNCTION_MARKER(0x800214EC, "SLUS_008.06");
+    return DrawTexturedIcon(x, y, resource, fmt_arg1, fmt_arg2);
+}
+
+uint32 HudSprite::DrawTexturedIcon(uint32 center_x, uint32 center_y, uint32 resource, uint32 *fmt_arg1, uint32 *fmt_arg2) const
 {
     FUNCTION_MARKER(0x8002151C, "SLUS_008.06");
-    if (second_glyph != 0)
-        *second_glyph = icon.original_address;
-    if (third_glyph != 0)
-        *third_glyph = resource;
+    if (fmt_arg1 != 0)
+        *fmt_arg1 = this->original_address;
+    if (fmt_arg2 != 0)
+        *fmt_arg2 = resource;
     uint32 pool = game_progress.frame_buffers.active_packets;
     uint32 order = game_progress.frame_buffers.active_order_table;
-    uint32 packet = r_u32(pool + 4);
+    uint32 packet = game_progress.frame_buffers.Page(pool).next;
     do
     {
         if (resource == 0)
             break;
-        uint32 end = r_u32(pool + 8);
+        uint32 end = game_progress.frame_buffers.Page(pool).end;
         if (packet >= end - 192)
             break;
-        uint32 models = r_u32(resource + 0x0c);
-        uint32 model = r_u32(models);
-        uint32 time = icon.time;
-        uint32 sequence = r_u32(model + 0x1c);
-        AnimateModelTextures(sequence, time, second_glyph, third_glyph);
-        models = r_u32(resource + 0x0c);
-        model = r_u32(models);
-        uint32 raw_count = r_u16(model + 4);
-        sint32 half_count = (sint32)(sint16)raw_count / 2;
-        uint32 index = icon.face;
+        uint32 model = level_res.Resource(resource)->ModelEntry(0);
+        uint32 anim_time = this->time;
+        uint32 sequence = level_res.Model(model).tex_anim;
+        TextureTrack::AnimateModelTextures(sequence, anim_time, fmt_arg1, fmt_arg2);
+        model = level_res.Resource(resource)->ModelEntry(0);
+        const LevelModel &geometry = level_res.Model(model);
+        sint32 half_count = geometry.face_count / 2;
+        uint32 index = this->face;
         if ((sint32)index >= half_count)
             break;
-        uint32 records = r_u32(model + 0x14);
-        uint32 texture = r_u32(records + index * 24 + 8);
-        if (second_glyph != 0)
-            *second_glyph = texture;
-        POLY_FT3 *triangles = (POLY_FT3 *)psx_addr(packet, 2 * sizeof(POLY_FT3));
+        const ModelFace *faces = level_res.Faces(geometry.faces, geometry.face_count);
+        uint32 texture = faces[index * 2].material;
+        const ModelTextureFrame &material = level_res.ModelTexture(texture);
+        if (fmt_arg1 != 0)
+            *fmt_arg1 = texture;
+        POLY_FT3 *triangles = game_progress.frame_buffers.Packets<POLY_FT3>(packet, 2);
         POLY_FT3 &upper = triangles[0];
         POLY_FT3 &lower = triangles[1];
         for (uint32 word = 0; word < 3; ++word)
         {
-            upper.p[word].uv_attr = r_u32(texture + (word << 2));
+            upper.p[word].uv_attr = material.uv[word];
         }
         uint32 bounds[4];
         for (uint32 pass = 0; pass < 4; ++pass)
         {
-            uint32 offset = pass & 1;
-            uint32 first = r_u8(texture + offset);
-            uint32 second = r_u8(texture + offset + 4);
-            uint32 third = r_u8(texture + offset + 8);
-            uint32 selected;
+            uint32 shift = (pass & 1) * 8;
+            uint32 uv_coord0 = (uint8)(material.uv[0] >> shift);
+            uint32 uv_coord1 = (uint8)(material.uv[1] >> shift);
+            uint32 uv_coord2 = (uint8)(material.uv[2] >> shift);
             if (pass < 2)
-                selected = first < second ? (first < third ? 0 : 8) : (second < third ? 4 : 8);
+                bounds[pass] = uv_coord0 < uv_coord1 ? (uv_coord0 < uv_coord2 ? uv_coord0 : uv_coord2) : (uv_coord1 < uv_coord2 ? uv_coord1 : uv_coord2);
             else
-                selected = second < first ? (third < first ? 0 : 8) : (third < second ? 4 : 8);
-            bounds[pass] = r_u8(texture + offset + selected);
+                bounds[pass] = uv_coord1 < uv_coord0 ? (uv_coord2 < uv_coord0 ? uv_coord0 : uv_coord2) : (uv_coord2 < uv_coord1 ? uv_coord1 : uv_coord2);
         }
-        if (third_glyph != 0)
-            *third_glyph = bounds[3];
-        uint32 scale_y = icon.scale_y;
-        uint32 product_y = (bounds[3] - bounds[1]) * scale_y;
-        uint32 scale_x = icon.scale_x;
-        uint32 product_x = (bounds[2] - bounds[0]) * scale_x;
+        if (fmt_arg2 != 0)
+            *fmt_arg2 = bounds[3];
+        uint32 vertical_scale = this->scale_y;
+        uint32 product_y = (bounds[3] - bounds[1]) * vertical_scale;
+        uint32 horizontal_scale = this->scale_x;
+        uint32 product_x = (bounds[2] - bounds[0]) * horizontal_scale;
         uint32 scaled_y = (uint32)((sint32)product_y >> 13) * 320;
         uint32 extent_x = (uint32)((sint32)product_x >> 13);
         if ((sint32)scaled_y < 0)
             scaled_y += 511;
         uint32 extent_y = (uint32)((sint32)scaled_y >> 9);
-        sint32 mirror = (sint16)icon.mirror;
-        if (mirror == 0 || mirror == 1)
+        sint32 mirror_mode = (sint16)this->mirror;
+        if (mirror_mode == 0 || mirror_mode == 1)
         {
-            upper.p[0].uv.u = (uint8)(mirror == 0 ? bounds[0] : bounds[2]);
+            upper.p[0].uv.u = (uint8)(mirror_mode == 0 ? bounds[0] : bounds[2]);
             upper.p[0].uv.v = (uint8)(bounds[1]);
-            upper.p[1].uv.u = (uint8)(mirror == 0 ? bounds[2] : bounds[0]);
+            upper.p[1].uv.u = (uint8)(mirror_mode == 0 ? bounds[2] : bounds[0]);
             upper.p[1].uv.v = (uint8)(bounds[1]);
-            upper.p[2].uv.u = (uint8)(mirror == 0 ? bounds[2] : bounds[0]);
+            upper.p[2].uv.u = (uint8)(mirror_mode == 0 ? bounds[2] : bounds[0]);
             upper.p[2].uv.v = (uint8)(bounds[3]);
         }
-        ((uint8 *)&upper.tag)[3] = 7;
+        setlen(&upper, 7);
         upper.rgbc.code = 0x25;
-        if ((sint16)icon.translucent != 0)
+        if ((sint16)this->translucent != 0)
             upper.rgbc.code = 0x27;
-        upper.p[0].xy.x = (sint16)(x - extent_x);
-        upper.p[1].xy.x = (sint16)(x + extent_x);
-        upper.p[2].xy.x = (sint16)(x + extent_x);
-        upper.p[0].xy.y = (sint16)(y - extent_y);
-        upper.p[1].xy.y = (sint16)(y - extent_y);
-        upper.p[2].xy.y = (sint16)(y + extent_y);
+        upper.p[0].xy.x = (sint16)(center_x - extent_x);
+        upper.p[1].xy.x = (sint16)(center_x + extent_x);
+        upper.p[2].xy.x = (sint16)(center_x + extent_x);
+        upper.p[0].xy.y = (sint16)(center_y - extent_y);
+        upper.p[1].xy.y = (sint16)(center_y - extent_y);
+        upper.p[2].xy.y = (sint16)(center_y + extent_y);
         uint32 depth = (sint16)game_text_state.ordering_depth;
-        uint32 head = r_u32(order + (depth << 2));
+        uint32 head = game_progress.frame_buffers.Bucket(order + (depth << 2));
         upper.tag = (head & 0x00ffffff) | 0x07000000;
         depth = (sint16)game_text_state.ordering_depth;
-        w_u32(order + (depth << 2), packet & 0x00ffffff);
+        game_progress.frame_buffers.Bucket(order + (depth << 2)) = game_progress.frame_buffers.PacketLink(packet);
         pool = game_progress.frame_buffers.active_packets;
-        uint32 primitives = r_u32(pool);
-        w_u32(pool, primitives + 1);
+        uint32 prims = game_progress.frame_buffers.Page(pool).count;
+        game_progress.frame_buffers.Page(pool).count = prims + 1;
         packet += sizeof(POLY_FT3);
         for (uint32 word = 0; word < 3; ++word)
         {
-            lower.p[word].uv_attr = r_u32(texture + (word << 2));
+            lower.p[word].uv_attr = material.uv[word];
         }
-        mirror = (sint16)icon.mirror;
-        if (mirror == 0 || mirror == 1)
+        mirror_mode = (sint16)this->mirror;
+        if (mirror_mode == 0 || mirror_mode == 1)
         {
-            lower.p[0].uv.u = (uint8)(mirror == 0 ? bounds[0] : bounds[2]);
+            lower.p[0].uv.u = (uint8)(mirror_mode == 0 ? bounds[0] : bounds[2]);
             lower.p[0].uv.v = (uint8)(bounds[1]);
-            lower.p[1].uv.u = (uint8)(mirror == 0 ? bounds[2] : bounds[0]);
+            lower.p[1].uv.u = (uint8)(mirror_mode == 0 ? bounds[2] : bounds[0]);
             lower.p[1].uv.v = (uint8)(bounds[3]);
-            lower.p[2].uv.u = (uint8)(mirror == 0 ? bounds[0] : bounds[2]);
+            lower.p[2].uv.u = (uint8)(mirror_mode == 0 ? bounds[0] : bounds[2]);
             lower.p[2].uv.v = (uint8)(bounds[3]);
         }
-        ((uint8 *)&lower.tag)[3] = 7;
+        setlen(&lower, 7);
         lower.rgbc.code = 0x25;
-        if ((sint16)icon.translucent != 0)
+        if ((sint16)this->translucent != 0)
             lower.rgbc.code = 0x27;
-        lower.p[0].xy.y = (sint16)(y - extent_y);
-        lower.p[1].xy.x = (sint16)(x + extent_x);
-        lower.p[0].xy.x = (sint16)(x - extent_x);
-        lower.p[1].xy.y = (sint16)(y + extent_y);
-        lower.p[2].xy.x = (sint16)(x - extent_x);
-        lower.p[2].xy.y = (sint16)(y + extent_y);
+        lower.p[0].xy.y = (sint16)(center_y - extent_y);
+        lower.p[1].xy.x = (sint16)(center_x + extent_x);
+        lower.p[0].xy.x = (sint16)(center_x - extent_x);
+        lower.p[1].xy.y = (sint16)(center_y + extent_y);
+        lower.p[2].xy.x = (sint16)(center_x - extent_x);
+        lower.p[2].xy.y = (sint16)(center_y + extent_y);
         depth = (sint16)game_text_state.ordering_depth;
-        head = r_u32(order + (depth << 2));
+        head = game_progress.frame_buffers.Bucket(order + (depth << 2));
         lower.tag = (head & 0x00ffffff) | 0x07000000;
         depth = (sint16)game_text_state.ordering_depth;
-        w_u32(order + (depth << 2), packet & 0x00ffffff);
+        game_progress.frame_buffers.Bucket(order + (depth << 2)) = game_progress.frame_buffers.PacketLink(packet);
         pool = game_progress.frame_buffers.active_packets;
-        primitives = r_u32(pool);
-        w_u32(pool, primitives + 1);
+        prims = game_progress.frame_buffers.Page(pool).count;
+        game_progress.frame_buffers.Page(pool).count = prims + 1;
         pool = game_progress.frame_buffers.active_packets;
         packet += sizeof(POLY_FT3);
-        w_u32(pool + 4, packet);
+        game_progress.frame_buffers.Page(pool).next = packet;
     } while (false);
     uint32 count = game_text_state.command_count;
     uint32 result = count << 3;
@@ -333,232 +196,61 @@ static uint32 DrawTexturedIcon(uint32 x, uint32 y, const HudSprite &icon, uint32
     return result;
 }
 
-uint32 HudSprite::DrawResource(uint32 resource, uint32 *second_glyph, uint32 *third_glyph) const
-{
-    FUNCTION_MARKER(0x800214EC, "SLUS_008.06");
-    return DrawTexturedIcon(x, y, *this, resource, second_glyph, third_glyph);
-}
-
-uint32 HudSprite::Draw(uint32 *second_glyph, uint32 *third_glyph) const
+uint32 HudSprite::Draw(uint32 *fmt_arg1, uint32 *fmt_arg2) const
 {
     FUNCTION_MARKER(0x80021A3C, "SLUS_008.06");
-    return DrawResource(named_resources.Get(resource_index), second_glyph, third_glyph);
+    return DrawResource(named_res.Get(res_slot), fmt_arg1, fmt_arg2);
 }
 
-static uint32 DrawHudModel(uint32 x, uint32 y, uint32 model, uint32 scale, uint32 angle, uint32 restore, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x80046b70, "SLUS_008.06");
-    uint32 game = game_progress.game_root_address;
-    uint32 frame = guest_stack - 0x128;
-    uint32 packets = game_progress.frame_buffers.active_packets;
-    uint32 order_table = game_progress.frame_buffers.active_order_table;
-    uint16 angles[4] = {1110, 0, 0, 0};
-    uint8 *rotation = (uint8 *)angles;
-    uint32 matrices = game_progress.frame_buffers.matrix_cursor;
-    uint32 vertices = game_progress.frame_buffers.vertices;
-    uint32 count = (uint32)r_s16(model + 4);
-    uint32 packet_limit = r_u32(packets + 8);
-    uint32 source = r_u32(model + 8);
-    uint32 cursor = r_u32(packets + 4);
-    uint32 result = count * 48;
-    if (cursor + result >= packet_limit)
-        return result;
-    count = (uint32)r_s16(model + 6);
-    uint32 matrix_limit = game_progress.frame_buffers.matrix_limit;
-    result = matrices + (count << 5) + 0x20;
-    angle &= 0xfff;
-    if (matrix_limit < result)
-        return result;
-    x -= 0x100;
-    y -= 0x78;
-    WriteLe16(rotation + 4, angle);
-    MATRIX preview_matrix;
-    WriteLe16((uint8 *)&preview_matrix + 18, r_u16(frame + 0x42));
-    BuildRotationMatrix(rotation, (uint8 *)&preview_matrix);
-    uint32 half_scale = (uint32)((sint32)(scale + (scale >> 31)) >> 1);
-    uint32 scales[3];
-    scales[2] = half_scale;
-    scales[1] = scale;
-    scales[0] = scale;
-    G3Function8005ADF0((uint8 *)&preview_matrix, (const uint8 *)scales);
-    WriteLe32((uint8 *)&preview_matrix + 20, (uint32)((sint32)(sint16)x / 2));
-    WriteLe32((uint8 *)&preview_matrix + 24, (uint32)((sint32)(sint16)y / 2));
-    WriteLe32((uint8 *)&preview_matrix + 28, 200);
-    MATRIX orientation;
-    WriteLe32((uint8 *)&orientation + 16, 0x1000);
-    WriteLe32((uint8 *)&orientation + 8, 0x1000);
-    WriteLe32((uint8 *)&orientation, 0x1000);
-    WriteLe32((uint8 *)&orientation + 12, 0);
-    WriteLe32((uint8 *)&orientation + 4, 0);
-    RotateMatrixRowsZ(angle, (uint8 *)&orientation);
-    MATRIX light_basis;
-    WriteLe16((uint8 *)&light_basis + 2, 0xeef4);
-    WriteLe16((uint8 *)&light_basis, 0x93c);
-    WriteLe16((uint8 *)&light_basis + 4, 0x93c);
-    for (uint32 element = 0; element < 6; ++element)
-    {
-        WriteLe16((uint8 *)&light_basis + 6 + element * 2, 0);
-    }
-    MATRIX colors;
-    for (uint32 element = 0; element < 9; ++element)
-    {
-        WriteLe16((uint8 *)&colors + element * 2, element % 3 == 1 ? 0x800 : 0xfff);
-    }
-    WriteLe16((uint8 *)&light_basis + 18, r_u16(frame + 0xa2));
-    MATRIX light_result;
-    MulMatrix0(&light_basis, &orientation, &light_result);
-    SetLightMatrix(&light_result);
-    WriteLe16((uint8 *)&colors + 18, r_u16(frame + 0xc2));
-    SetColorMatrix(&colors);
-    uint32 base = matrices;
-    if (r_u16(model) < 0x72)
-        vertices = 0x1f80006c;
-    if (r_s16(model + 6) > 0)
-    {
-        sint32 index = 0;
-        uint32 offset = 0;
-        uint32 translation = base + 0x1c;
-        do
-        {
-            uint32 table = r_u32(model + 0x18);
-            uint32 bone = table + offset;
-            uint32 flags = r_u32(bone);
-            if ((flags & 2) == 0)
-            {
-                for (uint32 group = 0; group < 2; ++group)
-                {
-                    uint32 row[4];
-                    for (uint32 word = 0; word < 4; ++word)
-                    {
-                        row[word] = ReadLe32((const uint8 *)&preview_matrix + group * 16 + word * 4);
-                    }
-                    for (uint32 word = 0; word < 4; ++word)
-                    {
-                        w_u32(matrices + group * 16 + word * 4, row[word]);
-                    }
-                }
-            }
-            else
-            {
-                WriteLe16(rotation + 4, 0);
-                G3Function8005BD00(rotation, matrices);
-                G3Function8005ADF0((uint8 *)psx_addr(matrices, 18), (const uint8 *)scales);
-            }
-            uint32 bone_xy = r_u32(bone + 0xc);
-            uint32 bone_z_pad = r_u32(bone + 0x10);
-            VECTOR rotated = RotatePackedVector((const uint8 *)&preview_matrix, bone_xy, bone_z_pad);
-            w_u32(matrices + 0x14, rotated.vx);
-            w_u32(matrices + 0x18, rotated.vy);
-            w_u32(matrices + 0x1c, rotated.vz);
-            uint32 coordinate = r_u32(translation - 8);
-            uint32 adjustment = ReadLe32((const uint8 *)&preview_matrix + 20);
-            matrices += 0x20;
-            w_u32(translation - 8, coordinate + adjustment);
-            coordinate = r_u32(translation - 4);
-            adjustment = ReadLe32((const uint8 *)&preview_matrix + 24);
-            offset += 0x18;
-            w_u32(translation - 4, coordinate + adjustment);
-            coordinate = r_u32(translation);
-            adjustment = ReadLe32((const uint8 *)&preview_matrix + 28);
-            ++index;
-            w_u32(translation, coordinate + adjustment);
-            count = (uint32)r_s16(model + 6);
-            translation += 0x20;
-        } while (index < (sint32)count);
-    }
-    MATRIX identity;
-    WriteLe32((uint8 *)&identity + 16, 0x1000);
-    WriteLe32((uint8 *)&identity + 8, 0x1000);
-    WriteLe32((uint8 *)&identity, 0x1000);
-    WriteLe32((uint8 *)&identity + 12, 0);
-    WriteLe32((uint8 *)&identity + 4, 0);
-    WriteLe32((uint8 *)&identity + 28, 0);
-    WriteLe32((uint8 *)&identity + 24, 0);
-    WriteLe32((uint8 *)&identity + 20, 0);
-    game_progress.renderer_lighting_enabled = restore != 0 ? 1 : 0;
-    G3Function800194C4(source, vertices, model, (const uint8 *)&identity, base, frame);
-    uint32 enabled = 0;
-    if (restore != 0)
-    {
-        game = game_progress.game_root_address;
-        uint32 camera = r_u32(game + 0x48);
-        uint32 other_game = game_progress.game_root_address;
-        uint32 matrix = r_u32(camera + 0xf4);
-        uint32 row[4];
-        for (uint32 word = 0; word < 4; ++word)
-        {
-            row[word] = r_u32(matrix + 0x3c + word * 4);
-        }
-        for (uint32 word = 0; word < 4; ++word)
-        {
-            w_u32(matrix + word * 4, row[word]);
-        }
-        uint32 last = r_u32(matrix + 0x4c);
-        w_u32(matrix + 0x10, last);
-        camera = r_u32(other_game + 0x48);
-        matrix = r_u32(camera + 0xf4);
-        sint32 numerator = r_s16(matrix + 0x12) * 4096;
-        uint32 quotient = scale == 0 ? (numerator < 0 ? 1 : uint32(0xffffffff)) : (uint32)((sint64)numerator / (sint32)scale);
-        enabled = 1;
-        w_u16(matrix + 0x12, quotient);
-    }
-    G3Function80033A54(enabled);
-    game = game_progress.game_root_address;
-    G3PolygonRenderer target = game_progress.polygon_renderer;
-    result = target.Render(model, vertices, packets, order_table, frame);
-    w_u32(packets + 4, result);
-    return result;
-}
-
-static uint32 DrawCounterDigits(HudCounter &state, HudSprite &icon, uint32 single_position, uint32 double_position)
+uint32 HudCounter::DrawCounterDigits(HudSprite &icon, uint32 single_pos, uint32 double_pos)
 {
     FUNCTION_MARKER(0x80047190, "SLUS_008.06");
-    icon.resource_index = 5;
+    icon.res_slot = ResourceHud;
     icon.face = 0;
-    sint32 current = (sint16)state.displayed;
-    icon.x = current < 10 ? single_position : double_position;
-    sint32 target = (sint16)state.target;
-    if (current != target)
+    sint32 current = (sint16)this->displayed;
+    icon.x = current < 10 ? single_pos : double_pos;
+    sint32 target_val = (sint16)this->target;
+    if (current != target_val)
     {
-        sint32 phase = (sint16)state.phase;
-        if (phase == HudCounter::visible && (sint16)state.animation_step == 0)
+        sint32 cur_phase = (sint16)this->phase;
+        if (cur_phase == HudCounter::visible && (sint16)this->anim_step == 0)
         {
-            state.animation_step = 1;
+            this->anim_step = 1;
             icon.scale_y = 0x800;
         }
         else
         {
-            sint32 step = (sint16)state.animation_step;
+            sint32 step = (sint16)this->anim_step;
             if (step == 1)
             {
-                state.animation_step = 2;
+                this->anim_step = 2;
                 icon.scale_y = 0xfffff800;
             }
             else if (step == 2)
             {
-                state.animation_step = 0;
+                this->anim_step = 0;
                 icon.scale_y = 0x1000;
-                state.displayed = current < target ? (uint16)(state.displayed + 1) : state.target;
+                this->displayed = current < target_val ? (uint16)(this->displayed + 1) : this->target;
             }
         }
-        if ((sint16)state.phase == HudCounter::visible)
-            state.hold_frames = 90;
+        if ((sint16)this->phase == HudCounter::visible)
+            this->hold_frames = 90;
     }
-    current = (sint16)state.displayed;
+    current = (sint16)this->displayed;
     icon.mirror = 0;
     icon.translucent = 0;
     icon.time = (uint32)current;
     icon.Draw(0, 0);
-    current = (sint16)state.displayed;
+    current = (sint16)this->displayed;
     if (current >= 10)
     {
-        target = (sint16)state.target;
+        target_val = (sint16)this->target;
         sint32 tens = current / 10;
-        sint32 target_tens = target / 10;
+        sint32 target_tens = target_val / 10;
         if ((sint16)tens == (sint16)target_tens || (sint16)(current - tens * 10) != 9)
             icon.scale_y = 0x1000;
-        icon.x = single_position;
-        current = (sint16)state.displayed;
+        icon.x = single_pos;
+        current = (sint16)this->displayed;
         icon.time = (uint32)(sint32)(sint16)(current / 10);
         icon.Draw(0, 0);
     }
@@ -566,12 +258,52 @@ static uint32 DrawCounterDigits(HudCounter &state, HudSprite &icon, uint32 singl
     return 0x1000;
 }
 
-static uint32 DrawRewardFraction(uint32 x, uint32 y, sint32 value, sint32 total)
+uint32 HudCounter::CountLevelRewards(uint32 level)
+{
+    FUNCTION_MARKER(0x80047df4, "SLUS_008.06");
+    if (level >= 28)
+        level = 0;
+    uint32 bits = game_progress.ReadLevelMark(level);
+    uint32 count = 0;
+    while (bits != 0)
+    {
+        bits &= bits - 1;
+        ++count;
+    }
+    uint32 flags = game_progress.level_completion_flags;
+    if ((flags & (uint32(1) << level)) != 0)
+        ++count;
+    // the level panel reuses counter animation fields for reward totals
+    this->anim_step = (uint16)count;
+    uint32 total = LevelDescriptor::Category(level);
+    this->horizontal_offset = (uint16)(total + 1);
+    bits = (uint32)(sint32)(sint16)game_progress.LevelItemMask(0, level);
+    count = 0;
+    while (bits != 0)
+    {
+        bits &= bits - 1;
+        ++count;
+    }
+    this->angle = (uint16)count;
+    uint32 result = LevelBindings::root + level * 2;
+    bits = (uint32)(sint32)(sint16)game_progress.LevelItemMask(1, level);
+    count = 0;
+    while (bits != 0)
+    {
+        result = bits - 1;
+        bits &= result;
+        ++count;
+    }
+    this->displayed = (uint16)count;
+    return result;
+}
+
+uint32 HudState::DrawRewardFraction(uint32 x, uint32 y, sint32 value, sint32 total)
 {
     FUNCTION_MARKER(0x80046fd0, "SLUS_008.06");
     HudSprite icon = {};
-    DrawFontCharacter(0x2f, x, y);
-    icon.resource_index = 5;
+    game_text_state.DrawFontCharacter(0x2f, x, y);
+    icon.res_slot = ResourceHud;
     icon.scale_x = icon.scale_y = 0x1000;
     icon.y = y;
     if (value >= 10)
@@ -671,468 +403,641 @@ uint32 HudState::Draw(uint32 guest_stack)
         }
         switch (index)
         {
-        case 0:
-        {
-            DrawCounterDigits(state, icon, 83, 105);
-            uint32 advanced = state.angle + 96;
-            sint32 angle = (sint16)advanced;
-            angle %= 4096;
-            state.angle = (uint16)angle;
-            uint32 resource = named_resources.Get(G3ResourceGexhead);
-            if (resource != 0)
+            case 0:
             {
-                uint32 y = (uint16)icon.y;
-                uint32 table = r_u32(resource + 0xc);
-                uint32 model = r_u32(table);
-                DrawHudModel(0xfffffffc, (uint32)(sint32)(sint16)(y - 18), model, 0x288, (uint32)angle, 0, frame);
-            }
-            state.displayed = state.target;
-            break;
-        }
-        case 1:
-        {
-            uint32 x = icon.x;
-            icon.y = 36;
-            DrawCounterDigits(state, icon, x + 28, x + 50);
-            x = icon.x;
-            icon.scale_x = 3456;
-            icon.scale_y = 3456;
-            icon.resource_index = 15;
-            uint32 y = icon.y;
-            icon.face = 0;
-            icon.mirror = 1;
-            icon.translucent = 0;
-            icon.x = x - 38;
-            icon.y = y + 2;
-            icon.time = game_progress.render_frames;
-            icon.Draw(0, 0);
-            icon.face = 1;
-            icon.mirror = 0;
-            icon.Draw(0, 0);
-            break;
-        }
-        case 2:
-        case 3:
-        case 4:
-        {
-            uint32 advanced = state.angle + (index == 2 ? uint32(0xffffffac) : index == 3 ? 128 : 96);
-            sint32 angle = (sint16)advanced;
-            angle %= 4096;
-            state.angle = (uint16)angle;
-            uint32 resource = named_resources.Get(index == 2 ? G3ResourceCoinbon : index == 3 ? G3ResourceRemred : G3ResourceCoinpaw);
-            icon.y = index == 2 ? 108 : index == 3 ? 144 : 72;
-            if (resource != 0)
-            {
-                uint32 x = (uint16)icon.x;
-                uint32 y = index == 2 ? (uint32)(sint16)icon.y : (uint16)icon.y;
-                uint32 table = r_u32(resource + 0xc);
-                uint32 current_angle = (uint32)(sint16)state.angle;
-                x = (uint32)(sint32)(sint16)(x + (index == 2 ? 30 : index == 3 ? 29 : 28));
-                y += index == 3 ? 28 : index == 4 ? uint32(0xfffffff8) : 0;
-                uint32 model = r_u32(table);
-                DrawHudModel(x, (uint32)(sint32)(sint16)y, model, index == 3 ? 450 : 480, current_angle, index != 3, frame);
-            }
-            uint32 x = icon.x;
-            DrawCounterDigits(state, icon, x + 28, x + 50);
-            break;
-        }
-        case 5:
-        {
-            if ((sint32)(sint16)game_progress.play_mode == 6)
-                break;
-            icon.resource_index = 15;
-            icon.face = 0;
-            uint32 value = game_progress.render_frames;
-            icon.x = 310;
-            icon.y = 210;
-            icon.mirror = 1;
-            icon.translucent = 0;
-            icon.time = value;
-            state.vertical_offset = 1000;
-            icon.Draw(0, 0);
-            icon.face = 1;
-            icon.mirror = 0;
-            icon.Draw(0, 0);
-            break;
-        }
-        case 7:
-        {
-            sint32 value = (sint16)state.target;
-            sint32 total = (sint32)(sint16)game_progress.health_maximum;
-            if (value >= 9)
-                value = 8;
-            if (value < 0)
-                value = 0;
-            uint32 x = 170;
-            icon.mirror = 0;
-            icon.resource_index = 5;
-            icon.face = 1;
-            for (sint32 item = 1; item < 5; ++item, x += 56)
-            {
-                icon.x = x;
-                if (total >= item + 4)
-                {
-                    icon.time = 1;
-                    icon.translucent = (uint16)(value < item + 4);
-                    icon.Draw(0, 0);
-                }
-                icon.time = 0;
-                icon.translucent = (uint16)(value < item);
-                icon.Draw(0, 0);
-            }
-            break;
-        }
-        case 8:
-            icon.resource_index = 29;
-            icon.x = 256;
-            icon.y = 120;
-            icon.face = 0;
-            icon.time = 0;
-            icon.scale_x = 6144;
-            icon.scale_y = 6144;
-            icon.mirror = 0;
-            icon.translucent = 0;
-            icon.Draw(0, 0);
-            break;
-        case 10:
-        {
-            state.hold_frames = 2;
-            icon.resource_index = 40;
-            icon.x = 168;
-            icon.y = 220;
-            icon.face = 0;
-            icon.scale_x = 6144;
-            icon.scale_y = 6144;
-            icon.mirror = 0;
-            icon.time = 0;
-            icon.translucent = 0;
-            icon.Draw(0, 0);
-            icon.x += 16;
-            for (sint32 item = 0; item < 5; ++item)
-            {
-                sint32 count = (sint16)state.target;
-                if (item < count)
-                    icon.time = 2;
-                else
-                {
-                    sint32 timer = (sint16)state.animation_step;
-                    if (timer == 0 || count != item)
-                        icon.time = 11;
-                    else
-                    {
-                        sint32 phase = (timer + 1) >> 1;
-                        uint32 sprite = phase < 9 ? (uint32)(12 - phase) : (phase & 1) != 0 ? 2 : 3;
-                        icon.time = sprite;
-                        state.animation_step = (uint16)(state.animation_step - 1);
-                    }
-                }
-                icon.Draw(0, 0);
-                icon.x += 32;
-            }
-            icon.time = 1;
-            icon.Draw(0, 0);
-            sint32 count = (sint16)state.target;
-            if (count < 5 && (sint16)state.displayed != count)
-                state.animation_step = 30;
-            state.displayed = state.target;
-            break;
-        }
-        case 11:
-        {
-            sint32 mode = (sint32)(sint16)game_progress.play_mode;
-            uint32 level = (uint32)(sint16)state.target;
-            if (mode != 6)
-            {
-                ShowLevel(0xffffffff);
-                break;
-            }
-            state.hold_frames = 2;
-            G3Function80021A74(640);
-            uint32 descriptor = 0x80099708 + level * 28;
-            for (uint32 line = 0; line < 2; ++line)
-            {
-                uint32 token = level < 28 ? (uint32)(sint32)G3LevelObjectiveToken(level, line) : (uint32)r_s16(descriptor + 6 + line * 2);
-                if (token != 0)
-                {
-                    G3ResultStringSource source;
-                    source.native_text = G3NativeText(token);
-                    source.original_address = source.native_text != 0 ? G3OriginalTextAddress(token) : G3Function80065D38(token);
-                    uint32 text = source.original_address;
-                    static char format[] = "#2%s";
-                    static char defaults[] = "";
-                    size_t source_length = source.native_text != 0 ? strlen((const char *)source.native_text) : G3StringLength8008929C(text);
-                    size_t capacity = source_length + 3;
-                    if (capacity < source_length)
-                        abort();
-                    char *formatted = (char *)malloc(capacity);
-                    if (formatted == 0)
-                        abort();
-                    uint32 formatted_length = psx_format_arguments(xport_host_ref(formatted), xport_host_ref(format), xport_host_ref(defaults), G3ResultStringArgument, &source);
-                    uint32 copied_destination = frame + 0x3a;
-                    uint32 third_glyph = copied_destination;
-                    if (copied_destination < text)
-                        third_glyph += formatted_length - 2;
-                    G3Function800234A0((const uint8 *)formatted, line == 0 ? 0xffffffc4 : 0xffffffec, 0xffffffff, third_glyph, frame, 0);
-                    free(formatted);
-                }
-            }
-            uint32 text_address;
-            const uint8 *text = G3Function80038F18(level, 0, &text_address);
-            G3Function80023448(text, text_address, 62, 0, 0, frame, 0);
-            for (uint32 row = 0; row < 3; ++row)
-            {
-                uint16 &rotation = counters[row == 0 ? 3 : row == 1 ? 4 : 2].angle;
-                uint32 advanced = rotation + (row == 0 ? 128 : row == 1 ? uint32(0xffffffa0) : 84);
+                state.DrawCounterDigits(icon, 83, 105);
+                uint32 advanced = state.angle + 96;
                 sint32 angle = (sint16)advanced;
                 angle %= 4096;
-                icon.x = 170;
-                uint32 y = row == 0 ? 98 : icon.y + 34;
-                rotation = (uint16)angle;
-                uint32 resource = named_resources.Get(row == 0 ? G3ResourceRemred : row == 1 ? G3ResourceCoinpaw : G3ResourceCoinbon);
-                icon.y = y;
+                state.angle = (uint16)angle;
+                uint32 resource = named_res.Get(ResourceGexhead);
+                if (resource != 0)
+                {
+                    uint32 y = (uint16)icon.y;
+                    uint32 model = level_res.Resource(resource)->ModelEntry(0);
+                    game_progress.DrawHudModel(0xfffffffc, (uint32)(sint32)(sint16)(y - 18), model, 0x288, (uint32)angle, 0, frame);
+                }
+                state.displayed = state.target;
+                break;
+            }
+            case 1:
+            {
+                uint32 x = icon.x;
+                icon.y = 36;
+                state.DrawCounterDigits(icon, x + 28, x + 50);
+                x = icon.x;
+                icon.scale_x = 3456;
+                icon.scale_y = 3456;
+                icon.res_slot = ResourceCoinfly;
+                uint32 y = icon.y;
+                icon.face = 0;
+                icon.mirror = 1;
+                icon.translucent = 0;
+                icon.x = x - 38;
+                icon.y = y + 2;
+                icon.time = game_progress.pacing.render_frames;
+                icon.Draw(0, 0);
+                icon.face = 1;
+                icon.mirror = 0;
+                icon.Draw(0, 0);
+                break;
+            }
+            case 2:
+            case 3:
+            case 4:
+            {
+                uint32 advanced = state.angle + (index == 2 ? uint32(0xffffffac) : index == 3 ? 128 : 96);
+                sint32 angle = (sint16)advanced;
+                angle %= 4096;
+                state.angle = (uint16)angle;
+                uint32 resource = named_res.Get(index == 2 ? ResourceCoinbon : index == 3 ? ResourceRemred : ResourceCoinpaw);
+                icon.y = index == 2 ? 108 : index == 3 ? 144 : 72;
                 if (resource != 0)
                 {
                     uint32 x = (uint16)icon.x;
-                    y = (uint16)icon.y;
-                    uint32 table = r_u32(resource + 0xc);
-                    uint32 model = r_u32(table);
-                    x = (uint32)(sint32)(sint16)(x + (row == 0 ? 29 : row == 1 ? 28 : 30));
-                    y = (uint32)(sint32)(sint16)(y + (row == 0 ? 8 : row == 1 ? 2 : 14));
-                    DrawHudModel(x, y, model, row == 0 ? 450 : 480, (uint32)angle, row != 0, frame);
+                    uint32 y = index == 2 ? (uint32)(sint16)icon.y : (uint16)icon.y;
+                    uint32 cur_angle = (uint32)(sint16)state.angle;
+                    x = (uint32)(sint32)(sint16)(x + (index == 2 ? 30 : index == 3 ? 29 : 28));
+                    y += index == 3 ? 28 : index == 4 ? uint32(0xfffffff8) : 0;
+                    uint32 model = level_res.Resource(resource)->ModelEntry(0);
+                    game_progress.DrawHudModel(x, (uint32)(sint32)(sint16)y, model, index == 3 ? 450 : 480, cur_angle, index != 3, frame);
                 }
-                y = icon.y;
-                if (row == 0)
-                {
-                    sint32 value = (sint16)state.animation_step;
-                    uint32 x = icon.x;
-                    sint32 total = (sint16)state.horizontal_offset;
-                    DrawRewardFraction(x + 112, y, value, total);
-                }
-                else
-                {
-                    uint32 x = icon.x;
-                    sint32 value = row == 1 ? (sint16)state.angle : (sint16)state.displayed;
-                    DrawRewardFraction(x + 112, y, value, row == 1 ? 10 : 3);
-                }
+                uint32 x = icon.x;
+                state.DrawCounterDigits(icon, x + 28, x + 50);
+                break;
             }
-            break;
-        }
-        default:
-            break;
+            case 5:
+            {
+                if ((sint32)(sint16)game_progress.play_mode == 6)
+                    break;
+                icon.res_slot = ResourceCoinfly;
+                icon.face = 0;
+                uint32 value = game_progress.pacing.render_frames;
+                icon.x = 310;
+                icon.y = 210;
+                icon.mirror = 1;
+                icon.translucent = 0;
+                icon.time = value;
+                state.vertical_offset = 1000;
+                icon.Draw(0, 0);
+                icon.face = 1;
+                icon.mirror = 0;
+                icon.Draw(0, 0);
+                break;
+            }
+            case 7:
+            {
+                sint32 value = (sint16)state.target;
+                sint32 total = (sint32)(sint16)game_progress.health_maximum;
+                if (value >= 9)
+                    value = 8;
+                if (value < 0)
+                    value = 0;
+                uint32 x = 170;
+                icon.mirror = 0;
+                icon.res_slot = ResourceHud;
+                icon.face = 1;
+                for (sint32 item = 1; item < 5; ++item, x += 56)
+                {
+                    icon.x = x;
+                    if (total >= item + 4)
+                    {
+                        icon.time = 1;
+                        icon.translucent = (uint16)(value < item + 4);
+                        icon.Draw(0, 0);
+                    }
+                    icon.time = 0;
+                    icon.translucent = (uint16)(value < item);
+                    icon.Draw(0, 0);
+                }
+                break;
+            }
+            case 8:
+                icon.res_slot = ResourceSpitpowrSlot29;
+                icon.x = 256;
+                icon.y = 120;
+                icon.face = 0;
+                icon.time = 0;
+                icon.scale_x = 6144;
+                icon.scale_y = 6144;
+                icon.mirror = 0;
+                icon.translucent = 0;
+                icon.Draw(0, 0);
+                break;
+            case 10:
+            {
+                state.hold_frames = 2;
+                icon.res_slot = ResourceBossbar;
+                icon.x = 168;
+                icon.y = 220;
+                icon.face = 0;
+                icon.scale_x = 6144;
+                icon.scale_y = 6144;
+                icon.mirror = 0;
+                icon.time = 0;
+                icon.translucent = 0;
+                icon.Draw(0, 0);
+                icon.x += 16;
+                for (sint32 item = 0; item < 5; ++item)
+                {
+                    sint32 count = (sint16)state.target;
+                    if (item < count)
+                        icon.time = 2;
+                    else
+                    {
+                        sint32 timer = (sint16)state.anim_step;
+                        if (timer == 0 || count != item)
+                            icon.time = 11;
+                        else
+                        {
+                            sint32 phase = (timer + 1) >> 1;
+                            uint32 spr = phase < 9 ? (uint32)(12 - phase) : (phase & 1) != 0 ? 2 : 3;
+                            icon.time = spr;
+                            state.anim_step = (uint16)(state.anim_step - 1);
+                        }
+                    }
+                    icon.Draw(0, 0);
+                    icon.x += 32;
+                }
+                icon.time = 1;
+                icon.Draw(0, 0);
+                sint32 count = (sint16)state.target;
+                if (count < 5 && (sint16)state.displayed != count)
+                    state.anim_step = 30;
+                state.displayed = state.target;
+                break;
+            }
+            case 11:
+            {
+                sint32 mode = (sint32)(sint16)game_progress.play_mode;
+                uint32 level = (uint32)(sint16)state.target;
+                if (mode != 6)
+                {
+                    ShowLevel(0xffffffff);
+                    break;
+                }
+                state.hold_frames = 2;
+                game_text_state.QueueLargeDepth(640);
+                const LevelDescriptor *desc = LevelDescriptor::Find(level);
+                if (!desc)
+                    break;
+                for (uint32 line = 0; line < 2; ++line)
+                {
+                    uint32 token = desc->objective_tokens[line];
+                    if (token == 0)
+                        continue;
+                    const uint8 *title = GameTextCatalog::Lookup(token);
+                    size_t length = strlen((const char *)title);
+                    // two formatting bytes, up to twelve title bytes and the terminator
+                    uint8 formatted[2 + 12 + 1] = {'#', '2'};
+                    if (length > sizeof(formatted) - 3)
+                        abort();
+                    memcpy(formatted + 2, title, length + 1);
+                    uint32 fmt_arg2 = frame + 0x3a;
+                    if (fmt_arg2 < GameTextCatalog::OriginalAddress(token))
+                        fmt_arg2 += (uint32)length;
+                    game_text_state.QueueCenteredLargeText(formatted, line == 0 ? 0xffffffc4 : 0xffffffec, 0xffffffff, fmt_arg2, 0);
+                }
+                uint32 text_address;
+                const uint8 *text = LevelDescriptor::Title(level, &text_address);
+                game_text_state.QueueCenteredText(text, text_address, 62, 0, 0, 0);
+                for (uint32 row = 0; row < 3; ++row)
+                {
+                    uint16 &rotation = counters[row == 0 ? 3 : row == 1 ? 4 : 2].angle;
+                    uint32 advanced = rotation + (row == 0 ? 128 : row == 1 ? uint32(0xffffffa0) : 84);
+                    sint32 angle = (sint16)advanced;
+                    angle %= 4096;
+                    icon.x = 170;
+                    uint32 y = row == 0 ? 98 : icon.y + 34;
+                    rotation = (uint16)angle;
+                    uint32 resource = named_res.Get(row == 0 ? ResourceRemred : row == 1 ? ResourceCoinpaw : ResourceCoinbon);
+                    icon.y = y;
+                    if (resource != 0)
+                    {
+                        uint32 x = (uint16)icon.x;
+                        y = (uint16)icon.y;
+                        uint32 model = level_res.Resource(resource)->ModelEntry(0);
+                        x = (uint32)(sint32)(sint16)(x + (row == 0 ? 29 : row == 1 ? 28 : 30));
+                        y = (uint32)(sint32)(sint16)(y + (row == 0 ? 8 : row == 1 ? 2 : 14));
+                        game_progress.DrawHudModel(x, y, model, row == 0 ? 450 : 480, (uint32)angle, row != 0, frame);
+                    }
+                    y = icon.y;
+                    if (row == 0)
+                    {
+                        sint32 value = (sint16)state.anim_step;
+                        uint32 x = icon.x;
+                        sint32 total = (sint16)state.horizontal_offset;
+                        DrawRewardFraction(x + 112, y, value, total);
+                    }
+                    else
+                    {
+                        uint32 x = icon.x;
+                        sint32 value = row == 1 ? (sint16)state.angle : (sint16)state.displayed;
+                        DrawRewardFraction(x + 112, y, value, row == 1 ? 10 : 3);
+                    }
+                }
+                break;
+            }
+            default:
+                break;
         }
     }
     return 0;
 }
 
-static void DrawObjective(HudSprite &icon, const uint8 *text, uint32 text_address, uint32 incoming_second_glyph, uint32 incoming_third_glyph, uint32 guest_stack, uint32 *second_glyph, uint32 *third_glyph)
+uint32 HudState::Show(uint32 kind, uint32 value)
+{
+    FUNCTION_MARKER(0x80047ee4, "SLUS_008.06");
+    HudCounter &state = counters[kind];
+    sint32 phase = (sint16)state.phase;
+    if (phase == HudCounter::disabled)
+        return 5;
+    if (phase == HudCounter::leaving || phase == HudCounter::hidden)
+    {
+        state.horizontal_offset = 144;
+        uint32 elapsed = phase == HudCounter::leaving ? 72 - state.vertical_offset : 72;
+        state.vertical_offset = (uint16)elapsed;
+        state.phase = HudCounter::entering;
+        state.anim_step = 0;
+        if (kind == 6)
+            state.vertical_offset = (uint16)(value << 2);
+    }
+    else if (phase == HudCounter::visible)
+        state.hold_frames = 90;
+    uint32 result = 11;
+    if (kind == 11)
+        result = state.CountLevelRewards(value);
+    state.target = (uint16)value;
+    if (kind == 0)
+    {
+        result = value - 1;
+        state.target = (uint16)result;
+    }
+    return result;
+}
+
+uint32 HudState::ShowLevel(uint32 level)
+{
+    FUNCTION_MARKER(0x80047fc8, "SLUS_008.06");
+    for (uint32 index = 0; index < 12; ++index)
+    {
+        HudCounter &state = counters[index];
+        sint32 phase = (sint16)state.phase;
+        if (level == 0xffffffff ? phase < 0 : phase > 0)
+            state.phase = (uint16)(0 - (uint32)phase);
+    }
+    if (level == 0xffffffff)
+    {
+        counters[11].phase = HudCounter::disabled;
+        return 5;
+    }
+    counters[11].phase = HudCounter::hidden;
+    return Show(11, level);
+}
+
+uint32 HudState::CycleLevel(uint32 forward)
+{
+    FUNCTION_MARKER(0x8004806c, "SLUS_008.06");
+    uint32 step = forward != 0 ? 1 : 0xffffffff;
+    uint32 previous = (uint32)(sint16)counters[11].target;
+    uint32 sel = previous + step;
+    static const sint32 required_items[] = {1, 3, 5, 7, 9, 11, 13, 16, 19, 22, 26, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 13, 22, 0};
+    while (sel < sizeof(required_items) / sizeof(required_items[0]))
+    {
+        if (sel < 11 || sel - 23 < 4)
+        {
+            if ((sint32)game_progress.remote_count >= required_items[sel])
+                break;
+        }
+        sel += step;
+    }
+    if (sel >= sizeof(required_items) / sizeof(required_items[0]))
+        return 0;
+    counters[11].target = (uint16)sel;
+    ShowLevel(sel);
+    return sel != previous ? 1 : 0;
+}
+
+void HudSprite::DrawObjective(const uint8 *text, uint32 incoming_fmt_arg1, uint32 incoming_fmt_arg2, uint32 guest_stack, uint32 *fmt_arg1, uint32 *fmt_arg2)
 {
     FUNCTION_MARKER(0x8002cd84, "SLUS_008.06");
     uint32 frame = guest_stack - 0x20;
-    uint32 level = game_progress.current_level;
-    uint32 second = incoming_second_glyph;
-    uint32 third = incoming_third_glyph;
+    uint32 level = game_progress.cur_level;
+    uint32 text_arg1 = incoming_fmt_arg1;
+    uint32 text_arg2 = incoming_fmt_arg2;
     if (level - 11 < 12)
     {
-        level = game_progress.current_level;
-        uint32 complete = G3Function80039040(frame, &second, &third);
+        uint32 complete = game_progress.ObjectiveCompletionMask(frame, text_arg1, text_arg2);
         if (complete != 0)
         {
-            level = game_progress.current_level;
-            uint32 category = G3Function80039010(level);
-            G3TextMeasureOperands operands;
-            G3Function80023448(G3NativeText(0x47), G3OriginalTextAddress(0x47), category == 3 ? 0x54 : 0xb4, second, third, frame, &operands);
-            second = operands.second_glyph;
-            third = operands.third_glyph;
+            level = game_progress.cur_level;
+            uint32 category = LevelDescriptor::Category(level);
+            TextFormatOperands operands;
+            game_text_state.QueueCenteredText(GameTextCatalog::Lookup(0x47), GameTextCatalog::OriginalAddress(0x47), category == 3 ? 0x54 : 0xb4, text_arg1, text_arg2, &operands);
+            text_arg1 = operands.fmt_arg1;
+            text_arg2 = operands.fmt_arg2;
         }
     }
     else
     {
-        icon.x = 100;
-        icon.mirror = 0;
-        icon.translucent = 0;
-        icon.Draw(&second, &third);
+        this->x = 100;
+        this->mirror = 0;
+        this->translucent = 0;
+        this->Draw(&text_arg1, &text_arg2);
     }
-    level = game_progress.current_level;
-    uint32 y;
+    level = game_progress.cur_level;
+    uint32 text_y;
     if (level - 16 < 4)
-        y = (uint32)(sint16)icon.y;
+        text_y = (uint32)(sint16)this->y;
     else
-        y = (uint32)(sint32)(sint16)((uint16)icon.y - 12);
-    G3Function80022E30(0x82, y);
+        text_y = (uint32)(sint32)(sint16)((uint16)this->y - 12);
+    game_text_state.SetNormalPosition(0x82, text_y);
     game_text_state.preserve_indent = (uint16)1;
     game_text_state.alternate_height = (uint16)1;
-    G3TextMeasureOperands operands;
-    G3TextPrintNarrowNative(text, 0, text_address, y, second, third, frame, &operands);
-    if (second_glyph != 0)
-        *second_glyph = operands.second_glyph;
-    if (third_glyph != 0)
-        *third_glyph = operands.third_glyph;
+    TextFormatOperands operands;
+    game_text_state.QueueNormalText(text, TextArguments(text_y, text_arg1, text_arg2), &operands);
+    if (fmt_arg1 != 0)
+        *fmt_arg1 = operands.fmt_arg1;
+    if (fmt_arg2 != 0)
+        *fmt_arg2 = operands.fmt_arg2;
     game_text_state.preserve_indent = (uint16)0;
     game_text_state.alternate_height = (uint16)0;
 }
 
-static uint32 DrawObjectiveWithMarker(HudSprite &icon, const uint8 *text, uint32 text_address, uint32 incoming_second_glyph, uint32 incoming_third_glyph, uint32 guest_stack, uint32 *second_glyph, uint32 *third_glyph)
+uint32 HudSprite::DrawObjectiveWithMarker(const uint8 *text, uint32 incoming_fmt_arg1, uint32 incoming_fmt_arg2, uint32 guest_stack, uint32 *fmt_arg1, uint32 *fmt_arg2)
 {
     FUNCTION_MARKER(0x8002CEBC, "SLUS_008.06");
     uint32 frame = guest_stack - 0x18;
-    DrawObjective(icon, text, text_address, incoming_second_glyph, incoming_third_glyph, frame, 0, 0);
-    uint32 position = icon.y;
-    icon.face = 6;
-    icon.x = 45;
-    icon.mirror = 0;
-    icon.translucent = 0;
-    icon.y = position + 5;
-    icon.Draw(second_glyph, third_glyph);
-    position = icon.y - 5;
-    icon.y = position;
+    DrawObjective(text, incoming_fmt_arg1, incoming_fmt_arg2, frame, 0, 0);
+    uint32 position = this->y;
+    this->face = 6;
+    this->x = 45;
+    this->mirror = 0;
+    this->translucent = 0;
+    this->y = position + 5;
+    this->Draw(fmt_arg1, fmt_arg2);
+    position = this->y - 5;
+    this->y = position;
     return position;
 }
 
-static const uint8 *G3ResolveObjectiveText(uint32 token, uint32 *address)
-{
-    const uint8 *text = G3NativeText(token);
-    if (text != 0)
-    {
-        *address = G3OriginalTextAddress(token);
-        return text;
-    }
-    *address = G3Function80065D38(token);
-    if (*address == 0)
-        return (const uint8 *)"";
-    return (const uint8 *)psx_addr(*address, G3StringLength8008929C(*address) + 1);
-}
-
-uint32 DrawLevelObjectives(uint32 guest_stack)
+uint32 GameProgress::DrawLevelObjectives(uint32 guest_stack)
 {
     FUNCTION_MARKER(0x8002d0d4, "SLUS_008.06");
     uint32 frame = guest_stack - 0x58;
-    uint32 game = game_progress.game_root_address;
-    uint32 level = (uint32)(sint32)(sint16)game_progress.current_level;
-    uint32 category = G3Function80039010(level);
-    uint32 entry = 0x80099708 + level * 28;
-    uint32 current_level = game_progress.current_level;
-    uint32 token = (level < 28 ? (uint32)(sint32)G3LevelObjectiveToken(level, 0) : (uint32)r_s16(entry + 6));
-    uint32 names_level = current_level;
-    uint32 names = 0x80099716 + names_level * 28;
-    uint32 first_address, second_address;
-    const uint8 *first_text = G3ResolveObjectiveText(token, &first_address);
-    token = (level < 28 ? (uint32)(sint32)G3LevelObjectiveToken(level, 1) : (uint32)r_s16(entry + 8));
-    const uint8 *second_text = G3ResolveObjectiveText(token, &second_address);
+    uint32 level = (uint32)(sint32)(sint16)this->cur_level;
+    const LevelDescriptor *desc = LevelDescriptor::Find(level);
+    if (!desc)
+        return 0;
+    uint32 category = LevelDescriptor::Category(level);
+    const sint16 *tokens = desc->objective_tokens;
+    const uint8 *first_text = GameTextCatalog::Lookup(tokens[0]);
+    const uint8 *second_text = GameTextCatalog::Lookup(tokens[1]);
     uint32 length = (uint32)strlen((const char *)first_text);
     uint32 first_x = (uint32)(sint32)(sint16)(0x168 - length * 21);
-    G3Function80022E90(first_x, 0xffffffe2);
-    G3Function80021A74(0x21c);
-    G3TextPrintWideNative(first_text, first_address, 0x21c, 0, 0, frame, 0);
+    game_text_state.SetLargePosition(first_x, 0xffffffe2);
+    game_text_state.QueueLargeDepth(0x21c);
+    game_text_state.QueueFormattedText(first_text, LargeText, TextArguments(0x21c, 0, 0), 0);
     uint32 product = ((first_x - 0x100) * 5) << 6;
     uint32 high = (uint32)(((sint64)(sint32)product * (sint32)0xf2b9d649) >> 32);
     first_x = (uint32)((sint32)(high + product) >> 9) - (uint32)((sint32)product >> 31) + 0x100;
     length = (uint32)strlen((const char *)second_text);
     uint32 second_x = (uint32)(sint32)(sint16)(0x168 - length * 21);
-    G3Function80022E90(second_x, 0);
-    G3Function80021A74(0x21c);
-    G3TextMeasureOperands operands;
-    G3TextPrintWideNative(second_text, second_address, 0x21c, 0, 0, frame, &operands);
+    game_text_state.SetLargePosition(second_x, 0);
+    game_text_state.QueueLargeDepth(0x21c);
+    TextFormatOperands operands;
+    game_text_state.QueueFormattedText(second_text, LargeText, TextArguments(0x21c, 0, 0), &operands);
     product = ((second_x - 0x100) * 5) << 6;
     high = (uint32)(((sint64)(sint32)product * (sint32)0xf2b9d649) >> 32);
     second_x = (uint32)((sint32)(high + product) >> 9) - (uint32)((sint32)product >> 31) + 0x100;
     uint32 left = first_x;
     if ((sint32)(second_x << 16) < (sint32)(first_x << 16))
         left = second_x;
-    uint32 heading_address;
-    const uint8 *level_heading = G3Function80038F18(level, 0, &heading_address);
-    operands.first_glyph = 0;
-    operands.second_glyph = high;
-    uint32 width = MeasureTextWidth(level_heading, &operands);
+    const uint8 *level_heading = LevelDescriptor::Title(level);
+    operands.fmt_arg0 = 0;
+    operands.fmt_arg1 = high;
+    uint32 width = GameTextState::MeasureTextWidth(level_heading, &operands);
     uint32 heading_x = 0x12c - (uint32)((sint32)width >> 1);
     if ((sint32)(sint16)heading_x < 0x92)
         heading_x = 0x92;
     uint32 signed_heading_x = (uint32)(sint32)(sint16)heading_x;
-    G3Function80022E30(signed_heading_x, 0x44);
-    G3TextPrintNarrowNative(level_heading, 0, heading_address, 0x44, operands.second_glyph, operands.third_glyph, frame, 0);
+    game_text_state.SetNormalPosition(signed_heading_x, 0x44);
+    game_text_state.QueueNormalText(level_heading, TextArguments(0x44, operands.fmt_arg1, operands.fmt_arg2), 0);
     if ((sint32)signed_heading_x < (sint32)(sint16)left)
         left = heading_x;
     game_text_state.ordering_depth = (uint16)10;
     HudSprite icon = {};
     icon.original_address = frame + 0x10;
-    icon.resource_index = 26;
+    icon.res_slot = ResourceMapicon;
     icon.face = 12;
-    current_level = game_progress.current_level;
     uint32 x = (uint32)(sint32)(sint16)left - 0x50;
-    token = current_level < 28 ? (uint32)(sint32)(sint16)G3LevelIconNumber(current_level) : (uint32)r_s16(0x80099708 + current_level * 28 + 0x0c);
     icon.y = 50;
     icon.x = x;
     icon.scale_y = 0x1000;
     icon.scale_x = 0x1000;
     icon.mirror = 0;
     icon.translucent = 0;
-    icon.time = token - 1;
-    uint32 second, third;
-    icon.Draw(&second, &third);
+    icon.time = (uint32)(sint32)(sint16)desc->icon_number - 1;
+    uint32 text_arg1, text_arg2;
+    icon.Draw(&text_arg1, &text_arg2);
     game_text_state.ordering_depth = (uint16)0;
     level_selection.Initialize();
-    const uint8 *heading;
     uint32 narrowed_category = (uint32)(sint32)(sint16)category;
     if (narrowed_category == 0)
     {
-        current_level = game_progress.current_level;
-        uint32 flags = game_progress.level_completion_flags;
-        icon.face = (flags & (1u << (current_level & 31))) != 0 ? 0 : 2;
+        uint32 active_level = this->cur_level;
+        uint32 flags = this->level_completion_flags;
+        icon.face = (flags & (1u << (active_level & 31))) != 0 ? 0 : 2;
         icon.y = 0x78;
-        token = (names_level < 28 ? (uint32)(sint32)G3LevelObjectiveToken(names_level, 2) : (uint32)r_s16(names));
-        heading = G3ResolveObjectiveText(token, &heading_address);
-        DrawObjectiveWithMarker(icon, heading, heading_address, second, third, frame, &second, &third);
+        icon.DrawObjectiveWithMarker(GameTextCatalog::Lookup(tokens[2]), text_arg1, text_arg2, frame, &text_arg1, &text_arg2);
     }
     else if (narrowed_category == 1)
     {
-        uint32 bits = game_progress.ReadLevelMark(game, level);
+        uint32 bits = this->ReadLevelMark(level);
         icon.y = 0x78;
         icon.face = 2 - ((bits & 1) << 1);
-        token = (names_level < 28 ? (uint32)(sint32)G3LevelObjectiveToken(names_level, 2) : (uint32)r_s16(names));
-        heading = G3ResolveObjectiveText(token, &heading_address);
-        DrawObjectiveWithMarker(icon, heading, heading_address, second, third, frame, &second, &third);
+        icon.DrawObjectiveWithMarker(GameTextCatalog::Lookup(tokens[2]), text_arg1, text_arg2, frame, &text_arg1, &text_arg2);
     }
     else if (narrowed_category == 2)
     {
-        uint32 bits = game_progress.ReadLevelMark(game, level);
+        uint32 bits = this->ReadLevelMark(level);
         icon.y = 0x72;
         icon.face = 2 - ((bits & 1) << 1);
-        token = (names_level < 28 ? (uint32)(sint32)G3LevelObjectiveToken(names_level, 2) : (uint32)r_s16(names));
-        heading = G3ResolveObjectiveText(token, &heading_address);
-        DrawObjectiveWithMarker(icon, heading, heading_address, second, third, frame, &second, &third);
-        bits = game_progress.ReadLevelMark(game, level);
+        icon.DrawObjectiveWithMarker(GameTextCatalog::Lookup(tokens[2]), text_arg1, text_arg2, frame, &text_arg1, &text_arg2);
+        bits = this->ReadLevelMark(level);
         icon.y = 0xa6;
         icon.face = 2 - (bits & 2);
-        token = (names_level < 28 ? (uint32)(sint32)G3LevelObjectiveToken(names_level, 3) : (uint32)r_s16(names + 2));
-        heading = G3ResolveObjectiveText(token, &heading_address);
-        DrawObjective(icon, heading, heading_address, second, third, frame, &second, &third);
+        icon.DrawObjective(GameTextCatalog::Lookup(tokens[3]), text_arg1, text_arg2, frame, &text_arg1, &text_arg2);
     }
     else if (narrowed_category == 3)
     {
-        uint32 bits = game_progress.ReadLevelMark(game, level);
+        uint32 bits = this->ReadLevelMark(level);
         icon.y = 100;
         icon.face = 2 - ((bits & 1) << 1);
-        token = (names_level < 28 ? (uint32)(sint32)G3LevelObjectiveToken(names_level, 2) : (uint32)r_s16(names));
-        heading = G3ResolveObjectiveText(token, &heading_address);
-        DrawObjectiveWithMarker(icon, heading, heading_address, second, third, frame, &second, &third);
-        bits = game_progress.ReadLevelMark(game, level);
+        icon.DrawObjectiveWithMarker(GameTextCatalog::Lookup(tokens[2]), text_arg1, text_arg2, frame, &text_arg1, &text_arg2);
+        bits = this->ReadLevelMark(level);
         icon.y = 0x8c;
         icon.face = 2 - (bits & 2);
-        token = (names_level < 28 ? (uint32)(sint32)G3LevelObjectiveToken(names_level, 3) : (uint32)r_s16(names + 2));
-        heading = G3ResolveObjectiveText(token, &heading_address);
-        DrawObjective(icon, heading, heading_address, second, third, frame, &second, &third);
-        bits = game_progress.ReadLevelMark(game, level);
+        icon.DrawObjective(GameTextCatalog::Lookup(tokens[3]), text_arg1, text_arg2, frame, &text_arg1, &text_arg2);
+        bits = this->ReadLevelMark(level);
         icon.y = 0xb4;
         icon.face = 2 - ((bits >> 1) & 2);
-        token = (names_level < 28 ? (uint32)(sint32)G3LevelObjectiveToken(names_level, 4) : (uint32)r_s16(names + 4));
-        heading = G3ResolveObjectiveText(token, &heading_address);
-        DrawObjective(icon, heading, heading_address, second, third, frame, &second, &third);
+        icon.DrawObjective(GameTextCatalog::Lookup(tokens[4]), text_arg1, text_arg2, frame, &text_arg1, &text_arg2);
     }
-    token = 0x45;
-    if ((names_level < 28 ? G3LevelObjectiveToken(names_level, 3) : r_s16(names + 2)) == 0)
+    uint32 token = tokens[3] == 0 && tokens[4] == 0 ? 0xb2 : 0x45;
+    return game_text_state.QueueCenteredText(GameTextCatalog::Lookup(token), GameTextCatalog::OriginalAddress(token), 0xd0, text_arg1, text_arg2, 0);
+}
+
+uint32 GameProgress::ObjectiveCompletionMask(uint32 guest_stack, uint32 &fmt_arg1, uint32 &fmt_arg2)
+{
+    FUNCTION_MARKER(0x80039040, "SLUS_008.06");
+    uint32 level = this->cur_level;
+    if (level - 20 < 3)
+        return this->level_completion_flags & ((uint32)1 << level);
+
+    const uint8 *name;
+    if (level - 16 < 4)
+        name = VaultFlag(level);
+    else if (level - 11 < 5)
+        name = (const uint8 *)BonusLevelCode::ForLevel(level, this->checkpoint_variant).flag;
+    else
+        return 0;
+
+    // the text formatter receives the original numeric operands
+    fmt_arg1 = guest_stack - 0x10;
+    uint32 matched_idx;
+    uint32 mask;
+    this->ReadNamedFlag(name, &mask, &matched_idx);
+    fmt_arg2 = 0x80096dd4 + matched_idx * 0x10;
+    return mask;
+}
+
+uint32 GameProgress::DrawHudModel(uint32 x, uint32 y, uint32 model, uint32 scale, uint32 angle, uint32 restore, uint32 guest_stack)
+{
+    FUNCTION_MARKER(0x80046b70, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x128;
+    uint32 packets = this->frame_buffers.active_packets;
+    uint32 order_table = this->frame_buffers.active_order_table;
+    uint16 angles[4] = {1110, 0, 0, 0};
+    SegmentMatrixSlot matrices = this->frame_buffers.matrix_cursor;
+    const LevelModel &geometry = level_res.Model(model);
+    uint32 count = (uint32)geometry.face_count;
+    uint32 packet_limit = this->frame_buffers.Page(packets).end;
+    uint32 cursor = this->frame_buffers.Page(packets).next;
+    uint32 result = count * 48;
+    if (cursor + result >= packet_limit)
+        return result;
+    SegmentMatrixSlot required_end = matrices.Advance(geometry.seg_count + 1);
+    angle &= 0xfff;
+    if (required_end.Beyond(this->frame_buffers.matrix_limit))
+        return required_end.Token();
+    x -= 0x100;
+    y -= 0x78;
+    angles[2] = (uint16)angle;
+    MATRIX preview_matrix;
+    BuildRotationMatrix(angles[0], angles[1], angles[2], preview_matrix);
+    uint32 half_scale = (uint32)((sint32)(scale + (scale >> 31)) >> 1);
+    uint32 scales[3];
+    scales[2] = half_scale;
+    scales[1] = scale;
+    scales[0] = scale;
+    ScaleRotationColumns(preview_matrix, scales);
+    preview_matrix.t[0] = (sint16)x / 2;
+    preview_matrix.t[1] = (sint16)y / 2;
+    preview_matrix.t[2] = 200;
+    MATRIX orientation;
+    ResetUnscaledRotation(orientation);
+    RotateMatrixRowsZ(angle, orientation);
+    MATRIX light_basis = {
+        {{0x93c, -0x110c, 0x93c}, {0, 0, 0}, {0, 0, 0}},
+        {0,                       0,         0        }
+    };
+    MATRIX colors;
+    for (uint32 row = 0; row < 3; ++row)
     {
-        if ((names_level < 28 ? G3LevelObjectiveToken(names_level, 4) : r_s16(names + 4)) == 0)
-            token = 0xb2;
+        colors.m[row][0] = 0xfff;
+        colors.m[row][1] = 0x800;
+        colors.m[row][2] = 0xfff;
     }
-    heading = G3ResolveObjectiveText(token, &heading_address);
-    return G3Function80023448(heading, heading_address, 0xd0, second, third, frame, 0);
+    SetMatrixScaleFlag(light_basis, 0);
+    MATRIX light_result;
+    MulMatrix0(&light_basis, &orientation, &light_result);
+    SetLightMatrix(&light_result);
+    SetMatrixScaleFlag(colors, 0);
+    SetColorMatrix(&colors);
+    MATRIX *transforms = 0;
+    if (geometry.seg_count > 0)
+    {
+        sint32 index = 0;
+        uint32 offset = 0;
+        transforms = this->frame_buffers.MatrixSpan(matrices, (uint32)geometry.seg_count);
+        do
+        {
+            uint32 table = geometry.segs;
+            const ModelSegment &bone = level_res.Segment(table + offset);
+            MATRIX &transform = transforms[index];
+            uint32 flags = bone.flags;
+            if ((flags & 2) == 0)
+            {
+                memcpy(&transform, &preview_matrix, sizeof(transform));
+            }
+            else
+            {
+                angles[2] = 0;
+                BuildRotationMatrix(angles[0], angles[1], angles[2], transform);
+                ScaleRotationColumns(transform, scales);
+            }
+            uint32 bone_xy = bone.PackedXY();
+            uint32 bone_z_pad = bone.PackedZParent();
+            VECTOR rotated = RotatePackedVector(preview_matrix.m, bone_xy, bone_z_pad);
+            transform.t[0] = rotated.vx;
+            transform.t[1] = rotated.vy;
+            transform.t[2] = rotated.vz;
+            for (uint32 axis = 0; axis < 3; ++axis)
+            {
+                transform.t[axis] = (sint32)((uint32)transform.t[axis] + (uint32)preview_matrix.t[axis]);
+            }
+            offset += 0x18;
+            ++index;
+            count = (uint32)geometry.seg_count;
+        } while (index < (sint32)count);
+    }
+    MATRIX identity;
+    ResetUnscaledRotation(identity);
+    identity.t[2] = 0;
+    identity.t[1] = 0;
+    identity.t[0] = 0;
+    this->renderer_lighting_enabled = restore != 0 ? 1 : 0;
+    ProjectedVertex *projected = geometry.vertex_count < 0x72 ? geometry_workspace.model.projected : this->frame_buffers.projection.Vertices(geometry.vertex_count);
+    geometry.ProjectVertexTriples(projected, identity, transforms);
+    uint32 enabled = 0;
+    if (restore != 0)
+    {
+        const LevelHeader &header = this->level_bindings.Level();
+        header.SelectHudEnvironment();
+        EnvironmentMap &active = header.Environment(0);
+        sint32 numerator = active.scale * 4096;
+        uint32 quotient = scale == 0 ? (numerator < 0 ? 1 : uint32(0xffffffff)) : (uint32)((sint64)numerator / (sint32)scale);
+        enabled = 1;
+        active.scale = (sint16)quotient;
+    }
+    game_progress.environment_mapping.Configure(enabled);
+    PolygonHandler target = this->polygon_renderer;
+    result = (geometry.*RequireGeometryHandler(target, "polygon renderer"))(projected, packets, order_table, frame);
+    this->frame_buffers.Page(packets).next = result;
+    return result;
+}
+
+uint32 HudState::ShowPawCoins()
+{
+    FUNCTION_MARKER(0x8006c610, "SLUS_008.06");
+    uint32 value = game_progress.paw_coins;
+    return this->Show(4, value);
+}
+
+uint32 HudState::ShowHealth()
+{
+    FUNCTION_MARKER(0x8007446c, "SLUS_008.06");
+    uint32 value = (uint32)(sint32)(sint16)game_progress.health_cur;
+    return this->Show(7, value);
 }

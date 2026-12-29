@@ -14,16 +14,25 @@ class AudioFieldClock
     bool polling;
 
 public:
-    void InstallEvent(uint32 callback, uint32 interval);
-    void SetEvent(uint32 value) { event = value; }
-    uint32 Event() const { return event; }
+    void InstallEvent(uint32 interval);
+
+    void SetEvent(uint32 value)
+    {
+        event = value;
+    }
+
+    uint32 Event() const
+    {
+        return event;
+    }
+
     void Start(uint32 interval);
     void Stop();
     void OnField();
 };
 
-uint16 G3AudioTimerPeriod(uint32 index);
-uint32 G3AudioSequencerClock(uint32 index);
+uint16 AudioTimerPeriod(uint32 index);
+uint32 AudioSequencerClock(uint32 index);
 
 extern AudioFieldClock audio_field_clock;
 

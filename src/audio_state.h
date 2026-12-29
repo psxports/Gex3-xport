@@ -1,12 +1,14 @@
-#ifndef G3_AUDIO_STATE_H
-#define G3_AUDIO_STATE_H
+#ifndef AUDIO_STATE_H
+#define AUDIO_STATE_H
+
+#include <stddef.h>
 
 #include "xport.h"
 #include "audio_commands.h"
+#include "object_pool.h"
 #include "archive_directory.h"
-#include <stddef.h>
 
-struct G3SoundBankHeader
+struct SoundBankHeader
 {
     uint32 magic;
     uint32 instrument_offset;
@@ -26,7 +28,7 @@ struct G3SoundBankHeader
     uint16 first_tone[16];
 };
 
-struct G3SequenceHeader
+struct SequenceHeader
 {
     uint32 magic;
     uint32 tempo;
@@ -34,19 +36,23 @@ struct G3SequenceHeader
     uint16 reserved_a;
 };
 
-typedef char G3SoundBankHeaderSize[sizeof(G3SoundBankHeader) == 0x80 ? 1 : -1];
-typedef char G3SoundGroupOffset[offsetof(G3SoundBankHeader, program_offset) == 0x50 ? 1 : -1];
-typedef char G3SequenceHeaderSize[sizeof(G3SequenceHeader) == 12 ? 1 : -1];
+typedef char SoundBankHeaderSize[sizeof(SoundBankHeader) == 0x80 ? 1 : -1];
+typedef char BankReverbModeOffset[offsetof(SoundBankHeader, reverb_mode) == 0x14 ? 1 : -1];
+typedef char SoundGroupOffset[offsetof(SoundBankHeader, program_offset) == 0x50 ? 1 : -1];
+typedef char SequenceHeaderSize[sizeof(SequenceHeader) == 12 ? 1 : -1];
 
-struct G3SoundInstrument
+// the bank stores its instrument offset in bytes without an alignment check
+#pragma pack(push, 1)
+
+struct SoundInstrument
 {
-    uint8 tone_count[2];
-    uint8 first_tone[2];
+    uint16 tone_count;
+    uint16 first_tone;
     uint8 gain;
     uint8 reserved[3];
 };
 
-struct G3SoundTone
+struct SoundTone
 {
     uint8 priority;
     uint8 instrument;
@@ -58,24 +64,46 @@ struct G3SoundTone
     uint8 max_note;
     uint8 effect;
     uint8 bend_range;
-    uint8 adsr_1[2];
-    uint8 adsr_2[2];
-    uint8 sample_idx[2];
+    uint16 adsr_1;
+    uint16 adsr_2;
+    sint16 sample_idx;
 };
 
-typedef char G3SoundInstrumentSize[sizeof(G3SoundInstrument) == 8 ? 1 : -1];
-typedef char G3SoundToneSize[sizeof(G3SoundTone) == 16 ? 1 : -1];
+#pragma pack(pop)
 
-struct G3SoundBank : G3ArchiveFileView
+typedef char SoundInstrumentSize[sizeof(SoundInstrument) == 8 && offsetof(SoundInstrument, first_tone) == 2 ? 1 : -1];
+typedef char SoundToneSize[sizeof(SoundTone) == 16 && offsetof(SoundTone, adsr_1) == 10 && offsetof(SoundTone, adsr_2) == 12 && offsetof(SoundTone, sample_idx) == 14 ? 1 : -1];
+
+struct PitchPosition
 {
-    const G3SoundTone *Tone(uint32 address) const;
-    const G3SoundBankHeader *Header(uint32 address) const;
-    uint32 SequenceAddress(uint32 table, uint16 sequence) const;
-    uint32 SampleAddress(uint32 table, sint16 sample_idx) const;
-    const G3SoundInstrument *Instrument(uint32 address) const;
+    uint32 index;
+    sint32 remainder;
+    sint32 step;
 };
 
-struct G3AudioVoice
+struct VoicePitchTable
+{
+    uint16 base[86];
+    uint32 coefficient[85];
+    sint16 slope[86];
+
+    bool Locate(const SoundTone &tone, uint32 note, uint32 bend, PitchPosition &position) const;
+    uint32 Tuned(uint32 index, uint8 tuning) const;
+    uint32 Bent(const PitchPosition &position, uint8 tuning) const;
+};
+
+typedef char PitchTableLayout[sizeof(VoicePitchTable) == 0x2ac && offsetof(VoicePitchTable, coefficient) == 0xac && offsetof(VoicePitchTable, slope) == 0x200 ? 1 : -1];
+
+struct SoundBank : OwnedArchiveFile
+{
+    const SoundTone *Tone(uint32 address) const;
+    const SoundBankHeader *Header(uint32 address) const;
+    uint32 SequenceAddress(uint32 table, uint16 sequence) const;
+    bool SampleAddress(uint32 table, sint16 sample_idx, uint32 &sample) const;
+    const SoundInstrument *Instrument(uint32 address) const;
+};
+
+struct AudioVoice
 {
     uint32 mask;
     uint32 handle;
@@ -94,91 +122,115 @@ struct G3AudioVoice
     uint32 instrument;
 };
 
-struct G3SequenceBank;
+struct SequenceBank;
 
-struct G3SequenceBankRef
-{
-    uint32 address;
-    G3SequenceBank *state;
-
-    G3SequenceBank *operator->() const { return state; }
-};
-
-struct G3SequenceEvent
+struct SequenceEvent
 {
     uint32 delta;
     uint8 status_byte;
     uint8 arguments[7];
 
-    uint32 Dispatch(G3SequenceBankRef bank, uint32 guest_stack);
-    uint32 ResolveArguments(G3SequenceBankRef bank);
-    uint32 DispatchController(G3SequenceBankRef bank, uint32 guest_stack);
-    uint32 NotifyParameter(G3SequenceBankRef context, uint32 guest_stack);
-    uint32 EndSequence(G3SequenceBankRef context, uint32 guest_stack);
-    uint32 ChangeProgram(G3SequenceBankRef bank);
-    uint32 BendPitch(G3SequenceBankRef bank);
-    uint32 SelectBank(G3SequenceBankRef bank);
-    uint32 AssignSequence(G3SequenceBankRef bank);
-    uint32 StartBank(G3SequenceBankRef bank);
-    uint32 SetBankVolume(G3SequenceBankRef bank);
+    uint32 Dispatch(SequenceBank *bank);
+    // ignored commands retain distinct callback identities
+    static void IgnoreStatusGroup8();
+    uint32 PlayNote(SequenceBank *bank);
+    static void IgnoreStatusGroupA();
+    uint32 DispatchController(SequenceBank *bank);
+    uint32 ChangeProgram(SequenceBank *bank);
+    static void IgnoreStatusGroupD();
+    uint32 BendPitch(SequenceBank *bank);
+    static void IgnoreStatusGroupF();
+    uint32 SelectProgramGroup(SequenceBank *bank);
+    uint32 ChangeVolume(SequenceBank *bank);
+    uint32 ChangePan(SequenceBank *bank);
+    uint32 NotifyParameter(SequenceBank *context);
+    static void IgnoreUnusedController();
+    uint32 ResolveArguments(SequenceBank *bank);
+    uint32 SelectChannel(SequenceBank *bank);
+    uint32 SelectBank(SequenceBank *bank);
+    uint32 AssignSequence(SequenceBank *bank);
+    static void IgnoreSpecialCommand3();
+    static void IgnoreSpecialCommand4();
+    uint32 ChangeTempo(SequenceBank *bank);
+    static void IgnoreSpecialCommand7();
+    uint32 CopyTempo(SequenceBank *bank);
+    uint32 StartBank(SequenceBank *bank);
+    uint32 StopBank(SequenceBank *context);
+    uint32 PauseBank(SequenceBank *context);
+    uint32 ResumeBank(SequenceBank *context);
+    static void IgnoreSpecialCommand12();
+    static void IgnoreSpecialCommand13();
+    uint32 SetBankVolume(SequenceBank *bank);
+    uint32 SetBankPan(SequenceBank *context);
+    uint32 SetChannelVolume(SequenceBank *context);
+    uint32 SetChannelPan(SequenceBank *context);
+    uint32 EnableChannelUpdates(SequenceBank *context);
+    uint32 DisableChannelUpdates(SequenceBank *context);
+    uint32 MuteChannel(SequenceBank *context);
+    uint32 UnmuteChannel(SequenceBank *context);
+    uint32 MuteMask(SequenceBank *context);
+    uint32 MuteVariableMask(SequenceBank *context);
+    uint32 UnmuteMask(SequenceBank *context);
+    static void IgnoreSpecialCommand22();
+    static void IgnoreSpecialCommand23();
+    static void IgnoreSpecialCommand24();
+    static void IgnoreSpecialCommand25();
+    uint32 SetChannelProgram(SequenceBank *context);
+    static void IgnoreSpecialCommand27();
+    static void IgnoreSpecialCommand28();
+    static void IgnoreSpecialCommand29();
+    static void IgnoreSpecialCommand30();
+    static void IgnoreSpecialCommand31();
+    static void IgnoreSpecialCommand32();
+    static void IgnoreSpecialCommand33();
+    uint32 StoreSequenceNumber(SequenceBank *context);
+    uint32 StoreTempo(SequenceBank *context);
+    uint32 StoreBankStatus(SequenceBank *context);
+    uint32 StoreMuteMask(SequenceBank *context);
+    uint32 StoreChannelVolume(SequenceBank *context);
+    uint32 StoreChannelPan(SequenceBank *context);
+    static void IgnoreSpecialCommand43();
+    uint32 StoreChannelProgram(SequenceBank *context);
+    static void IgnoreSpecialCommand45();
+    static void IgnoreSpecialCommand42();
+    uint32 StoreBankVolume(SequenceBank *context);
+    uint32 StoreBankPan(SequenceBank *context);
     uint32 AssignVariable();
-    uint32 AddVariable();
-    uint32 Jump(G3SequenceBankRef bank);
-    uint32 JumpIfLess(G3SequenceBankRef bank);
-    uint32 SubstituteSecond(G3SequenceBankRef bank);
-    uint32 ChangeVolume(G3SequenceBankRef bank);
-    uint32 PlayNote(G3SequenceBankRef bank);
-    uint32 ChangeTempo(G3SequenceBankRef bank);
-    uint32 CopyTempo(G3SequenceBankRef bank);
-    uint32 SelectProgramGroup(G3SequenceBankRef bank);
-    uint32 ChangePan(G3SequenceBankRef bank);
-    uint32 SelectChannel(G3SequenceBankRef bank);
-    uint32 StopBank(G3SequenceBankRef context);
-    uint32 PauseBank(G3SequenceBankRef context);
-    uint32 ResumeBank(G3SequenceBankRef context);
-    uint32 SetBankPan(G3SequenceBankRef context);
-    uint32 SetChannelVolume(G3SequenceBankRef context);
-    uint32 SetChannelPan(G3SequenceBankRef context);
-    uint32 EnableChannelUpdates(G3SequenceBankRef context);
-    uint32 DisableChannelUpdates(G3SequenceBankRef context);
-    uint32 MuteChannel(G3SequenceBankRef context);
-    uint32 UnmuteChannel(G3SequenceBankRef context);
-    uint32 MuteMask(G3SequenceBankRef context);
-    uint32 MuteVariableMask(G3SequenceBankRef context);
-    uint32 UnmuteMask(G3SequenceBankRef context);
-    uint32 SetChannelProgram(G3SequenceBankRef context);
-    uint32 StoreSequenceNumber(G3SequenceBankRef context);
-    uint32 StoreTempo(G3SequenceBankRef context);
-    uint32 StoreBankStatus(G3SequenceBankRef context);
-    uint32 StoreMuteMask(G3SequenceBankRef context);
-    uint32 StoreChannelVolume(G3SequenceBankRef context);
-    uint32 StoreChannelPan(G3SequenceBankRef context);
-    uint32 StoreChannelProgram(G3SequenceBankRef context);
-    uint32 StoreBankVolume(G3SequenceBankRef context);
-    uint32 StoreBankPan(G3SequenceBankRef context);
     uint32 CopyVariable();
+    uint32 AddVariable();
     uint32 SubtractVariable();
     uint32 SetVariableBits();
     uint32 ClearVariableBits();
-    uint32 JumpSelectedBank(G3SequenceBankRef context);
-    uint32 JumpIfEqual(G3SequenceBankRef context);
-    uint32 JumpIfNotEqual(G3SequenceBankRef context);
-    uint32 JumpIfGreater(G3SequenceBankRef context);
-    uint32 JumpIfLessOrEqual(G3SequenceBankRef context);
-    uint32 JumpIfGreaterOrEqual(G3SequenceBankRef context);
-    uint32 JumpIfAllBitsSet(G3SequenceBankRef context);
-    uint32 JumpIfComplementMatches(G3SequenceBankRef context);
-    uint32 SubstituteFirst(G3SequenceBankRef context);
-    uint32 SubstituteThird(G3SequenceBankRef context);
-    uint32 DispatchStatus(uint32 index, G3SequenceBankRef bank, uint32 guest_stack);
-    uint32 DispatchControl(uint32 index, G3SequenceBankRef bank, uint32 guest_stack);
-    uint32 DispatchSpecial(uint32 index, G3SequenceBankRef bank, uint32 guest_stack);
+    static void IgnoreSpecialCommand46();
+    static void IgnoreSpecialCommand47();
+    static void IgnoreSpecialCommand48();
+    static void IgnoreSpecialCommand49();
+    uint32 Jump(SequenceBank *bank);
+    uint32 JumpSelectedBank(SequenceBank *context);
+    uint32 JumpIfEqual(SequenceBank *context);
+    uint32 JumpIfNotEqual(SequenceBank *context);
+    uint32 JumpIfLess(SequenceBank *bank);
+    uint32 JumpIfGreater(SequenceBank *context);
+    uint32 JumpIfLessOrEqual(SequenceBank *context);
+    uint32 JumpIfGreaterOrEqual(SequenceBank *context);
+    uint32 JumpIfAllBitsSet(SequenceBank *context);
+    uint32 JumpIfComplementMatches(SequenceBank *context);
+    uint32 SubstituteFirst(SequenceBank *context);
+    uint32 SubstituteSecond(SequenceBank *bank);
+    uint32 SubstituteThird(SequenceBank *context);
+    uint32 EndSequence(SequenceBank *context);
+
+    uint32 DispatchStatus(uint32 index, SequenceBank *bank);
+    uint32 DispatchControl(uint32 index, SequenceBank *bank);
+    uint32 DispatchSpecial(uint32 index, SequenceBank *bank);
 };
 
-typedef char G3SequenceEventSize[sizeof(G3SequenceEvent) == 12 ? 1 : -1];
+typedef char SequenceEventSize[sizeof(SequenceEvent) == 12 ? 1 : -1];
 
-struct G3SequenceBank
+struct SequenceBank
 {
+    uint32 ReturnToken() const;
+
     uint32 clock;
     uint32 fraction;
     uint32 tick_period;
@@ -186,16 +238,15 @@ struct G3SequenceBank
     uint16 tick_step;
     uint16 divisor;
     uint32 tempo;
-    G3SequenceEvent events[16];
-    uint8 write_index;
-    uint8 read_index;
+    SequenceEvent events[16];
+    uint8 write_idx;
+    uint8 read_idx;
     uint16 queued;
     uint32 decode_time;
     uint32 play_time;
     uint32 cursor;
-    uint32 selected_bank;
-    uint8 selected_index;
-    uint8 selected_channel;
+    uint8 sel_idx;
+    uint8 sel_channel;
     uint16 sequence_number;
     uint8 index;
     uint8 reserved_f1;
@@ -206,9 +257,9 @@ struct G3SequenceBank
     uint8 volume;
     uint8 pan;
     uint8 running_status;
-    uint8 voice_group;
+    uint8 voice_grp;
     uint16 reserved_fe;
-    uint32 volume_source;
+    const uint8 *volume_src;
     uint16 reserved_104;
     uint16 pitch_bend[16];
     uint8 program[16];
@@ -218,12 +269,7 @@ struct G3SequenceBank
     uint16 reserved_166;
 };
 
-typedef char G3SequenceEventOffset[offsetof(G3SequenceBank, events) == 0x18 ? 1 : -1];
-typedef char G3SequenceQueueOffset[offsetof(G3SequenceBank, write_index) == 0xd8 ? 1 : -1];
-typedef char G3SequenceProgramOffset[offsetof(G3SequenceBank, program) == 0x126 ? 1 : -1];
-typedef char G3SequenceBankSize[sizeof(G3SequenceBank) == 0x168 ? 1 : -1];
-
-struct G3SequenceSnapshot
+struct SequenceSnapshot
 {
     uint16 sequence_number;
     uint16 status;
@@ -233,28 +279,37 @@ struct G3SequenceSnapshot
     uint16 queued;
 };
 
-struct G3SequenceTempo
+struct SequenceTempo
 {
     uint32 value;
     uint16 divisor;
 };
 
-struct G3SequenceState
+struct SequenceState
 {
+    typedef uint32 (*ParameterCallback)(uint32 owner, uint32 bank, uint32 channel, uint32 value);
+    typedef uint32 (*EndCallback)(uint32 owner, uint32 bank, uint32 status);
+
     uint32 data;
     uint32 instruments;
     uint32 tones;
     uint32 samples;
     uint32 sequences;
     uint32 labels;
-    uint32 parameter_callback;
-    uint32 end_callback;
+    ParameterCallback parameter_callback;
+    EndCallback end_callback;
     uint32 parameter_owner;
     uint32 end_owner;
-    uint8 variables[128];
+
+    enum
+    {
+        variable_count = 128
+    };
+
+    uint8 variables[variable_count];
 };
 
-struct G3AudioMixer
+struct AudioMixer
 {
     uint32 clock;
     uint8 bank_count;
@@ -262,173 +317,168 @@ struct G3AudioMixer
     uint16 master_volume;
     uint16 master_step;
     uint16 master_target;
-    uint32 master_callback;
     uint8 sound_volume;
     uint8 sequence_volume;
     uint16 flags;
     uint16 sequence_step;
     uint16 sequence_target;
-    uint32 sequence_callback;
     uint32 reserved_1c;
-    uint32 bank_addresses[8];
-    G3AudioCommandQueue commands;
+    AudioCommandQueue commands;
     uint16 sound_serial;
     uint8 global_gain;
     uint8 reserved_247;
-    G3AudioVoice voices[24];
+    AudioVoice voices[24];
     uint8 status[24];
     uint16 saved_pitch[24];
     uint32 key_off;
     uint32 key_on;
     uint32 reverb;
-    G3SequenceState sequence;
-    G3SequenceBank banks[4];
+    SequenceState sequence;
+
+    enum
+    {
+        bank_capacity = 4
+    };
+
+    SequenceBank banks[bank_capacity];
 };
 
-typedef char G3AudioVoiceSize[sizeof(G3AudioVoice) == 28 ? 1 : -1];
-typedef char G3AudioCommandSize[sizeof(G3AudioCommand) == 16 ? 1 : -1];
-typedef char G3AudioCommandOffset[offsetof(G3AudioMixer, commands) == 0x40 ? 1 : -1];
-typedef char G3AudioSerialOffset[offsetof(G3AudioMixer, sound_serial) == 0x244 ? 1 : -1];
-typedef char G3AudioVoicesOffset[offsetof(G3AudioMixer, voices) == 0x248 ? 1 : -1];
-typedef char G3SequenceBankOffset[offsetof(G3AudioMixer, banks) == 0x5e4 ? 1 : -1];
-typedef char G3AudioMixerSize[sizeof(G3AudioMixer) == 0xb84 ? 1 : -1];
+typedef char AudioVoiceSize[sizeof(AudioVoice) == 28 ? 1 : -1];
 
-struct G3AudioState
+struct TextFormatOperands;
+
+struct AudioState
 {
-    static const uint32 callback_frame = 0x8009b5b8 - 0x30;
-    static const uint32 decoded_base = callback_frame + 0x10;
     static const uint32 buffer_base = 0x800a1594;
-    uint32 buffer_address;
-    G3AudioMixer mixer_storage;
-    G3SequenceEvent decoded_event;
-    G3SoundBank sound_bank;
 
-    static uint32 AudioOffset(uint32 address, uint32 base)
+    enum
     {
-        uint32 physical = address & 0x1fffffff;
-        if (physical < 0x200000 || address - 0x80000000u < 0x800000 || address - 0xa0000000u < 0x800000)
-            return (address - base) & 0x1fffff;
-        return 0xffffffff;
+        bank_start = 0x5e4,
+        bank_stride = 0x168
+    };
+
+    bool mixer_started;
+
+    uint32 MixerToken() const
+    {
+        return mixer_started ? buffer_base : 0;
     }
 
-    static uint32 DecodedOffset(uint32 address)
+    AudioMixer mixer_storage;
+    SequenceEvent decoded_event;
+    SoundBank sound_bank;
+
+    AudioMixer &Mixer()
     {
-        return AudioOffset(address, decoded_base);
+        return mixer_storage;
     }
 
-    static uint32 MixerOffset(uint32 address)
-    {
-        return AudioOffset(address, buffer_base);
-    }
-
-    static bool IsDecodedWord(uint32 address)
-    {
-        return (address & 3) == 0 && DecodedOffset(address) < sizeof(G3SequenceEvent);
-    }
-
-    static bool IsAudioWord(uint32 address)
-    {
-        return IsDecodedWord(address) || IsMixerWord(address);
-    }
-
-    static bool IsMixerWord(uint32 address)
-    {
-        return (address & 3) == 0 && MixerOffset(address) < sizeof(G3AudioMixer);
-    }
-
-    G3AudioMixer &Mixer();
-    uint32 SetSequenceVolume(uint32 volume);
-    uint32 SetSoundVolume(uint32 volume);
-    uint32 SetTickPaused(uint32 paused);
-    uint32 ClearVoicePause();
+    void FadeOutLevel();
+    uint32 StartGameAudio();
+    uint32 LoadLevelAudio(const uint8 *filename, uint32 guest_stack);
+    uint32 ShutdownGameAudio();
+    uint32 PlayScriptSequence(uint32 sequence, uint32 index);
+    uint32 SetScriptVariable(uint32 index, uint32 value);
     uint32 SetSequenceVolumeOption(uint32 volume);
     uint32 SetSoundVolumeOption(uint32 volume);
     uint32 SetVoiceVolumeOption(uint32 volume);
-    uint32 StartGameAudio();
-    uint32 EnqueueSound(uint32 sound, uint32 volume, uint32 pan, uint32 option);
-    uint32 EnqueueStopAll();
-    uint32 EnqueueVoiceReservation(uint32 callback);
-    uint32 EnqueueStreamAttributes();
-    uint32 EnqueueVoiceKey(uint32 enabled, uint32 mask);
-    uint32 EnqueueStopSound(uint32 handle);
-    uint32 EnqueueSoundParameters(uint32 handle, uint32 volume, uint32 pan, uint32 pitch);
-    uint32 SetVoiceEnvelope(uint32 voice, uint32 adsr_1, uint32 adsr_2);
-    uint32 BankAddress(uint32 index);
-    G3SequenceBankRef Bank(uint32 address);
-    uint32 BankVolumeGain(const G3SequenceBank &bank) const;
-    uint32 pitch_words[171];
-    void InitializePitchWords();
-    uint32 ReadPitchHalf(uint32 address) const;
-    uint32 ReadPitchWord(uint32 address) const;
-    void Initialize();
-    uint32 BufferBytes(uint16 bank_count);
-    uint32 Start(uint16 timer_mode, uint16 bank_count, uint32 buffer);
-    uint32 Shutdown();
-    uint32 StopAllSounds();
-    uint32 ReserveVoice(uint32 callback);
-    uint32 ReleaseBankVoices(uint32 index);
-    uint32 IsHandlePlaying(uint32 handle);
-    uint32 IsSoundPlaying(uint32 sound, uint32 *audio_source);
-    uint32 CountPlayingSounds(uint32 sound);
-    uint32 PauseVoices();
-    uint32 ResumeVoices();
-    uint32 MuteChannels(uint32 index, uint32 mask);
-    uint32 Tick();
-    uint32 UpdateChannelVolume(G3SequenceBankRef bank, uint32 channel);
-    uint32 UpdateBankVolume(G3SequenceBankRef bank);
-    uint32 QueueKeyOn(uint32 mask);
-    uint32 QueueKeyOff(uint32 mask);
-    G3AudioVoice *AllocateVoice(uint32 priority);
-    uint32 MakeSoundHandle(uint32 sound);
-    uint32 StartSound(uint32 handle, uint32 volume, uint32 pan, uint32 pitch_value);
-    uint32 StopSound(uint32 handle);
-    uint32 UpdateSoundVolumePan(uint32 handle, uint32 volume, uint32 pan);
-    uint32 SetVoiceParameters(uint32 handle, uint32 volume, uint32 pan_value, uint32 pitch_value);
-    uint32 UpdateChannelPitch(G3SequenceBankRef bank, uint32 channel);
-    uint32 StartInstrumentVoice(const G3SoundTone *tone, uint32 sample, const G3SoundInstrument *instrument, uint32 note, uint32 gain, uint32 volume, uint32 pan, uint32 global_gain, uint32 master_gain, G3AudioVoice *voice_entry, uint32 pitch_offset);
-    uint32 StartInstrumentVoiceBent(const G3SoundTone *tone, uint32 sample, const G3SoundInstrument *instrument, uint32 note, uint32 gain, uint32 volume, uint32 pan, uint32 global_gain, uint32 master_gain, G3AudioVoice *voice_entry, uint32 pitch_bend);
-    uint32 StartSoundCommand(const G3SequenceEvent &command);
-    uint32 StopSoundCommand(const G3SequenceEvent &command);
-    uint32 UpdateSoundCommand(const G3SequenceEvent &command);
-    uint32 SetBankVolumeSource(uint32 bank, uint32 selector);
-    const G3AudioVoice *VoiceRecord(uint32 index);
-    uint32 ReadSequenceVariable(uint32 index);
-    uint32 SnapshotVoiceStatus(uint8 (&output)[24]);
-    static uint32 PackBankMagic(uint32 first, uint32 second, uint32 third, uint32 fourth);
-    uint32 ReverbDepth();
-    uint32 SequenceCount();
-    uint32 ResetSequence(G3SequenceBankRef bank);
-    uint32 SeekLabel(G3SequenceBankRef bank, uint32 label);
-    uint32 DecodeSequenceEvent(G3SequenceBankRef bank);
-    G3SequenceTempo ReadTempo(uint32 sequence);
-    uint32 SetTempo(uint32 index, const G3SequenceTempo &parameters);
-    uint32 AssignSequence(uint32 sequence, uint32 index);
-    G3SequenceSnapshot SnapshotSequence(uint32 index);
-    uint32 ClearSequences();
-    uint32 EnableSequenceTicks(uint32 index);
-    uint32 DisableSequenceTicks(uint32 index);
-    uint32 SequenceStatus(uint32 index);
-    uint32 PlayScriptSequence(uint32 sequence, uint32 index);
-    uint32 StartSequence(uint32 index);
-    uint32 StopSequence(uint32 index);
-    uint32 PauseSequence(uint32 index);
-    uint32 ResumeSequence(uint32 index);
-    uint32 UnmuteChannels(uint32 index, uint32 mask);
-    uint32 ReverbMode();
+    uint32 PauseGameAudio();
+    uint32 ResumeGameAudio();
+    uint32 ResetLevelAudio();
+    uint32 ResetLevelReverbAndAudio();
+    uint32 ResetMusicTicks();
+    uint32 EnableMusicTicks();
+    uint32 StopGameEffects();
+    uint32 EnableEffectTicks();
+    uint32 IsEffectHandlePlaying(uint32 handle);
+    uint32 FindQueuedEffectHandle(uint32 handle);
+    uint32 IsEffectPlaying(uint32 sound);
+    uint32 FindQueuedEffect(uint32 sound, uint32 *mixer_token_out);
+    uint32 CountPlayingEffects(uint32 sound);
+    uint32 PlayDefaultEffect(uint32 sound, TextFormatOperands *operands);
+    uint32 StopEffect(uint32 handle);
+    uint32 PlayEffect(uint32 sound, uint32 volume, uint32 pan, uint32 option);
+    uint32 UpdateEffect(uint32 handle, uint32 volume, uint32 pan, uint32 pitch);
+    static uint32 BufferBytes(uint16 bank_count);
+    uint32 StartMixer(uint16 timer_mode);
     uint32 ResetCommon();
     uint32 SetMasterVolume(uint32 volume);
-    uint32 ScheduleMasterFade(uint32 target, uint32 step, uint32 callback);
-    uint32 SetVariable(uint32 index, uint32 value);
-    uint32 SetScriptVariable(uint32 index, uint32 value);
-    uint32 ResetLevelAudio();
-    uint32 LoadLevelAudio(const uint8 *filename, uint32 guest_stack);
+    uint32 ScheduleMasterFade(uint32 target, uint32 step);
+    uint32 SetSoundVolume(uint32 volume);
+    uint32 SetSequenceVolume(uint32 volume);
+    SequenceBank *BankAt(uint32 index);
+    bool IsBankVolumeSource(const uint8 *source) const;
+    static const VoicePitchTable pitch_table;
+    void Initialize();
+    uint32 SetBankVolumeSource(uint32 bank, uint32 selector);
+    uint32 Shutdown();
+    uint32 Tick();
+    static uint32 PackBankMagic(uint32 magic_byte0, uint32 magic_byte1, uint32 magic_byte2, uint32 magic_byte3);
+    uint32 LoadSequenceBank(OwnedArchiveFile &incoming);
+    uint32 LoadSampleBank(const uint8 *samples, uint32 transfer_bytes);
+    uint32 ResetSequence(SequenceBank *bank);
+    uint32 ReverbMode();
+    uint32 ReverbDepth();
     uint32 WaitForSampleTransfer();
     uint32 EnableBankReverb();
     uint32 ClearBankReverb();
-    uint32 LoadSequenceBank(const G3LoadedArchiveFile &sound);
-    uint32 LoadSampleBank(const G3LoadedArchiveFile &sound, const uint8 *samples, uint32 transfer_bytes);
+    uint32 SequenceCount();
+    uint32 AssignSequence(uint32 sequence, uint32 index);
+    SequenceTempo ReadTempo(uint32 sequence);
+    uint32 SetTempo(uint32 index, const SequenceTempo &parameters);
+    uint32 StartSequence(uint32 index);
+    uint32 StopSequence(uint32 index);
+    uint32 ClearSequences();
+    uint32 DisableSequenceTicks(uint32 index);
+    uint32 EnableSequenceTicks(uint32 index);
+    uint32 PauseSequence(uint32 index);
+    uint32 ResumeSequence(uint32 index);
+    uint32 SequenceStatus(uint32 index);
+    bool SnapshotSequence(uint32 index, SequenceSnapshot &snapshot);
+    uint32 ReleaseBankVoices(uint32 index);
+    uint32 SnapshotVoiceStatus(uint8 (&output)[24]);
+    const AudioVoice *VoiceRecord(uint32 index);
+    uint32 MuteChannels(uint32 index, uint32 mask);
+    uint32 UnmuteChannels(uint32 index, uint32 mask);
+    uint32 EnqueueVoiceReservation();
+    uint32 EnqueueStreamAttributes();
+    uint32 EnqueueVoiceKey(uint32 enabled, uint32 mask);
+    uint32 SetVariable(uint32 index, uint32 value);
+    uint32 ReadSequenceVariable(uint32 index);
+    uint32 SetTickPaused(uint32 paused);
+    uint32 PauseVoices();
+    uint32 ClearVoicePause();
+    uint32 ResumeVoices();
+    uint32 DecodeSequenceEvent(SequenceBank *bank);
+    uint32 UpdateChannelVolume(SequenceBank *bank, uint32 channel);
+    uint32 UpdateBankVolume(SequenceBank *bank);
+    uint32 UpdateChannelPitch(SequenceBank *bank, uint32 channel);
+    uint32 SeekLabel(SequenceBank *bank, uint32 label);
+    uint32 StartSoundCommand(const SequenceEvent &command);
+    uint32 StopSoundCommand(const SequenceEvent &command);
+    uint32 UpdateSoundCommand(const SequenceEvent &command);
+    uint32 EnqueueSound(uint32 sound, uint32 volume, uint32 pan, uint32 option);
+    uint32 EnqueueStopSound(uint32 handle);
+    uint32 EnqueueStopAll();
+    uint32 IsHandlePlaying(uint32 handle);
+    uint32 IsSoundPlaying(uint32 sound, uint32 *audio_src);
+    uint32 CountPlayingSounds(uint32 sound);
+    uint32 EnqueueSoundParameters(uint32 handle, uint32 volume, uint32 pan, uint32 pitch);
+    uint32 MakeSoundHandle(uint32 sound);
+    uint32 StartSound(uint32 handle, uint32 volume, uint32 pan, uint32 pitch_val);
+    uint32 StopSound(uint32 handle);
+    uint32 StopAllSounds();
+    uint32 UpdateSoundVolumePan(uint32 handle, uint32 volume, uint32 pan);
+    uint32 SetVoiceParameters(uint32 handle, uint32 volume, uint32 pan_val, uint32 pitch_val);
+    uint32 ReserveVoice();
+    uint32 QueueKeyOn(uint32 mask);
+    uint32 QueueKeyOff(uint32 mask);
+    AudioVoice *AllocateVoice(uint32 priority);
+    uint32 SetVoiceEnvelope(uint32 voice, uint32 adsr_1, uint32 adsr_2);
+    uint32 StartInstrumentVoice(const SoundTone *tone, uint32 sample, const SoundInstrument *instrument, uint32 pitch_idx, uint32 gain, uint32 volume, uint32 pan, uint32 global_gain, uint32 master_gain, AudioVoice *voice_entry, uint32 pitch_offset);
+    uint32 StartInstrumentVoiceBent(const SoundTone *tone, uint32 sample, const SoundInstrument *instrument, const PitchPosition &position, uint32 gain, uint32 volume, uint32 pan, uint32 global_gain, uint32 master_gain, AudioVoice *voice_entry);
 };
 
-extern G3AudioState audio_state;
+extern AudioState audio_state;
 
 #endif

@@ -3,7 +3,12 @@
 
 #include "save_record.h"
 
-enum { SAVE_SLOT_BYTES = 0xe4, SAVE_SLOT_COUNT = 3, SAVE_FILE_BYTES = 8 + SAVE_SLOT_BYTES * SAVE_SLOT_COUNT };
+enum
+{
+    SAVE_SLOT_BYTES = 0xe4,
+    SAVE_SLOT_COUNT = 3,
+    SAVE_FILE_BYTES = 8 + SAVE_SLOT_BYTES * SAVE_SLOT_COUNT
+};
 
 struct SaveFile
 {
@@ -23,8 +28,8 @@ public:
     sint32 Save();
     SaveRecord *Record(uint32 slot);
     sint32 Validate(uint32 slot);
-    sint32 Write(uint32 selected, const SaveRecord &record);
-    sint32 Read(uint32 selected, SaveRecord &record);
+    sint32 Write(uint32 sel, const SaveRecord &rec);
+    sint32 Read(uint32 sel, SaveRecord &rec);
 };
 
 #endif

@@ -1,16 +1,16 @@
-#ifndef G3_VOICE_STREAM_H
-#define G3_VOICE_STREAM_H
+#ifndef VOICE_STREAM_H
+#define VOICE_STREAM_H
 
 #include "xport.h"
 
-struct G3VoiceQueueEntry
+struct VoiceQueueEntry
 {
     sint32 next;
     uint16 key;
     uint16 mode;
 };
 
-struct G3VoiceAttributes
+struct VoiceAttributes
 {
     uint32 voices;
     uint32 mask;
@@ -30,9 +30,13 @@ struct G3VoiceAttributes
     uint16 adsr_2;
 };
 
-struct G3VoiceStreamState
+struct VoiceStreamState
 {
-    G3VoiceAttributes attributes;
+    uint32 ScriptResetVoicePlayback();
+    uint32 ScriptPauseVoicePlayback();
+    uint32 ScriptResumeVoicePlayback();
+    uint32 ScriptClearDefaultVoice();
+    VoiceAttributes attributes;
     uint8 pause_count;
     uint8 pause_pending;
     uint8 active;
@@ -40,23 +44,23 @@ struct G3VoiceStreamState
     uint32 phase;
     uint32 debug_row;
     uint32 debug_line;
-    uint32 selected_entry_index;
+    uint32 sel_entry_idx;
     uint16 rows[1148];
     uint32 voice_mask;
-    uint32 current_key;
-    uint32 previous_key;
+    uint32 cur_key;
+    uint32 prev_key;
     uint8 buffer[0x2800];
-    G3VoiceQueueEntry queue[8];
+    VoiceQueueEntry queue[8];
     sint32 free_head;
     sint32 pending_head;
     uint32 queue_count;
     uint16 default_key;
     uint16 default_divisor;
-    uint16 override_values[3];
-    uint16 selected_key;
-    uint16 selected_voice;
-    uint32 archive_request_index;
-    uint32 reset_value;
+    uint16 override_vals[3];
+    uint16 sel_key;
+    uint16 sel_voice;
+    uint32 archive_request_idx;
+    uint32 reset_val;
     uint32 first_sector;
     uint32 started_field;
     uint32 next_sector;
@@ -65,31 +69,31 @@ struct G3VoiceStreamState
     uint32 reads_remaining;
     uint32 next_read_field;
 
-    uint32 ApplyVoiceAttributes();
     uint32 SetVoiceMask(uint32 request);
-    uint32 Request(uint32 key, uint32 enabled, uint32 guest_stack);
-    uint32 CanPlayMode(uint32 mode);
     uint32 CanPlay();
+    uint32 CanPlayMode(uint32 mode);
+    uint32 InitializePlayback();
+    uint32 StartTransferPlayback();
     uint32 StopVoices();
+    uint32 QueueRequest(uint32 key, uint32 mode);
+    uint32 TakeRequest(uint32 &key, uint32 &mode);
+    uint32 ResetPlayback();
+    uint32 SelectEntry(uint32 key, uint32 index);
+
+    uint32 RequestRandom(uint32 key, uint32 divisor);
+    uint32 StartEntry(uint32 key, uint32 index);
+    uint32 Request(uint32 key, uint32 enabled);
     uint32 RequestPause();
     uint32 Resume();
-    void SetDefault(uint32 first, uint32 second);
-    uint32 ClearDefault();
-
-    uint32 QueueRequest(uint32 key, uint32 mode, uint32 guest_stack);
-    uint32 StartEntry(uint32 key, uint32 index, uint32 guest_stack);
-    uint32 SelectEntry(uint32 key, uint32 index, uint32 guest_stack);
-    uint32 TakeRequest(uint32 key_output, uint32 mode_output, uint32 guest_stack);
-    uint32 RequestRandom(uint32 key, uint32 divisor, uint32 guest_stack);
     uint32 ClearPauseCount();
-    uint32 InitializePlayback();
-    uint32 ResetPlayback();
+    uint32 Update();
+    void InitializeLevelVoices();
 
-    uint32 Update(uint32 guest_stack);
-    uint32 StartTransferPlayback(uint32 guest_stack);
+    uint32 UpdateAmbientVoices();
+    void SetDefault(uint32 voice_key, uint32 voice_divisor);
 
-    void InitializeLevelVoices(uint32 game);
-    uint32 UpdateAmbientVoices(uint32 game, uint32 guest_stack);
+    uint32 ClearDefault();
+    uint32 ApplyVoiceAttributes();
 
     void InitializeRows();
     uint32 RowOffset(uint32 key) const;
@@ -131,13 +135,15 @@ struct G3VoiceStreamState
         phase = 0;
         debug_row = 0;
         debug_line = 0;
-        selected_entry_index = 0;
+        sel_entry_idx = 0;
         InitializeRows();
         voice_mask = 0;
-        current_key = 0;
-        previous_key = 0;
+        cur_key = 0;
+        prev_key = 0;
         for (uint32 index = 0; index < sizeof(buffer); ++index)
+        {
             buffer[index] = 0;
+        }
         free_head = -1;
         pending_head = -1;
         queue_count = 0;
@@ -150,11 +156,13 @@ struct G3VoiceStreamState
         default_key = 0;
         default_divisor = 0;
         for (uint32 index = 0; index < 3; ++index)
-            override_values[index] = 0;
-        selected_key = 0;
-        selected_voice = 0;
-        archive_request_index = 0;
-        reset_value = 0;
+        {
+            override_vals[index] = 0;
+        }
+        sel_key = 0;
+        sel_voice = 0;
+        archive_request_idx = 0;
+        reset_val = 0;
         first_sector = 0;
         started_field = 0;
         next_sector = 0;
@@ -165,6 +173,6 @@ struct G3VoiceStreamState
     }
 };
 
-extern G3VoiceStreamState voice_stream;
+extern VoiceStreamState voice_stream;
 
 #endif

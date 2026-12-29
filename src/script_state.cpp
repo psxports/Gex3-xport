@@ -1,91 +1,1215 @@
-#include "level_code_registry.h"
 #include <string.h>
+
+#include "object_pool.h"
 #include "xport.h"
 #include "psx.h"
 #include "game_functions.h"
 #include "script_suspension.h"
+#include "costume_state.h"
+#include "voice_stream.h"
 
-void G3TimedScriptPollTarget::Set(uint32 target)
+ScriptSuspensionState script_suspension;
+ScriptPositionState script_pos;
+
+struct ScriptCounterCommand
 {
-    handler = G3FindTimedScriptPoll(target);
-    unresolved = handler != 0 ? 0 : target;
-}
+    uint32 opcode;
+    uint32 count;
 
-uint32 G3TimedScriptPollTarget::Original() const
-{
-    return handler != 0 ? 0x80016f50 : unresolved;
-}
+    uint32 Decrement();
 
-uint32 G3TimedScriptPollTarget::Invoke(uint32 object, uint32 payload, uint32 guest_stack) const
-{
-    if (handler != 0)
-        return handler(object, payload, guest_stack);
-    return G3DispatchTimedScriptPoll(unresolved, object, payload, guest_stack);
-}
-
-G3ScriptSuspensionState script_suspension;
-G3ScriptPositionState script_position;
-
-static const uint32 g3_initial_script_command_targets[151] =
-{
-    0x800152a4, 0x800152d4, 0x800153c8, 0x800154e4, 0x80015510, 0x800154d4,
-    0x800154dc, 0x8001543c, 0x800154a4, 0x800155dc, 0x8001553c, 0x800155d4,
-    0x80015600, 0x80015614, 0x800157dc, 0x80015644, 0x80015668, 0x8001586c,
-    0x800158ac, 0x8001580c, 0x8001583c, 0x8001589c, 0x800158a4, 0x80015ba8,
-    0x80015ccc, 0x80015df0, 0x80015e30, 0x80015e64, 0x80015e98, 0x80015ecc,
-    0x80015f0c, 0x80015f4c, 0x80015f70, 0x8001609c, 0x80016174, 0x80016248,
-    0x80016828, 0x80016888, 0x800168e8, 0x80016908, 0x80016928, 0x80016954,
-    0x80016970, 0x8001698c, 0x800169c8, 0x80016a04, 0x80016a24, 0x80016a44,
-    0x80016a68, 0x80016aa0, 0x80016ae4, 0x80016b28, 0x80016b6c, 0x80016bdc,
-    0x80016dbc, 0x80016de4, 0x80016e20, 0x80016e64, 0x80016ea8, 0x80016ecc,
-    0x80016ed4, 0x80016edc, 0x80016f00, 0x80016f24, 0x8001722c, 0x8001725c,
-    0x8001727c, 0x800172dc, 0x80017384, 0x800173e0, 0x80017410, 0x800174b4,
-    0x80017518, 0x80017598, 0x800175a0, 0x800175a8, 0x800175b0, 0x80017618,
-    0x80017958, 0x80017d00, 0x80017d80, 0x80017dc0, 0x80017dc8, 0x80017dd0,
-    0x80017e20, 0x80017df8, 0x800174d8, 0x80017e80, 0x80017ee0, 0x80017f40,
-    0x800153fc, 0x80016330, 0x80017fd4, 0x80017ff8, 0x80017e40, 0x80017e60,
-    0x8001801c, 0x80018034, 0x8001829c, 0x800182bc, 0x80018314, 0x8001836c,
-    0x80018474, 0x8001847c, 0x800184cc, 0x80016574, 0x800165b8, 0x80016820,
-    0x80018078, 0x80018108, 0x800181ac, 0x80018280, 0x80018508, 0x80018558,
-    0x800185a0, 0x800185e4, 0x80018608, 0x8001823c, 0x8001863c, 0x80018688,
-    0x80016e20, 0x80016e20, 0x80016c4c, 0x80016cd0, 0x80016d44, 0x80016d80,
-    0x800158e4, 0x80015cfc, 0x80015d04, 0x80015d40, 0x800186dc, 0x8001877c,
-    0x800187b0, 0x800187dc, 0x8001887c, 0x800188e4, 0x8001893c, 0x800189d4,
-    0x80018a40, 0x80018a84, 0x80016310, 0x800183e8, 0x80018980, 0x80018ad4,
-    0x80018b1c, 0x80018b90, 0x80018c00, 0x80018cc4, 0x80017fa4, 0x80018c7c,
-    0x80018ca4,
+    static ScriptCounterCommand &At(uint32 command)
+    {
+        const LoadedArchiveFile &file = ScriptFile(command);
+        uint32 offset = command - file.address;
+        if (!file.data || (offset & 3) || offset > file.bytes || file.bytes - offset < sizeof(ScriptCounterCommand))
+            abort();
+        return *(ScriptCounterCommand *)(file.data + offset);
+    }
 };
 
+typedef char ScriptCounterSize[sizeof(ScriptCounterCommand) == 8 && offsetof(ScriptCounterCommand, count) == 4 ? 1 : -1];
 
-void G3ScriptSuspensionState::InitializeCommandTargets()
+template <uint32 (*Handler)()>
+static uint32 SimpleCommand(ObjectSlot *, uint32, uint32)
 {
-    for (uint32 i = 0; i < 151; ++i)
-        SetCommandTarget(i, g3_initial_script_command_targets[i]);
+    return Handler();
 }
 
-uint32 G3ScriptSuspensionState::ReadCommandTarget(uint32 index) const
+template <class Owner, Owner *Instance, uint32 (Owner::*Handler)(uint32)>
+static uint32 StackCommand(ObjectSlot *, uint32, uint32 guest_stack)
 {
-    const G3ScriptCommandTarget &target = command_targets[index];
-    return target.handler != 0 ? G3OriginalScriptCommandTarget(target.identity_or_unknown) : target.identity_or_unknown;
+    return (Instance->*Handler)(guest_stack);
 }
 
-void G3ScriptSuspensionState::SetCommandTarget(uint32 index, uint32 value)
+template <class Owner, Owner *Instance, uint32 (Owner::*Handler)()>
+static uint32 StateCommand(ObjectSlot *, uint32, uint32)
 {
-    uint32 identity = 0;
-    G3ScriptCommandHandler handler = G3FindScriptCommandTarget(value, &identity);
-    command_targets[index].handler = handler;
-    command_targets[index].identity_or_unknown = handler != 0 ? identity : value;
+    return (Instance->*Handler)();
 }
 
-uint32 G3ScriptSuspensionState::InvokeCommandTarget(uint32 index, uint32 object, uint32 command, uint32 guest_stack) const
+template <uint32 (ObjectSlot::*Handler)(uint32, uint32)>
+static uint32 ObjectStackCommand(ObjectSlot *object, uint32 command, uint32 guest_stack)
 {
-    const G3ScriptCommandTarget &target = command_targets[index];
-    if (target.handler != 0)
-        return target.handler(object, command, guest_stack);
-    return G3DispatchScriptCommand(target.identity_or_unknown, object, command, guest_stack);
+    return (ObjectSlot::Checked(object).*Handler)(command, guest_stack);
 }
 
-uint32 G3ScriptSuspensionState::ExecuteCommands(uint32 object, uint32 sequence, uint32 guest_stack)
+template <uint32 (ScriptSuspensionState::*Handler)(ObjectSlot *, uint32, uint32)>
+static uint32 NamedCommand(ObjectSlot *object, uint32 command, uint32 guest_stack)
+{
+    return (script_suspension.*Handler)(object, command, guest_stack);
+}
+
+template <uint32 (ObjectSlot::*Handler)()>
+static uint32 ObjectOnlyCommand(ObjectSlot *object, uint32, uint32)
+{
+    return (ObjectSlot::Checked(object).*Handler)();
+}
+
+template <uint32 (ObjectSlot::*Handler)(uint32)>
+static uint32 ObjectCommand(ObjectSlot *object, uint32 command, uint32)
+{
+    return (ObjectSlot::Checked(object).*Handler)(command);
+}
+
+template <class Record, uint32 (GameProgress::*Handler)(const Record &, uint32)>
+static uint32 ProgressStackCommand(ObjectSlot *, uint32 command, uint32 guest_stack)
+{
+    return (game_progress.*Handler)(ScriptCommand<Record>(command), guest_stack);
+}
+
+template <class Record, uint32 (GameProgress::*Handler)(const Record &)>
+static uint32 ProgressCommand(ObjectSlot *, uint32 command, uint32)
+{
+    return (game_progress.*Handler)(ScriptCommand<Record>(command));
+}
+
+template <class Record, uint32 (ScriptSuspensionState::*Handler)(ObjectSlot *, const Record &, uint32)>
+static uint32 SuspensionCommand(ObjectSlot *object, uint32 command, uint32)
+{
+    return (script_suspension.*Handler)(object, ScriptCommand<Record>(command), command);
+}
+
+template <class Owner, Owner *Instance, uint32 (Owner::*Handler)(uint32)>
+static uint32 CommandOnly(ObjectSlot *, uint32 command, uint32)
+{
+    return (Instance->*Handler)(command);
+}
+
+template <class Owner, Owner *Instance, uint32 (Owner::*Handler)(uint32, uint32)>
+static uint32 CommandWithStack(ObjectSlot *, uint32 command, uint32 guest_stack)
+{
+    return (Instance->*Handler)(command, guest_stack);
+}
+
+template <uint32 (ScriptSuspensionState::*Handler)(uint32)>
+static uint32 RegisterScriptText(ObjectSlot *, uint32 command, uint32)
+{
+    return (script_suspension.*Handler)(command);
+}
+
+template <class Record, uint32 (ScriptSuspensionState::*Handler)(const Record &)>
+static uint32 ScriptOperation(ObjectSlot *, uint32 command, uint32)
+{
+    return (script_suspension.*Handler)(ScriptCommand<Record>(command));
+}
+
+template <class Record, uint32 (ScriptSuspensionState::*Handler)(ObjectSlot *, const Record &, uint32)>
+static uint32 ScriptFlow(ObjectSlot *object, uint32 command, uint32 guest_stack)
+{
+    return (script_suspension.*Handler)(object, ScriptCommand<Record>(command), guest_stack);
+}
+
+template <class Record, uint32 (Record::*Handler)()>
+static uint32 RunMutableScriptRecord(ObjectSlot *, uint32 command, uint32)
+{
+    return (Record::At(command).*Handler)();
+}
+
+template <class Record, uint32 (CameraModes::*Handler)(const Record &)>
+static uint32 CameraCommand(ObjectSlot *, uint32 command, uint32)
+{
+    return (game_progress.camera_modes.*Handler)(ScriptCommand<Record>(command));
+}
+
+template <class Record, uint32 (Record::*Handler)(ObjectSlot *, uint32) const>
+static uint32 RunScriptRecord(ObjectSlot *object, uint32 command, uint32 guest_stack)
+{
+    const Record &rec = ScriptCommand<Record>(command);
+    return (rec.*Handler)(object, guest_stack);
+}
+
+struct ScriptAction
+{
+    uint32 original;
+    uint32 (*handler)(ObjectSlot *object, uint32 command, uint32 guest_stack);
+};
+
+// opcode order includes three entries for addition
+static const ScriptAction script_actions[] = {
+    {0x800152a4, RunScriptRecord<PlacementCommand, &PlacementCommand::Disable>},
+    {0x800152d4, RunScriptRecord<PlacementCommand, &PlacementCommand::Enable>},
+    {0x800153c8, SuspensionCommand<ScriptDelay, &ScriptSuspensionState::DelayFrames>},
+    {0x800154e4, CommandOnly<LevelResourceList, &level_res, &LevelResourceList::ScriptSetPlacementFrame>},
+    {0x80015510, RunScriptRecord<PlacementModelCommand, &PlacementModelCommand::SetModel>},
+    {0x800154d4, SimpleCommand<ScriptSkipTwoWordsOpcode5>},
+    {0x800154dc, SimpleCommand<ScriptSkipTwoWordsOpcode6>},
+    {0x8001543c, RunScriptRecord<PlacementCommand, &PlacementCommand::EnablePath>},
+    {0x800154a4, RunScriptRecord<PlacementCommand, &PlacementCommand::DisablePath>},
+    {0x800155dc, RunScriptRecord<MinimumHeightCommand, &MinimumHeightCommand::SetMinimumHeight>},
+    {0x8001553c, RunScriptRecord<PlacementEventCommand, &PlacementEventCommand::SendEvent>},
+    {0x800155d4, SimpleCommand<ScriptSkipTwoWordsOpcode11>},
+    {0x80015600, RunScriptRecord<LightIndexCommand, &LightIndexCommand::SetLightIndex>},
+    {0x80015614, ProgressStackCommand<CameraTargetFlagsCommand, &GameProgress::ScriptApplyCameraTarget>},
+    {0x800157dc, ProgressStackCommand<CameraStateCommand, &GameProgress::ScriptRequestCameraMode>},
+    {0x80015644, ProgressCommand<CameraTargetResourceCommand, &GameProgress::ScriptSetCameraTargetResource>},
+    {0x80015668, RunScriptRecord<PlayerProfileCommand, &PlayerProfileCommand::ApplyProfile>},
+    {0x8001586c, CameraCommand<CameraDirectionCommand, &CameraModes::ScriptSetCameraTransition>},
+    {0x800158ac, ProgressStackCommand<CameraParameterCommand, &GameProgress::ScriptSetCameraParameter>},
+    {0x8001580c, CameraCommand<CameraMaskCommand, &CameraModes::ScriptSetCameraFlags>},
+    {0x8001583c, CameraCommand<CameraMaskCommand, &CameraModes::ScriptClearCameraFlags>},
+    {0x8001589c, SimpleCommand<ScriptSkipTwoWordsOpcode21>},
+    {0x800158a4, SimpleCommand<ScriptSkipTwoWordsOpcode22>},
+    {0x80015ba8, RunScriptRecord<PlayerTransformCommand, &PlayerTransformCommand::TransformPlayerFromScript>},
+    {0x80015ccc, ProgressCommand<FarDistanceCommand, &GameProgress::ScriptSetFarDistance>},
+    {0x80015df0, RunScriptRecord<AudioScriptCommand, &AudioScriptCommand::PlaySequence>},
+    {0x80015e30, RunScriptRecord<ShortAudioCommand, &ShortAudioCommand::SkipShortAudioOpcode26>},
+    {0x80015e64, RunScriptRecord<ShortAudioCommand, &ShortAudioCommand::SkipShortAudioOpcode27>},
+    {0x80015e98, RunScriptRecord<ShortAudioCommand, &ShortAudioCommand::SkipShortAudioOpcode28>},
+    {0x80015ecc, RunScriptRecord<AudioScriptCommand, &AudioScriptCommand::DispatchAudioOpcode29>},
+    {0x80015f0c, RunScriptRecord<AudioScriptCommand, &AudioScriptCommand::DispatchAudioOpcode30>},
+    {0x80015f4c, RunMutableScriptRecord<ScriptCounterCommand, &ScriptCounterCommand::Decrement>},
+    {0x80015f70, RunScriptRecord<PlacementCommand, &PlacementCommand::Suspend>},
+    {0x8001609c, RunScriptRecord<PlacementCommand, &PlacementCommand::Resume>},
+    {0x80016174, StackCommand<ScriptSuspensionState, &script_suspension, &ScriptSuspensionState::ScriptSuspendAllPlacements>},
+    {0x80016248, StateCommand<ScriptSuspensionState, &script_suspension, &ScriptSuspensionState::ScriptResumeAllPlacements>},
+    {0x80016828, StateCommand<GameProgress, &game_progress, &GameProgress::ScriptHideSceneGroups>},
+    {0x80016888, StateCommand<GameProgress, &game_progress, &GameProgress::ScriptShowSceneGroups>},
+    {0x800168e8, RunScriptRecord<SceneGroupCommand, &SceneGroupCommand::Hide>},
+    {0x80016908, RunScriptRecord<SceneGroupCommand, &SceneGroupCommand::Show>},
+    {0x80016928, ObjectOnlyCommand<&ObjectSlot::ScriptEnableOffscreenDraw>},
+    {0x80016954, ObjectOnlyCommand<&ObjectSlot::ScriptDisableOffscreenDraw>},
+    {0x80016970, ProgressCommand<ModelReflectionCommand, &GameProgress::ScriptSetModelReflection>},
+    {0x8001698c, ProgressCommand<NearFogCommand, &GameProgress::ScriptSetNearFogDistance>},
+    {0x800169c8, ProgressCommand<FogDistanceCommand, &GameProgress::ScriptSetFarFogDistance>},
+    {0x80016a04, RunScriptRecord<TerrainStreamCommand, &TerrainStreamCommand::Resume>},
+    {0x80016a24, RunScriptRecord<TerrainStreamCommand, &TerrainStreamCommand::Pause>},
+    {0x80016a44, ScriptOperation<ScriptAssignment, &ScriptSuspensionState::SetVariable>},
+    {0x80016a68, CameraCommand<CameraShakeCommand, &CameraModes::ScriptShakeCamera>},
+    {0x80016aa0, ScriptOperation<ScriptLogic, &ScriptSuspensionState::AndVariables>},
+    {0x80016ae4, ScriptOperation<ScriptLogic, &ScriptSuspensionState::OrVariables>},
+    {0x80016b28, ScriptOperation<ScriptLogic, &ScriptSuspensionState::XorVariables>},
+    {0x80016b6c, ScriptFlow<ScriptBranch, &ScriptSuspensionState::BranchIfNonzero>},
+    {0x80016bdc, ScriptFlow<ScriptBranch, &ScriptSuspensionState::BranchIfZero>},
+    {0x80016dbc, ScriptFlow<ScriptCall, &ScriptSuspensionState::CallSequence>},
+    {0x80016de4, ObjectStackCommand<&ObjectSlot::ScriptSendPendingDisplacement>},
+    {0x80016e20, ScriptOperation<ScriptLogic, &ScriptSuspensionState::AddVariables>},
+    {0x80016e64, ScriptOperation<ScriptLogic, &ScriptSuspensionState::SubtractVariables>},
+    {0x80016ea8, ScriptFlow<ScriptCall, &ScriptSuspensionState::JumpDirect>},
+    {0x80016ecc, SimpleCommand<ScriptSkipOneWordOpcode59>},
+    {0x80016ed4, SimpleCommand<ScriptStopOpcode60>},
+    {0x80016edc, ScriptFlow<ScriptCall, &ScriptSuspensionState::CallDirect>},
+    {0x80016f00, StateCommand<GameProgress, &game_progress, &GameProgress::ScriptSetCinematicFlags>},
+    {0x80016f24, StateCommand<GameProgress, &game_progress, &GameProgress::ScriptClearCinematicFlags>},
+    {0x8001722c, SuspensionCommand<ScriptControlsCommand, &ScriptSuspensionState::ScheduleControls>},
+    {0x8001725c, ProgressStackCommand<PlayerVectorCommand, &GameProgress::ScriptApplyPlayerImpulse>},
+    {0x8001727c, CommandWithStack<CostumeState, &costume_state, &CostumeState::ChangeCostumeCommand>},
+    {0x800172dc, ScriptOperation<ScriptValueCommand, &ScriptSuspensionState::DispatchValue>},
+    {0x80017384, ScriptOperation<ThresholdCommand, &ScriptSuspensionState::RegisterThreshold>},
+    {0x800173e0, ScriptOperation<CancelThresholdCommand, &ScriptSuspensionState::CancelThreshold>},
+    {0x80017410, RunScriptRecord<ScriptSoundCommand, &ScriptSoundCommand::ControlSound>},
+    {0x800174b4, RunScriptRecord<SequenceVolumeCommand, &SequenceVolumeCommand::SetVolume>},
+    {0x80017518, RunScriptRecord<LevelPositionCommand, &LevelPositionCommand::EnterLevel>},
+    {0x80017598, SimpleCommand<ScriptSkipTwoWordsOpcode73>},
+    {0x800175a0, SimpleCommand<ScriptSkipTwoWordsOpcode74>},
+    {0x800175a8, SimpleCommand<ScriptSkipTwoWordsOpcode75>},
+    {0x800175b0, CommandWithStack<LevelResourceList, &level_res, &LevelResourceList::ScriptDisablePlacementGroup>},
+    {0x80017618, CommandWithStack<LevelResourceList, &level_res, &LevelResourceList::ScriptEnablePlacementGroup>},
+    {0x80017958, ObjectCommand<&ObjectSlot::SpawnFragmentBurst>},
+    {0x80017d00, ProgressCommand<CameraPathCommand, &GameProgress::ScriptSetCameraPath>},
+    {0x80017d80, ProgressCommand<ScreenTransitionCommand, &GameProgress::StartScriptTransition>},
+    {0x80017dc0, SimpleCommand<ScriptSkipTwoWordsOpcode81>},
+    {0x80017dc8, SimpleCommand<ScriptSkipTwoWordsOpcode82>},
+    {0x80017dd0, RunScriptRecord<RandomVoiceCommand, &RandomVoiceCommand::RequestRandom>},
+    {0x80017e20, StateCommand<VoiceStreamState, &voice_stream, &VoiceStreamState::ScriptResetVoicePlayback>},
+    {0x80017df8, RunScriptRecord<VoiceRequestCommand, &VoiceRequestCommand::RequestVoice>},
+    {0x800174d8, RunScriptRecord<AudioScriptCommand, &AudioScriptCommand::SetVariable>},
+    {0x80017e80, ScriptFlow<PlacementBranchCommand, &ScriptSuspensionState::BranchOnPlacementFlags>},
+    {0x80017ee0, RunScriptRecord<TransitionPlacementCommand, &TransitionPlacementCommand::SetTransitionPlacement>},
+    {0x80017f40, RunScriptRecord<MovePlayerCommand, &MovePlayerCommand::MovePlayerToPosition>},
+    {0x800153fc, SuspensionCommand<ScriptDelay, &ScriptSuspensionState::DelayUntilFrame>},
+    {0x80016330, RunScriptRecord<PlacementCommand, &PlacementCommand::SpawnRelative>},
+    {0x80017fd4, ProgressCommand<LevelBlendCommand, &GameProgress::ScriptSetLevelBlend>},
+    {0x80017ff8, ProgressCommand<ScriptAssignment, &GameProgress::ScriptSetLevelWord>},
+    {0x80017e40, StateCommand<VoiceStreamState, &voice_stream, &VoiceStreamState::ScriptPauseVoicePlayback>},
+    {0x80017e60, StateCommand<VoiceStreamState, &voice_stream, &VoiceStreamState::ScriptResumeVoicePlayback>},
+    {0x8001801c, RunScriptRecord<ScriptAssignment, &ScriptAssignment::SetCounter>},
+    {0x80018034, ProgressCommand<LevelColorCommand, &GameProgress::SetScriptTransitionColor>},
+    {0x8001829c, RunScriptRecord<PlayerTransformCommand, &PlayerTransformCommand::ScriptApplyPlayerTransform>},
+    {0x800182bc, ScriptFlow<ScriptBranch, &ScriptSuspensionState::JumpIfNonzero>},
+    {0x80018314, ScriptFlow<ScriptBranch, &ScriptSuspensionState::JumpIfZero>},
+    {0x8001836c, RegisterScriptText<&ScriptSuspensionState::RegisterPlainText>},
+    {0x80018474, SimpleCommand<ScriptSkipOneWordOpcode102>},
+    {0x8001847c, RunScriptRecord<PlacementCommand, &PlacementCommand::ProtectFromRemoval>},
+    {0x800184cc, RunScriptRecord<PlacementCommand, &PlacementCommand::AllowRemoval>},
+    {0x80016574, RunScriptRecord<PlacementCommand, &PlacementCommand::Spawn>},
+    {0x800165b8, ObjectStackCommand<&ObjectSlot::ScriptSpawnPattern>},
+    {0x80016820, SimpleCommand<ScriptSkipFiveWordsOpcode107>},
+    {0x80018078, ProgressCommand<LevelColorCommand, &GameProgress::ScriptSetFarColor>},
+    {0x80018108, ProgressCommand<LevelColorCommand, &GameProgress::ScriptSetBackgroundColor>},
+    {0x800181ac, ProgressCommand<LevelColorCommand, &GameProgress::ScriptSetBackgroundFarColor>},
+    {0x80018280, ProgressCommand<LevelScaleCommand, &GameProgress::ScriptSetLevelScale>},
+    {0x80018508, RunScriptRecord<TerrainVisibilityCommand, &TerrainVisibilityCommand::Hide>},
+    {0x80018558, RunScriptRecord<TerrainVisibilityCommand, &TerrainVisibilityCommand::Show>},
+    {0x800185a0, RunScriptRecord<PlacementLightCommand, &PlacementLightCommand::SetLightIndex>},
+    {0x800185e4, RunScriptRecord<ObjectLayerCommand, &ObjectLayerCommand::SetLayer>},
+    {0x80018608, RunScriptRecord<TrailAnimationCommand, &TrailAnimationCommand::SelectAnimation>},
+    {0x8001823c, ProgressCommand<LevelColorCommand, &GameProgress::SetScriptLevelTint>},
+    {0x8001863c, RunScriptRecord<ObjectVisibilityCommand, &ObjectVisibilityCommand::SetVisibility>},
+    {0x80018688, ProgressCommand<ScriptToggleCommand, &GameProgress::ScriptForceLevelTint>},
+    {0x80016e20, ScriptOperation<ScriptLogic, &ScriptSuspensionState::AddVariables>},
+    {0x80016e20, ScriptOperation<ScriptLogic, &ScriptSuspensionState::AddVariables>},
+    {0x80016c4c, ScriptFlow<ScriptBranch, &ScriptSuspensionState::BranchIfEqual>},
+    {0x80016cd0, ScriptFlow<ScriptBranch, &ScriptSuspensionState::BranchIfByteEqual>},
+    {0x80016d44, ObjectStackCommand<&ObjectSlot::ScriptSendPlayerThreshold>},
+    {0x80016d80, ObjectStackCommand<&ObjectSlot::ScriptSendPlayerSpeedCap>},
+    {0x800158e4, NamedCommand<&ScriptSuspensionState::DispatchNamedScriptCommand>},
+    {0x80015cfc, SimpleCommand<ScriptSkipTwoWordsOpcode127>},
+    {0x80015d04, ProgressCommand<OrderingDepthCommand, &GameProgress::ScriptSetOrderingDepth>},
+    {0x80015d40, ProgressCommand<BucketShiftCommand, &GameProgress::ScriptSetDepthBucketShift>},
+    {0x800186dc, RunScriptRecord<MorphCommand, &MorphCommand::ToResource>},
+    {0x8001877c, ObjectCommand<&ObjectSlot::ScriptSetInstanceOverlay>},
+    {0x800187b0, StateCommand<PlayerLifecycle, &player_lifecycle, &PlayerLifecycle::ScriptContinueTvApproach>},
+    {0x800187dc, RunScriptRecord<MorphCommand, &MorphCommand::ToPlacement>},
+    {0x8001887c, ObjectCommand<&ObjectSlot::ScriptSetAnimationKey>},
+    {0x800188e4, StackCommand<PlayerLifecycle, &player_lifecycle, &PlayerLifecycle::ScriptRequestMountExit>},
+    {0x8001893c, StateCommand<GameProgress, &game_progress, &GameProgress::ScriptRequestSwimExit>},
+    {0x800189d4, RunScriptRecord<StartVibrationCommand, &StartVibrationCommand::Start>},
+    {0x80018a40, RunScriptRecord<StopVibrationCommand, &StopVibrationCommand::Stop>},
+    {0x80018a84, RunScriptRecord<VibrationStrengthCommand, &VibrationStrengthCommand::SetStrength>},
+    {0x80016310, RunScriptRecord<PlacementCommand, &PlacementCommand::ClearRemovalFlag>},
+    {0x800183e8, RegisterScriptText<&ScriptSuspensionState::RegisterWideText>},
+    {0x80018980, StackCommand<GameProgress, &game_progress, &GameProgress::ScriptAwardLevelPickup>},
+    {0x80018ad4, StateCommand<PlayerLifecycle, &player_lifecycle, &PlayerLifecycle::ScriptRemoveSpitPower>},
+    {0x80018b1c, RunScriptRecord<PlacementFadeCommand, &PlacementFadeCommand::FadeIn>},
+    {0x80018b90, RunScriptRecord<PlacementFadeCommand, &PlacementFadeCommand::FadeOut>},
+    {0x80018c00, RunScriptRecord<SpawnChunksCommand, &SpawnChunksCommand::SpawnChunks>},
+    {0x80018cc4, StackCommand<GameProgress, &game_progress, &GameProgress::ScriptAwardExtraLife>},
+    {0x80017fa4, ProgressCommand<TargetPositionCommand, &GameProgress::ScriptSetTargetPosition>},
+    {0x80018c7c, RunScriptRecord<RandomVoiceCommand, &RandomVoiceCommand::SetDefault>},
+    {0x80018ca4, StateCommand<VoiceStreamState, &voice_stream, &VoiceStreamState::ScriptClearDefaultVoice>},
+};
+
+typedef char CommandTableSize[sizeof(script_actions) / sizeof(script_actions[0]) == ScriptSuspensionState::command_count ? 1 : -1];
+
+const uint8 ScriptSuspensionState::command_keys[7][12] = {"cinemati", "cammode_", "camrice_", "camera__", "intro___", "object__", "gamestat"};
+
+const uint8 ScriptSuspensionState::chunk_res_key[12] = "chunky__";
+
+// invalid selectors expose adjacent words in the original failure diagnostic
+uint32 ScriptSuspensionState::InvalidValueTarget(uint32 selector)
+{
+    uint32 key = selector - 1;
+    if (key < 24)
+    {
+        const uint8 *name = key < 21 ? command_keys[key / 3] : chunk_res_key;
+        uint32 target;
+        memcpy(&target, name + 4 * (key % 3), sizeof(target));
+        return target;
+    }
+    uint32 opcode = key - 24;
+    if (opcode < command_count)
+        return script_actions[opcode].original;
+    return DispatchFailure("script value selector", selector);
+}
+
+struct ScriptInstruction
+{
+    uint32 opcode;
+};
+
+// script records borrow the relocated file for the duration of a command
+const LoadedArchiveFile &ScriptFile(uint32 address)
+{
+    const LoadedArchiveFile &player = player_lifecycle.asset.file;
+    if (player.data && address - player.address < player.bytes)
+        return player;
+    return level_res.file;
+}
+
+static void CopySpawnPose(const ObjectPose &src, ObjectPose &dst)
+{
+    for (uint32 i = 0; i < 3; ++i)
+    {
+        dst.pos.component[i] = src.pos.component[i];
+    }
+    for (uint32 i = 0; i < 4; ++i)
+    {
+        dst.angles.component[i] = src.angles.component[i];
+    }
+}
+
+struct SpawnPatternCommand
+{
+    uint32 opcode;
+    uint32 resource;
+    sint16 count;
+    sint16 radius;
+};
+
+uint32 ObjectSlot::ScriptSpawnPattern(uint32 command, uint32 guest_stack)
+{
+    FUNCTION_MARKER(0x800165b8, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x50;
+    const ObjectRenderState &source = this->state.render;
+    ObjectSlot *parent = (sint32)source.serial < 0 ? 0 : this;
+    const SpawnPatternCommand &args = ScriptCommand<SpawnPatternCommand>(command);
+    sint32 count = args.count;
+    uint32 step = count == 0 ? uint32(0xffffffff) : (uint32)(0x1000 / count);
+    sint32 signed_radius = args.radius;
+    // detached timer snapshots retain the source orientation
+    uint32 angle = (uint32)source.pose.angles.euler.z;
+    uint32 radius = signed_radius < 0 ? 0 - (uint32)signed_radius : (uint32)signed_radius;
+    bool scatter = signed_radius < 0;
+    if (count <= 0)
+        return 3;
+    uint32 index = 0;
+    do
+    {
+        uint32 resource = args.resource;
+        ProjectileVector velocity;
+        if (scatter)
+        {
+            uint32 sample = game_random.Next();
+            uint32 direction = (uint32)((sint32)sample % 0x1000);
+            uint32 value = FixedCosine(direction);
+            velocity.vx = (sint16)(value >> 6);
+            value = FixedSine(direction);
+            velocity.vy = (sint16)(value >> 6);
+            sample = game_random.Next();
+            velocity.vz = (sint16)((sample & 0x3f) << 1);
+        }
+        ObjectSlot *object = ObjectPool::SpawnResourceObject(parent, resource, frame);
+        if (object != 0)
+        {
+            ObjectRenderState &child = object->state.render;
+            if (parent == 0)
+                CopySpawnPose(source.pose, child.pose);
+            if (scatter)
+            {
+                ObjectEventHandler handler = child.event_handler;
+                if (!handler.Empty())
+                {
+                    handler.Invoke(object, &game_progress, 0x7d9, velocity, frame);
+                }
+            }
+            else
+            {
+                uint32 cosine = FixedCosine(angle);
+                uint32 product = radius * cosine;
+                uint32 coord = (uint16)child.pose.pos.xyz.x;
+                child.pose.pos.xyz.x = (sint16)(coord + (uint32)((sint32)product >> 12));
+                uint32 sine = FixedSine(angle);
+                product = radius * sine;
+                coord = (uint16)child.pose.pos.xyz.y;
+                child.pose.pos.xyz.y = (sint16)(coord + (uint32)((sint32)product >> 12));
+            }
+        }
+        ++index;
+        sint32 signed_idx = (sint32)(index << 16) >> 16;
+        count = args.count;
+        angle += step;
+        if (signed_idx >= count)
+            break;
+    } while (true);
+    return 3;
+}
+
+uint32 PlacementCommand::Suspend(ObjectSlot *, uint32 guest_stack) const
+{
+    FUNCTION_MARKER(0x80015f70, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x18;
+    uint32 entry = placement_reference;
+    if (entry == 0)
+    {
+        ObjectSlot *player = &player_lifecycle.default_slot;
+        uint32 mode = player->state.behavior.player.mode;
+        if (mode != 7)
+        {
+            if (mode == 6)
+            {
+                game_progress.camera_modes.ExitLookMode(frame);
+            }
+            player = &player_lifecycle.default_slot;
+            mode = player->state.behavior.player.mode;
+            script_suspension.saved_player_mode = mode;
+        }
+        player = &player_lifecycle.default_slot;
+        player->state.behavior.player.mode = 7;
+    }
+    else
+    {
+        LevelPlacement &placement = level_res.Placement(entry);
+        uint32 flags = placement.flags;
+        placement.flags = flags | 0x100;
+        ObjectSlot *linked = placement.object;
+        if (linked != 0)
+        {
+            if ((flags & 0x100) == 0)
+            {
+                ObjectEventHandler target = linked->state.render.event_handler;
+                if (!target.Empty())
+                {
+                    target.Invoke(linked, &game_progress, 0x14, 0, frame);
+                }
+            }
+            if ((linked->state.render.event_flags & 0x10000) != 0)
+            {
+                uint32 handle = linked->state.render.sounds.delayed_handle;
+                audio_state.StopEffect(handle);
+                flags = linked->state.render.event_flags;
+                linked->state.render.event_flags = flags & 0xfffcffff;
+            }
+        }
+    }
+    return 2;
+}
+
+uint32 PlacementCommand::Resume(ObjectSlot *, uint32 guest_stack) const
+{
+    FUNCTION_MARKER(0x8001609C, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x18;
+    uint32 placement = placement_reference;
+    if (placement == 0)
+    {
+        ObjectSlot *player = &player_lifecycle.default_slot;
+        uint32 value = script_suspension.saved_player_mode;
+        player->state.behavior.player.mode = value;
+        return 2;
+    }
+    LevelPlacement &entry = level_res.Placement(placement);
+    uint32 flags = entry.flags;
+    entry.flags = flags & 0xfffffeff;
+    ObjectSlot *object = entry.object;
+    if (object != 0)
+    {
+        if ((flags & 0x100) != 0)
+        {
+            ObjectEventHandler target = object->state.render.event_handler;
+            if (!target.Empty())
+            {
+                target.Invoke(object, &game_progress, 21, 0, frame);
+            }
+        }
+        flags = object->state.render.flags;
+        flags &= 0xff7fffff;
+        object->state.render.flags = flags;
+        if ((flags & 0x100000) == 0)
+        {
+            flags = object->state.render.event_flags;
+            if ((flags & 0x10000) == 0)
+                object->state.render.event_flags = flags | 0x1000;
+        }
+    }
+    return 2;
+}
+
+uint32 PlacementCommand::SpawnRelative(ObjectSlot *src_object, uint32 guest_stack) const
+{
+    FUNCTION_MARKER(0x80016330, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x50;
+    uint32 placement = placement_reference;
+    if (placement == 0)
+        return 2;
+    LevelPlacement &entry = level_res.Placement(placement);
+    if ((entry.flags & 0x18) != 0)
+        return 2;
+    entry.flags &= 0xffffff7f;
+    ObjectSlot *object = entry.Spawn(frame);
+    if (object == 0 || src_object == 0)
+        return 2;
+    const ObjectRenderState &source = src_object->state.render;
+    ObjectRenderState &child = object->state.render;
+    CopySpawnPose(source.pose, child.pose);
+    sint16 displacement[3];
+    const LevelPlacement *reference = source.placement;
+    if (reference)
+    {
+        for (uint32 axis = 0; axis < 3; ++axis)
+        {
+            displacement[axis] = (sint16)((uint32)entry.position[axis] - (uint32)reference->position[axis]);
+        }
+    }
+    else
+        entry.CopyPosition(displacement);
+    MATRIX orientation;
+    const sint16 *src_angles = child.pose.angles.component;
+    BuildRotationMatrix(src_angles[0], src_angles[1], src_angles[2], orientation);
+    sint32 x = displacement[0];
+    sint32 coefficient = orientation.m[0][0];
+    sint32 products[9];
+    products[0] = x * coefficient;
+    sint32 y = displacement[1];
+    coefficient = orientation.m[0][1];
+    products[1] = y * coefficient;
+    sint32 z = displacement[2];
+    coefficient = orientation.m[0][2];
+    products[2] = z * coefficient;
+    for (uint32 row = 1; row < 3; ++row)
+    {
+        coefficient = orientation.m[row][0];
+        products[row * 3] = x * coefficient;
+        coefficient = orientation.m[row][1];
+        products[row * 3 + 1] = y * coefficient;
+        coefficient = orientation.m[row][2];
+        products[row * 3 + 2] = z * coefficient;
+    }
+    uint32 delta[3];
+    for (uint32 row = 0; row < 3; ++row)
+    {
+        delta[row] = (uint32)(products[row * 3] >> 12) + (uint32)(products[row * 3 + 1] >> 12) + (uint32)(products[row * 3 + 2] >> 12);
+    }
+    uint32 value = (uint16)child.pose.pos.xyz.x;
+    child.pose.pos.xyz.x = (sint16)(value + delta[0]);
+    value = (uint16)child.pose.pos.xyz.y;
+    uint32 half = (uint16)delta[1];
+    child.pose.pos.xyz.y = (sint16)(value + half);
+    value = (uint16)child.pose.pos.xyz.z;
+    half = (uint16)delta[2];
+    child.pose.pos.xyz.z = (sint16)(value + half);
+    return 2;
+}
+
+uint32 PlacementCommand::Spawn(ObjectSlot *, uint32 guest_stack) const
+{
+    FUNCTION_MARKER(0x80016574, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x18;
+    uint32 placement = placement_reference;
+    if (placement)
+    {
+        LevelPlacement &entry = level_res.Placement(placement);
+        if ((entry.flags & 0x18) == 0)
+            entry.Spawn(frame);
+    }
+    return 2;
+}
+
+struct ScriptCounterReset
+{
+    uint32 count_address;
+    uint32 initial_count;
+};
+
+typedef char ScriptCounterResetSize[sizeof(ScriptCounterReset) == 8 ? 1 : -1];
+
+uint32 LevelHeader::ResetScriptCounters(uint32 prev_result) const
+{
+    FUNCTION_MARKER(0x80018e00, "SLUS_008.06");
+    if (counter_resets == 0)
+        return prev_result;
+    const LoadedArchiveFile &file = level_res.file;
+    uint32 offset = counter_resets - file.address;
+    if (!file.data || (offset & 3) || offset > file.bytes)
+        abort();
+    const ScriptCounterReset *rows = (const ScriptCounterReset *)(file.data + offset);
+    uint32 capacity = (file.bytes - offset) / sizeof(ScriptCounterReset);
+    for (uint32 i = 0; i < capacity; ++i)
+    {
+        const ScriptCounterReset &row = rows[i];
+        if (row.count_address == 0)
+            return 0;
+        uint32 command = row.count_address - (uint32)offsetof(ScriptCounterCommand, count);
+        ScriptCounterCommand::At(command).count = row.initial_count;
+    }
+    abort();
+}
+
+uint32 ScriptCounterCommand::Decrement()
+{
+    FUNCTION_MARKER(0x80015F4C, "SLUS_008.06");
+    if ((sint32)count <= 0)
+        return 0;
+    --count;
+    return 2;
+}
+
+uint32 ScriptAssignment::SetCounter(ObjectSlot *, uint32) const
+{
+    FUNCTION_MARKER(0x8001801c, "SLUS_008.06");
+    // two beane commands omit the counter reference
+    if (this->target != 0)
+        ScriptCounterCommand::At(this->target).count = this->val;
+    return 3;
+}
+
+uint32 ScriptSuspensionState::BranchToSequence(ObjectSlot *object, uint32 sequence, bool taken, uint32 frame)
+{
+    if (taken)
+    {
+        if (sequence == 0)
+            return 3;
+        this->RunObjectScript(object, sequence, frame);
+        return 0;
+    }
+    return sequence != 0 ? 3 : 0;
+}
+
+uint32 ScriptControlsCommand::PollControls() const
+{
+    FUNCTION_MARKER(0x80016f50, "SLUS_008.06");
+    uint32 result = 0;
+    uint32 requested = buttons;
+    uint32 flags = game_progress.game_flags;
+    if ((flags & 0x10) == 0)
+    {
+        game_progress.ClearScriptedControls();
+        return 0;
+    }
+    for (uint32 bit = 0; bit < 12; ++bit)
+    {
+        if ((requested & (1 << bit)) != 0)
+        {
+            uint32 output_bit = bit == 10 ? 11 : bit == 11 ? 10 : bit;
+            uint32 current = game_progress.scripted_controls[0].held;
+            game_progress.scripted_controls[0].held = current | (1 << output_bit);
+        }
+    }
+    if ((requested & 0x1000) != 0)
+    {
+        ObjectSlot *player = &player_lifecycle.default_slot;
+        uint16 direction[3];
+        for (uint32 coord = 0; coord < 3; ++coord)
+        {
+            uint32 target = game_progress.target_pos[coord];
+            uint32 position = (uint16)player->state.render.pose.pos.component[coord];
+            direction[coord] = (uint16)(target - position);
+        }
+        sint32 distance = (sint32)EstimateVectorLength(direction);
+        if (distance >= 31)
+        {
+            if (distance >= 128)
+                distance = 127;
+            player = &player_lifecycle.default_slot;
+            uint32 target_y = (uint32)(sint32)(sint16)game_progress.target_pos[1];
+            uint32 player_y = (uint32)player->state.render.pose.pos.xyz.y;
+            uint32 target_x = (uint32)(sint32)(sint16)game_progress.target_pos[0];
+            uint32 player_x = (uint32)player->state.render.pose.pos.xyz.x;
+            uint32 bearing = Atan2(target_y - player_y, target_x - player_x);
+            uint32 camera_angle = game_progress.InputCameraHeading();
+            uint32 angle = (uint32)(sint16)(bearing - camera_angle);
+            uint32 cosine = FixedCosine(angle);
+            uint32 product = cosine * (uint32)distance;
+            game_progress.scripted_controls[0].axis_x = (uint32)((sint32)product >> 12);
+            uint32 sine = FixedSine(angle);
+            product = sine * (uint32)distance;
+            game_progress.scripted_controls[0].axis_y = 0 - (uint32)((sint32)product >> 12);
+            result = 1;
+        }
+    }
+    uint32 camera_buttons = game_progress.ScriptCameraButtons();
+    uint32 current = game_progress.scripted_controls[0].held;
+    game_progress.scripted_controls[0].held = current | camera_buttons;
+    return result;
+}
+
+static const uint8 *ScriptText(uint32 address)
+{
+    const LoadedArchiveFile &file = ScriptFile(address);
+    uint32 offset = address - file.address;
+    if (!file.data || offset >= file.bytes || !memchr(file.data + offset, 0, file.bytes - offset))
+        abort();
+    return file.data + offset;
+}
+
+void ScriptSuspensionState::StartCaption(ScriptTextSlot &slot, const ScriptTextCommand &args, uint16 mode)
+{
+    slot.mode = mode;
+    slot.variable_idx = args.variable;
+    Variable((uint32)args.variable) = (uint32)args.duration;
+    slot.x = args.x;
+    slot.y = args.y;
+    slot.text = args.text;
+}
+
+uint32 ScriptSuspensionState::ResetForLevel()
+{
+    FUNCTION_MARKER(0x800150a8, "SLUS_008.06");
+    this->ResetTimedSlots();
+    this->ResetThresholdSlots();
+    this->ResetTextSlots();
+    this->ClearVariables();
+    ObjectSlot *player = &player_lifecycle.default_slot;
+    const ObjectPose &pose = player->state.render.pose;
+    for (uint32 axis = 0; axis < 3; ++axis)
+    {
+        script_pos.previous[axis] = (uint16)pose.pos.component[axis];
+    }
+    script_pos.previous[3] = (uint16)pose.frame;
+    return player->links.token.identity;
+}
+
+void ScriptTextSlot::Queue(bool prev_output, TextFormatOperands &operands) const
+{
+    uint32 screen_x = (uint32)x << 9;
+    screen_x = (uint32)((sint32)screen_x / 100);
+    game_text_state.normal_x = screen_x;
+    uint32 screen_y = (uint32)y * 240;
+    screen_y = (uint32)((sint32)screen_y / 100);
+    game_text_state.normal_y = screen_y;
+    uint32 product = (screen_x - 256) * scale;
+    uint32 scaled = (uint32)((sint32)product / 320) + 256;
+    game_text_state.large_x = scaled;
+    product = (screen_y - 120) * scale;
+    scaled = (uint32)((sint32)product / 320) + 120;
+    game_text_state.large_y = scaled;
+    if ((sint16)mode != 0)
+    {
+        uint32 depth = (uint32)(sint16)(uint16)scale;
+        game_text_state.QueueLargeDepth(depth);
+        game_text_state.QueueFormattedText((const uint8 *)"%s\n", LargeText, TextArguments(0, 0, 0, ScriptText(text)), &operands);
+    }
+    else
+    {
+        TextArguments args;
+        if (prev_output)
+            args = TextArguments(operands.fmt_arg0, operands.fmt_arg1, operands.fmt_arg2);
+        game_text_state.QueueNormalText(ScriptText(text), args, &operands);
+    }
+}
+
+uint32 MinimumHeightCommand::SetMinimumHeight(ObjectSlot *, uint32) const
+{
+    FUNCTION_MARKER(0x800155DC, "SLUS_008.06");
+    uint32 value = this->height;
+    game_progress.level_bindings.Level().minimum_height = (sint32)value;
+    return 2;
+}
+
+uint32 TransitionPlacementCommand::SetTransitionPlacement(ObjectSlot *, uint32) const
+{
+    FUNCTION_MARKER(0x80017EE0, "SLUS_008.06");
+    uint32 placement_ref = this->placement;
+    if (placement_ref != 0 && level_res.Placement(placement_ref).object == 0)
+        return 3;
+    uint32 value = this->duration;
+    game_progress.transition_remaining = value;
+    value = this->duration;
+    if ((sint32)value < 0)
+        value = 0u - value;
+    game_progress.transition_duration = value;
+    return 3;
+}
+
+uint32 ScriptSkipOneWordOpcode59(void)
+{
+    FUNCTION_MARKER(0x80016ecc, "SLUS_008.06");
+    return 1;
+}
+
+uint32 GameProgress::ScriptSetCinematicFlags()
+{
+    FUNCTION_MARKER(0x80016f00, "SLUS_008.06");
+    uint32 flags = this->game_flags;
+    this->game_flags = flags | 0x90;
+    return 1;
+}
+
+uint32 GameProgress::ScriptClearCinematicFlags()
+{
+    FUNCTION_MARKER(0x80016F24, "SLUS_008.06");
+    uint32 flags = this->game_flags;
+    this->game_flags = flags & 0xffffff6f;
+    return 1;
+}
+
+uint32 GameProgress::ScriptSetLevelWord(const ScriptAssignment &args)
+{
+    FUNCTION_MARKER(0x80017FF8, "SLUS_008.06");
+    uint32 index = args.target & 0x3fffffff;
+    if (index < 6)
+        script_level_vals[index] = args.val;
+    else if (index < 9)
+        level_category_counts[index - 6] = args.val;
+    else
+        abort();
+    return 3;
+}
+
+uint32 ScriptSkipTwoWordsOpcode73(void)
+{
+    FUNCTION_MARKER(0x80017598, "SLUS_008.06");
+    return 2;
+}
+
+uint32 ScriptSkipTwoWordsOpcode74(void)
+{
+    FUNCTION_MARKER(0x800175a0, "SLUS_008.06");
+    return 2;
+}
+
+uint32 ScriptSkipTwoWordsOpcode75(void)
+{
+    FUNCTION_MARKER(0x800175a8, "SLUS_008.06");
+    return 2;
+}
+
+uint32 ScriptSkipTwoWordsOpcode81(void)
+{
+    FUNCTION_MARKER(0x80017dc0, "SLUS_008.06");
+    return 2;
+}
+
+uint32 ScriptSkipTwoWordsOpcode82(void)
+{
+    FUNCTION_MARKER(0x80017dc8, "SLUS_008.06");
+    return 2;
+}
+
+uint32 ScriptSuspensionState::ResetScriptAuxiliaryVariables()
+{
+    FUNCTION_MARKER(0x800151ac, "SLUS_008.06");
+    this->ClearAuxiliaryVariables();
+    return 0;
+}
+
+uint32 ScriptSuspensionState::ScheduleCallback(ObjectSlot *object, uint32 frames, ScriptTimedSlot::PollHandler poll, uint32 controls_reference, uint32 completion_script)
+{
+    FUNCTION_MARKER(0x80015304, "SLUS_008.06");
+    ObjectRenderState &actor = ObjectSlot::Checked(object).state.render;
+    for (uint32 index = 0; index < timer_count; ++index)
+    {
+        ScriptTimedSlot &rec = timed_slots[index];
+        uint32 active = rec.remaining;
+        if (active == 0)
+        {
+            rec.remaining = frames;
+            rec.owner = object;
+            rec.poll = poll;
+            rec.controls_reference = controls_reference;
+            rec.completion_script = completion_script;
+            for (uint32 axis = 0; axis < 3; ++axis)
+            {
+                rec.position[axis] = (uint16)actor.pose.pos.component[axis];
+            }
+            for (uint32 i = 0; i < 4; ++i)
+            {
+                rec.rotation[i] = (uint16)actor.pose.angles.component[i];
+            }
+            uint32 identity = actor.serial;
+            sint32 select = (sint16)select_next_slot;
+            rec.object_serial = identity;
+            if (select != 0)
+            {
+                sel_slot = (uint16)index;
+                select_next_slot = 0;
+            }
+            return 0;
+        }
+    }
+    return 0;
+}
+
+uint32 ScriptSuspensionState::DelayFrames(ObjectSlot *object, const ScriptDelay &args, uint32 reference)
+{
+    FUNCTION_MARKER(0x800153C8, "SLUS_008.06");
+    ScheduleCallback(object, args.frames, 0, 0, reference + (uint32)sizeof(ScriptDelay));
+    return 0;
+}
+
+uint32 ScriptSuspensionState::DelayUntilFrame(ObjectSlot *object, const ScriptDelay &args, uint32 reference)
+{
+    FUNCTION_MARKER(0x800153fc, "SLUS_008.06");
+    uint32 destination = args.frames;
+    uint32 base = game_progress.pacing.render_frames;
+    ScheduleCallback(object, destination - base, 0, 0, reference + (uint32)sizeof(ScriptDelay));
+    return 1;
+}
+
+uint32 ScriptSuspensionState::SetVariable(const ScriptAssignment &args)
+{
+    FUNCTION_MARKER(0x80016A44, "SLUS_008.06");
+    uint32 index = args.target;
+    uint32 value = args.val;
+    Variable(index) = value;
+    return 3;
+}
+
+uint32 ScriptSuspensionState::AndVariables(const ScriptLogic &args)
+{
+    FUNCTION_MARKER(0x80016aa0, "SLUS_008.06");
+    uint8 destination = args.dst;
+    uint8 left_idx = args.left;
+    uint8 right_idx = args.right;
+    uint32 left = Variable(left_idx);
+    uint32 right = Variable(right_idx);
+    Variable(destination) = left & right;
+    return 2;
+}
+
+uint32 ScriptSuspensionState::OrVariables(const ScriptLogic &args)
+{
+    FUNCTION_MARKER(0x80016ae4, "SLUS_008.06");
+    uint8 destination = args.dst;
+    uint8 left_idx = args.left;
+    uint8 right_idx = args.right;
+    uint32 left = Variable(left_idx);
+    uint32 right = Variable(right_idx);
+    Variable(destination) = left | right;
+    return 2;
+}
+
+uint32 ScriptSuspensionState::XorVariables(const ScriptLogic &args)
+{
+    FUNCTION_MARKER(0x80016b28, "SLUS_008.06");
+    uint8 destination = args.dst;
+    uint8 left_idx = args.left;
+    uint8 right_idx = args.right;
+    uint32 left = Variable(left_idx);
+    uint32 right = Variable(right_idx);
+    Variable(destination) = left ^ right;
+    return 2;
+}
+
+uint32 ScriptSuspensionState::BranchIfNonzero(ObjectSlot *object, const ScriptBranch &args, uint32 guest_stack)
+{
+    FUNCTION_MARKER(0x80016B6C, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x18;
+    uint8 index = args.variable;
+    uint32 value = Variable(index);
+    uint32 sequence = args.sequence;
+    return BranchToSequence(object, sequence, value != 0, frame);
+}
+
+uint32 ScriptSuspensionState::BranchIfZero(ObjectSlot *object, const ScriptBranch &args, uint32 guest_stack)
+{
+    FUNCTION_MARKER(0x80016bdc, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x18;
+    uint8 index = args.variable;
+    uint32 value = Variable(index);
+    uint32 sequence = args.sequence;
+    return BranchToSequence(object, sequence, value == 0, frame);
+}
+
+uint32 ScriptSuspensionState::BranchIfEqual(ObjectSlot *object, const ScriptBranch &args, uint32 guest_stack)
+{
+    FUNCTION_MARKER(0x80016c4c, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x18;
+    uint8 left_idx = args.variable;
+    uint8 right_idx = args.operand;
+    uint32 left = Variable(left_idx);
+    uint32 right = Variable(right_idx);
+    uint32 sequence = args.sequence;
+    return BranchToSequence(object, sequence, left == right, frame);
+}
+
+uint32 ScriptSuspensionState::BranchIfByteEqual(ObjectSlot *object, const ScriptBranch &args, uint32 guest_stack)
+{
+    FUNCTION_MARKER(0x80016CD0, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x18;
+    uint8 index = args.variable;
+    uint32 expected = args.operand;
+    uint32 value = Variable(index);
+    uint32 sequence = args.sequence;
+    return BranchToSequence(object, sequence, value == expected, frame);
+}
+
+uint32 ScriptSuspensionState::CallSequence(ObjectSlot *object, const ScriptCall &args, uint32 guest_stack)
+{
+    FUNCTION_MARKER(0x80016DBC, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x18;
+    uint32 sequence = args.sequence;
+    this->RunObjectScript(object, sequence + 4, frame);
+    return 2;
+}
+
+uint32 ScriptSuspensionState::AddVariables(const ScriptLogic &args)
+{
+    FUNCTION_MARKER(0x80016e20, "SLUS_008.06");
+    uint8 destination = args.dst;
+    uint8 left_idx = args.left;
+    uint8 right_idx = args.right;
+    uint32 left = Variable(left_idx);
+    uint32 right = Variable(right_idx);
+    Variable(destination) = left + right;
+    return 2;
+}
+
+uint32 ScriptSuspensionState::SubtractVariables(const ScriptLogic &args)
+{
+    FUNCTION_MARKER(0x80016e64, "SLUS_008.06");
+    uint8 destination = args.dst;
+    uint8 left_idx = args.left;
+    uint8 right_idx = args.right;
+    uint32 left = Variable(left_idx);
+    uint32 right = Variable(right_idx);
+    Variable(destination) = left - right;
+    return 2;
+}
+
+uint32 ScriptSuspensionState::JumpDirect(ObjectSlot *object, const ScriptCall &args, uint32 guest_stack)
+{
+    FUNCTION_MARKER(0x80016ea8, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x18;
+    uint32 sequence = args.sequence;
+    this->RunObjectScript(object, sequence, frame);
+    return 0;
+}
+
+uint32 ScriptSuspensionState::CallDirect(ObjectSlot *object, const ScriptCall &args, uint32 guest_stack)
+{
+    FUNCTION_MARKER(0x80016edc, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x18;
+    uint32 sequence = args.sequence;
+    this->RunObjectScript(object, sequence, frame);
+    return 2;
+}
+
+uint32 ScriptSuspensionState::ScheduleControls(ObjectSlot *object, const ScriptControlsCommand &args, uint32 reference)
+{
+    FUNCTION_MARKER(0x8001722c, "SLUS_008.06");
+    ScheduleCallback(object, args.duration, &ScriptControlsCommand::PollControls, reference, 0);
+    return 3;
+}
+
+uint32 ScriptSuspensionState::DispatchValue(const ScriptValueCommand &args)
+{
+    FUNCTION_MARKER(0x800172dc, "SLUS_008.06");
+    uint32 selector_word = args.selector;
+    if ((sint32)selector_word < 0)
+    {
+        uint32 selector = selector_word >> 16;
+        uint32 value = args.val;
+        uint32 key = (uint16)selector_word;
+        selector &= 0x7fff;
+        // the top 64 reference codes select variables in reverse order
+        uint32 variable = 0x7ffffffc - value;
+        if (variable < ScriptSuspensionState::variable_count)
+            value = this->variables[variable];
+        key = (uint32)((sint32)(key << 16) >> 16);
+        if (selector != 0)
+            DispatchFailure("script value", InvalidValueTarget(selector));
+        // the original value callback ignores both operands
+        (void)key;
+        (void)value;
+        IgnoreSelectedScriptValue();
+    }
+    else
+    {
+        uint32 value = args.val;
+        (void)value;
+        IgnoreDirectScriptValue();
+    }
+    return 3;
+}
+
+uint32 ScriptSuspensionState::RegisterThreshold(const ThresholdCommand &args)
+{
+    FUNCTION_MARKER(0x80017384, "SLUS_008.06");
+    uint32 index = args.slot;
+    uint32 rising_script = args.rising;
+    uint32 falling_script = args.falling;
+    uint32 threshold_height = args.height;
+    if (index < threshold_count)
+    {
+        ScriptThresholdSlot &slot = threshold_slots[index];
+        slot.threshold = (uint16)threshold_height;
+        if (rising_script != 0)
+            slot.rising = rising_script + 4;
+        if (falling_script != 0)
+            slot.falling = falling_script + 4;
+    }
+    return 4;
+}
+
+uint32 ScriptSuspensionState::CancelThreshold(const CancelThresholdCommand &args)
+{
+    FUNCTION_MARKER(0x800173e0, "SLUS_008.06");
+    uint32 index = (uint32)args.slot;
+    if (index < threshold_count)
+        threshold_slots[index].Cancel();
+    return 2;
+}
+
+uint32 ScriptSuspensionState::BranchOnPlacementFlags(ObjectSlot *object, const PlacementBranchCommand &args, uint32 guest_stack)
+{
+    FUNCTION_MARKER(0x80017e80, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x18;
+    uint32 target = args.placement;
+    if (target == 0)
+        return 2;
+    uint32 flags = level_res.Placement(target).flags;
+    if ((flags & 0x18) != 8)
+        return 2;
+    uint32 sequence = args.sequence;
+    if (sequence == 0)
+        return 2;
+    this->RunObjectScript(object, sequence, frame);
+    return 0;
+}
+
+uint32 ScriptSuspensionState::JumpIfNonzero(ObjectSlot *object, const ScriptBranch &args, uint32 guest_stack)
+{
+    FUNCTION_MARKER(0x800182bc, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x18;
+    uint8 index = args.variable;
+    uint32 value = Variable(index);
+    if (value == 0)
+        return 3;
+    uint32 sequence = args.sequence;
+    if (sequence == 0)
+        return 3;
+    this->RunObjectScript(object, sequence, frame);
+    return 0;
+}
+
+uint32 ScriptSuspensionState::JumpIfZero(ObjectSlot *object, const ScriptBranch &args, uint32 guest_stack)
+{
+    FUNCTION_MARKER(0x80018314, "SLUS_008.06");
+    uint32 frame = guest_stack - 0x18;
+    uint8 index = args.variable;
+    uint32 value = Variable(index);
+    if (value != 0)
+        return 3;
+    uint32 sequence = args.sequence;
+    if (sequence == 0)
+        return 3;
+    this->RunObjectScript(object, sequence, frame);
+    return 0;
+}
+
+uint32 ScriptSuspensionState::RegisterPlainText(uint32 command)
+{
+    FUNCTION_MARKER(0x8001836c, "SLUS_008.06");
+    for (uint32 slot_index = 0; slot_index < text_count; ++slot_index)
+    {
+        ScriptTextSlot &slot = text_slots[slot_index];
+        if (slot.text != 0)
+            continue;
+        const ScriptTextCommand &args = ScriptCommand<ScriptTextCommand>(command);
+        StartCaption(slot, args, 0);
+        return 4;
+    }
+    return 4;
+}
+
+uint32 ScriptSuspensionState::RegisterWideText(uint32 command)
+{
+    FUNCTION_MARKER(0x800183e8, "SLUS_008.06");
+    for (uint32 slot_index = 0; slot_index < text_count; ++slot_index)
+    {
+        ScriptTextSlot &slot = text_slots[slot_index];
+        if (slot.text != 0)
+            continue;
+        const WideTextCommand &wide = ScriptCommand<WideTextCommand>(command);
+        const ScriptTextCommand &args = wide.base;
+        StartCaption(slot, args, 1);
+        slot.scale = wide.scale;
+        return 5;
+    }
+    return 5;
+}
+
+uint32 ScriptSuspensionState::ExecuteCommands(ObjectSlot *object, uint32 sequence, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x80018d1c, "SLUS_008.06");
     uint32 frame = guest_stack - 0x28;
@@ -93,927 +1217,124 @@ uint32 G3ScriptSuspensionState::ExecuteCommands(uint32 object, uint32 sequence, 
     do
     {
         uint32 flags = game_progress.game_flags;
-        if ((flags & 0x40) == 0 || (r_u32(sequence) & 0x80000000) == 0)
+        uint32 opcode = ScriptCommand<ScriptInstruction>(sequence).opcode;
+        if ((flags & 0x40) == 0 || (opcode & 0x80000000) == 0)
         {
-            uint32 opcode = r_u32(sequence);
-            uint32 target_address = 0x8009d3b8 + ((opcode & 0x7fffffff) << 2);
-            if (target_address >= 0x8009d3b8 && target_address < 0x8009d614)
-                step = InvokeCommandTarget((target_address - 0x8009d3b8) >> 2, object, sequence, frame);
-            else
-            {
-                uint32 target = ReadVariable((target_address - 0x800a0760) >> 2);
-                step = G3DispatchScriptCommand(target, object, sequence, frame);
-            }
+            uint32 index = opcode & 0x3fffffff;
+            if (index >= command_count)
+                return DispatchFailure("script opcode", opcode);
+            step = script_actions[index].handler(object, sequence, frame);
         }
         sequence += step << 2;
-    }
-    while (step != 0);
+    } while (step != 0);
     return 0;
 }
 
-uint32 G3ScriptSuspensionState::RunObjectScript(uint32 object, uint32 sequence, uint32 guest_stack)
+uint32 ScriptSuspensionState::RunObjectScript(ObjectSlot *object, uint32 sequence, uint32 guest_stack)
 {
     FUNCTION_MARKER(0x80018de0, "SLUS_008.06");
     uint32 frame = guest_stack - 0x18;
     return ExecuteCommands(object, sequence, frame);
 }
 
-uint32 ScriptSetVariable(uint32, uint32 command, uint32)
-{
-    FUNCTION_MARKER(0x80016A44, "SLUS_008.06");
-    uint32 index = r_u32(command + 4);
-    uint32 value = r_u32(command + 8);
-    script_suspension.WriteVariable(index, value);
-    return 3;
-}
-
-uint32 ScriptSetLevelWord(uint32, uint32 command, uint32)
-{
-    FUNCTION_MARKER(0x80017FF8, "SLUS_008.06");
-    uint32 index = r_u32(command + 4);
-    uint32 game = game_progress.game_root_address;
-    uint32 value = r_u32(command + 8);
-    game_progress.WriteScriptLevelWord(game, index, value);
-    return 3;
-}
-
-uint32 ScriptSetTargetValue(uint32, uint32 command, uint32)
-{
-    FUNCTION_MARKER(0x8001801c, "SLUS_008.06");
-    uint32 target = r_u32(command + 4);
-    uint32 value = r_u32(command + 8);
-    uint32 destination = target + 4;
-    if ((destination & 3) == 0)
-        script_suspension.WriteVariable((destination - 0x800a0760) >> 2, value);
-    else
-        w_u32(destination, value);
-    return 3;
-}
-
-uint32 ScriptAndVariables(uint32, uint32 command, uint32)
-{
-    FUNCTION_MARKER(0x80016aa0, "SLUS_008.06");
-    uint32 destination = r_u8(command + 4);
-    uint32 first = r_u8(command + 5);
-    uint32 second = r_u8(command + 6);
-    uint32 left = script_suspension.ReadVariable(first);
-    uint32 right = script_suspension.ReadVariable(second);
-    script_suspension.WriteVariable(destination, left & right);
-    return 2;
-}
-
-uint32 ScriptOrVariables(uint32, uint32 command, uint32)
-{
-    FUNCTION_MARKER(0x80016ae4, "SLUS_008.06");
-    uint32 destination = r_u8(command + 4);
-    uint32 first = r_u8(command + 5);
-    uint32 second = r_u8(command + 6);
-    uint32 left = script_suspension.ReadVariable(first);
-    uint32 right = script_suspension.ReadVariable(second);
-    script_suspension.WriteVariable(destination, left | right);
-    return 2;
-}
-
-uint32 ScriptXorVariables(uint32, uint32 command, uint32)
-{
-    FUNCTION_MARKER(0x80016b28, "SLUS_008.06");
-    uint32 destination = r_u8(command + 4);
-    uint32 first = r_u8(command + 5);
-    uint32 second = r_u8(command + 6);
-    uint32 left = script_suspension.ReadVariable(first);
-    uint32 right = script_suspension.ReadVariable(second);
-    script_suspension.WriteVariable(destination, left ^ right);
-    return 2;
-}
-
-static uint32 BranchToSequence(uint32 object, uint32 sequence, bool taken, uint32 frame)
-{
-    if (taken)
-    {
-        if (sequence == 0)
-            return 3;
-        script_suspension.RunObjectScript(object, sequence, frame);
-        return 0;
-    }
-    return sequence != 0 ? 3 : 0;
-}
-
-uint32 ScriptBranchIfNonzero(uint32 object, uint32 command, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x80016B6C, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x18;
-    uint32 index = r_u8(command + 4);
-    uint32 value = script_suspension.ReadVariable(index);
-    uint32 sequence = r_u32(command + 8);
-    return BranchToSequence(object, sequence, value != 0, frame);
-}
-
-uint32 ScriptBranchIfZero(uint32 object, uint32 command, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x80016bdc, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x18;
-    uint32 index = r_u8(command + 4);
-    uint32 value = script_suspension.ReadVariable(index);
-    uint32 sequence = r_u32(command + 8);
-    return BranchToSequence(object, sequence, value == 0, frame);
-}
-
-uint32 ScriptBranchIfEqual(uint32 object, uint32 command, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x80016c4c, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x18;
-    uint32 first = r_u8(command + 4);
-    uint32 second = r_u8(command + 5);
-    uint32 left = script_suspension.ReadVariable(first);
-    uint32 right = script_suspension.ReadVariable(second);
-    uint32 sequence = r_u32(command + 8);
-    return BranchToSequence(object, sequence, left == right, frame);
-}
-
-uint32 ScriptBranchIfByteEqual(uint32 object, uint32 command, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x80016CD0, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x18;
-    uint32 index = r_u8(command + 4);
-    uint32 expected = r_u8(command + 5);
-    uint32 value = script_suspension.ReadVariable(index);
-    uint32 sequence = r_u32(command + 8);
-    return BranchToSequence(object, sequence, value == expected, frame);
-}
-
-uint32 ScriptCallSequence(uint32 object, uint32 command, uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x80016DBC, "SLUS_008.06");
-    uint32 frame = guest_stack - 0x18;
-    uint32 sequence = r_u32(command + 4);
-    script_suspension.RunObjectScript(object, sequence + 4, frame);
-    return 2;
-}
-
-uint32 G3ScriptSuspensionState::ReadVariable(uint32 index) const
-{
-    uint32 address = 0x800a0760 + (index << 2);
-    if (G3PlayerModelDefaults::Contains(address))
-    {
-        uint32 offset = address - G3PlayerModelDefaults::address;
-        uint32 word;
-        memcpy(&word, (const uint8 *)&player_lifecycle.model_defaults + offset, sizeof(word));
-        return word;
-    }
-    uint32 size;
-    uint8 *item = collectibles.ScriptWord(address, size);
-    if (item != 0)
-    {
-        uint32 word = 0;
-        memcpy(&word, item, size);
-        if (size == 2)
-            word |= (uint32)r_u16(address + 2) << 16;
-        return word;
-    }
-    uint32 *object_field = game_progress.level_bindings.ScriptField(address);
-    if (object_field == 0)
-        object_field = object_pool.ScriptField(address);
-    if (object_field != 0)
-        return *object_field;
-    if (LevelCodeRegistry::IsBuiltinWord(address))
-    {
-        uint32 word;
-        memcpy(&word, (const uint8 *)level_code_registry.builtins + LevelCodeRegistry::BuiltinOffset(address), sizeof(word));
-        return word;
-    }
-    if (G3AudioState::IsDecodedWord(address))
-    {
-        return ReadLe32((const uint8 *)&audio_state.decoded_event + G3AudioState::DecodedOffset(address));
-    }
-    if (G3AudioState::IsMixerWord(address))
-    {
-        return ReadLe32((const uint8 *)&audio_state.mixer_storage + G3AudioState::MixerOffset(address));
-    }
-    if (address == 0x800a3d8c)
-        return game_progress.main_state.movie_workspace_address;
-    if (address - FrameBuffers::display_base < sizeof(game_progress.frame_buffers.display_pages))
-    {
-        return ReadLe32((const uint8 *)&game_progress.frame_buffers.display_pages + (address - FrameBuffers::display_base));
-    }
-    if (address - FrameBuffers::draw_base < sizeof(game_progress.frame_buffers.draw_pages))
-    {
-        return ReadLe32((const uint8 *)&game_progress.frame_buffers.draw_pages + (address - FrameBuffers::draw_base));
-    }
-    if (address >= 0x800a3db4 && address <= 0x800aa6a8)
-    {
-        uint32 *frame_field = game_progress.ScriptFrameField(address - 0x800a3db4);
-        if (frame_field != 0)
-            return *frame_field;
-    }
-    if (address >= 0x8009604c && address < 0x80096140 && (address - 0x8009604c) % 12 == 0)
-        return game_progress.frame_snapshots[(address - 0x8009604c) / 12];
-    if (address >= 0x800aa7b0 && address < 0x800aa7cc) return game_progress.main_state.Word((address - 0x800aa7b0) >> 2);
-    if (level_selection.OwnsTransitionStringAddress(address))
-    {
-        uint32 value;
-        memcpy(&value, level_selection.TransitionSpan(address, sizeof(value)), sizeof(value));
-        return value;
-    }
-    if (address == 0x8009d668) return level_selection.cave_root_address;
-    if (address == 0x8009d66c) return level_selection.cave_name_address;
-    if (address == 0x8009d684) return level_selection.fly_root_address;
-    if (address == 0x8009d688) return level_selection.fly_name_address;
-    if (address == 0x800a0284) return player_lifecycle.contact_workspace_address;
-    if (address == 0x8009ebd8) return game_progress.camera_timed_workspace_address;
-    if (address == 0x8009ea44) return game_progress.camera_options;
-    if (address == 0x80097048) return game_progress.game_root_address;
-    if (address >= 0x800991f4 && address < 0x800994a0) return audio_state.pitch_words[(address - 0x800991f4) >> 2];
-    if (address == 0x8009efa0) return collision_state.plane_test_mode;
-    if (address >= 0x8009ee14 && address < 0x8009ef94) return collision_state.bucket_indices[(address - 0x8009ee14) >> 2];
-    if (address >= 0x8009edf4 && address < 0x8009ee04) return game_progress.camera_effect_defaults[(address - 0x8009edf4) >> 2];
-    if (address >= 0x8009ede0 && address < 0x8009edf4) return game_progress.camera_limits[(address - 0x8009ede0) >> 2];
-    if (address == 0x800a0340) return ReadLe32(controller_vibration.motor_ports);
-    if (address >= 0x800a0344 && address < 0x800a034c) return ReadLe32(controller_vibration.motor_alignment + address - 0x800a0344);
-    if (address >= 0x8009ec50 && address < 0x8009ec94) return game_progress.camera_tuning[(address - 0x8009ec50) >> 2];
-    if (address == 0x80098ff0) return audio_state.buffer_address;
-    if (address >= 0x80097714 && address <= 0x80097754 && ((address - 0x80097714) & 7) == 0) return main_state_targets.Read((address - 0x80097714) >> 3);
-    if (address == 0x8009d82c) return (uint32)game_progress.replay_input.buttons | ((uint32)game_progress.replay_input.remaining << 16);
-    if (address == 0x8009d844) return (uint32)game_progress.controller_previous_raw_buttons[0] | ((uint32)game_progress.controller_previous_raw_buttons[1] << 16);
-    if (address >= 0x8009d6b4 && address < 0x8009d6c4)
-    {
-        const G3SoundEffectState &effect = game_progress.level_sound_effect;
-        switch (address - 0x8009d6b4)
-        {
-        case 0: return effect.handle;
-        case 4: return (uint32)effect.sound | ((uint32)effect.radius << 16);
-        case 8: return (uint32)effect.pitch | ((uint32)effect.volume << 16);
-        default: return (uint32)effect.flags | ((uint32)game_progress.level_sound_effect_tail << 16);
-        }
-    }
-    if (address == 0x8009d628) return game_text_state.render_mode;
-    if (address == 0x8009d62c) return game_text_state.large_depth;
-    if (address == 0x8009d6a4) return game_text_state.font_resource_address;
-    if (address == 0x8009d824) return game_random.Current();
-    if (address == 0x8009d828) return secondary_game_random.Current();
-    if (address == 0x8009d848) return game_progress.next_object_serial;
-    if (address == 0x800a04a8) return game_progress.property_lookup_exhausted;
-    if (address == 0x800a029c) return (uint16)game_progress.default_puff_size.vx | ((uint32)(uint16)game_progress.default_puff_size.vy << 16);
-    if (address == 0x800a02a0) return (uint16)game_progress.default_puff_size.vz | ((uint32)(uint16)game_progress.default_puff_size.pad << 16);
-    if (address >= 0x800a01fc && address < 0x800a0210)
-    {
-        uint32 offset = address - 0x800a01fc;
-        return (uint32)game_progress.results_scene.text[offset] | ((uint32)game_progress.results_scene.text[offset + 1] << 8) |
-            ((uint32)game_progress.results_scene.text[offset + 2] << 16) | ((uint32)game_progress.results_scene.text[offset + 3] << 24);
-    }
-    if (address >= 0x800a01f4 && address < 0x800a01fc) return game_progress.results_scene.effect_origin[(address - 0x800a01f4) >> 2];
-    if (address >= 0x800a019c && address < 0x800a01d0) return game_progress.results_scene.positions[(address - 0x800a019c) >> 2];
-    if (address >= 0x800a2a6c && address < 0x800a2a8c) return game_progress.results_scene.ReadWord(address - 0x800a2a6c);
-    if (address == 0x8009da44) return leaf_effect.scale;
-    if (address == 0x8009da48) return leaf_effect.phase;
-    if (address >= 0x8009da4c && address < 0x8009da88)
-    {
-        uint32 index = (address - 0x8009da4c) >> 1;
-        return (uint32)leaf_effect.curve[index] | ((uint32)leaf_effect.curve[index + 1] << 16);
-    }
-    if (address == 0x8009d354)
-        return value_target;
-    if (address >= 0x8009d3b8 && address < 0x8009d614)
-        return ReadCommandTarget((address - 0x8009d3b8) >> 2);
-    if (address == 0x8009d344 || address == 0x8009d348)
-    {
-        uint32 component = (address - 0x8009d344) >> 1;
-        return (uint32)script_position.previous[component] | ((uint32)script_position.previous[component + 1] << 16);
-    }
-    if (address == 0x8009d34c)
-        return saved_player_mode;
-    if (address == 0x8009d350)
-        return (uint32)select_next_slot | ((uint32)selected_slot << 16);
-    if (address >= 0x800a0760 && address < 0x800a0860)
-        return variables[(address - 0x800a0760) >> 2];
-    if (address == 0x8009efc4)
-        return player_lifecycle.object_address;
-    if (address >= 0x800a0860 && address < 0x800a08e0)
-    {
-        uint32 offset = address - 0x800a0860;
-        const G3ScriptTextSlot &slot = text_slots[offset / 16];
-        switch (offset % 16)
-        {
-        case 0: return (uint32)slot.x | ((uint32)slot.y << 16);
-        case 4: return (uint32)slot.variable_index | ((uint32)slot.mode << 16);
-        case 8: return slot.text;
-        default: return slot.scale;
-        }
-    }
-    if (address >= 0x800a08e0 && address < 0x800a0b60)
-    {
-        uint32 offset = address - 0x800a08e0;
-        return timed_slots[offset / 40].ReadWord((offset % 40) >> 2);
-    }
-    if (address >= 0x800a0b60 && address < 0x800a0c20)
-    {
-        uint32 offset = address - 0x800a0b60;
-        const G3ScriptThresholdSlot &slot = threshold_slots[offset / 12];
-        switch (offset % 12)
-        {
-        case 0: return (uint32)slot.threshold | ((uint32)slot.padding << 16);
-        case 4: return slot.rising;
-        default: return slot.falling;
-        }
-    }
-    return r_u32(address);
-}
-
-void G3ScriptSuspensionState::WriteVariable(uint32 index, uint32 value)
-{
-    uint32 address = 0x800a0760 + (index << 2);
-    if (G3PlayerModelDefaults::Contains(address))
-    {
-        uint32 offset = address - G3PlayerModelDefaults::address;
-        memcpy((uint8 *)&player_lifecycle.model_defaults + offset, &value, sizeof(value));
-        return;
-    }
-    uint32 size;
-    uint8 *item = collectibles.ScriptWord(address, size);
-    if (item != 0)
-    {
-        memcpy(item, &value, size);
-        if (size == 2)
-            w_u16(address + 2, value >> 16);
-        return;
-    }
-    uint32 *object_field = game_progress.level_bindings.ScriptField(address);
-    if (object_field == 0)
-        object_field = object_pool.ScriptField(address);
-    if (object_field != 0)
-    {
-        *object_field = value;
-        return;
-    }
-    if (LevelCodeRegistry::IsBuiltinWord(address))
-    {
-        memcpy((uint8 *)level_code_registry.builtins + LevelCodeRegistry::BuiltinOffset(address), &value, sizeof(value));
-        return;
-    }
-    if (G3AudioState::IsDecodedWord(address))
-    {
-        WriteLe32((uint8 *)&audio_state.decoded_event + G3AudioState::DecodedOffset(address), value);
-        return;
-    }
-    if (G3AudioState::IsMixerWord(address))
-    {
-        WriteLe32((uint8 *)&audio_state.mixer_storage + G3AudioState::MixerOffset(address), value);
-        return;
-    }
-    if (address == 0x800a3d8c)
-    {
-        game_progress.main_state.movie_workspace_address = value;
-        return;
-    }
-    if (address - FrameBuffers::display_base < sizeof(game_progress.frame_buffers.display_pages))
-    {
-        WriteLe32((uint8 *)&game_progress.frame_buffers.display_pages + (address - FrameBuffers::display_base), value);
-        return;
-    }
-    if (address - FrameBuffers::draw_base < sizeof(game_progress.frame_buffers.draw_pages))
-    {
-        WriteLe32((uint8 *)&game_progress.frame_buffers.draw_pages + (address - FrameBuffers::draw_base), value);
-        return;
-    }
-    if (address >= 0x800a3db4 && address <= 0x800aa6a8)
-    {
-        uint32 *frame_field = game_progress.ScriptFrameField(address - 0x800a3db4);
-        if (frame_field != 0)
-        {
-            *frame_field = value;
-            return;
-        }
-    }
-    if (address >= 0x8009604c && address < 0x80096140 && (address - 0x8009604c) % 12 == 0)
-    {
-        game_progress.frame_snapshots[(address - 0x8009604c) / 12] = value;
-        return;
-    }
-    if (address >= 0x800aa7b0 && address < 0x800aa7cc) { game_progress.main_state.Word((address - 0x800aa7b0) >> 2) = value; return; }
-    if (level_selection.OwnsTransitionStringAddress(address))
-    {
-        memcpy(level_selection.TransitionSpan(address, sizeof(value)), &value, sizeof(value));
-        return;
-    }
-    if (address == 0x8009d668) { level_selection.cave_root_address = value; return; }
-    if (address == 0x8009d66c) { level_selection.cave_name_address = value; return; }
-    if (address == 0x8009d684) { level_selection.fly_root_address = value; return; }
-    if (address == 0x8009d688) { level_selection.fly_name_address = value; return; }
-    if (address == 0x800a0284) { player_lifecycle.contact_workspace_address = value; return; }
-    if (address == 0x8009ebd8) { game_progress.camera_timed_workspace_address = value; return; }
-    if (address == 0x8009ea44) { game_progress.camera_options = value; return; }
-    if (address == 0x80097048) { game_progress.game_root_address = value; return; }
-    if (address >= 0x800991f4 && address < 0x800994a0) { audio_state.pitch_words[(address - 0x800991f4) >> 2] = value; return; }
-    if (address == 0x8009efa0) { collision_state.plane_test_mode = value; return; }
-    if (address >= 0x8009ee14 && address < 0x8009ef94) { collision_state.bucket_indices[(address - 0x8009ee14) >> 2] = value; return; }
-    if (address >= 0x8009edf4 && address < 0x8009ee04) { game_progress.camera_effect_defaults[(address - 0x8009edf4) >> 2] = value; return; }
-    if (address >= 0x8009ede0 && address < 0x8009edf4) { game_progress.camera_limits[(address - 0x8009ede0) >> 2] = value; return; }
-    if (address == 0x800a0340) { WriteLe32(controller_vibration.motor_ports, value); return; }
-    if (address >= 0x800a0344 && address < 0x800a034c) { WriteLe32(controller_vibration.motor_alignment + address - 0x800a0344, value); return; }
-    if (address >= 0x8009ec50 && address < 0x8009ec94) { game_progress.camera_tuning[(address - 0x8009ec50) >> 2] = value; return; }
-    if (address == 0x80098ff0) { audio_state.buffer_address = value; return; }
-    if (address >= 0x80097714 && address <= 0x80097754 && ((address - 0x80097714) & 7) == 0) { main_state_targets.Set((address - 0x80097714) >> 3, value); return; }
-    if (address == 0x8009d82c) { game_progress.replay_input.buttons = (uint16)value; game_progress.replay_input.remaining = (uint16)(value >> 16); return; }
-    if (address == 0x8009d844) { game_progress.controller_previous_raw_buttons[0] = (uint16)value; game_progress.controller_previous_raw_buttons[1] = (uint16)(value >> 16); return; }
-    if (address >= 0x8009d6b4 && address < 0x8009d6c4)
-    {
-        G3SoundEffectState &effect = game_progress.level_sound_effect;
-        switch (address - 0x8009d6b4)
-        {
-        case 0: effect.handle = value; break;
-        case 4: effect.sound = (uint16)value; effect.radius = (uint16)(value >> 16); break;
-        case 8: effect.pitch = (uint16)value; effect.volume = (uint16)(value >> 16); break;
-        default: effect.flags = (uint16)value; game_progress.level_sound_effect_tail = (uint16)(value >> 16); break;
-        }
-        return;
-    }
-    if (address == 0x8009d628) { game_text_state.render_mode = value; return; }
-    if (address == 0x8009d62c) { game_text_state.large_depth = value; return; }
-    if (address == 0x8009d6a4) { game_text_state.font_resource_address = value; return; }
-    if (address == 0x8009d824) { game_random.Seed(value); return; }
-    if (address == 0x8009d828) { secondary_game_random.Seed(value); return; }
-    if (address == 0x8009d848) { game_progress.next_object_serial = value; return; }
-    if (address == 0x800a04a8) { game_progress.property_lookup_exhausted = value; return; }
-    if (address == 0x800a029c) { game_progress.default_puff_size.vx = (sint16)value; game_progress.default_puff_size.vy = (sint16)(value >> 16); return; }
-    if (address == 0x800a02a0) { game_progress.default_puff_size.vz = (sint16)value; game_progress.default_puff_size.pad = (sint16)(value >> 16); return; }
-    if (address >= 0x800a01fc && address < 0x800a0210)
-    {
-        uint32 offset = address - 0x800a01fc;
-        for (uint32 i = 0; i < 4; ++i) game_progress.results_scene.text[offset + i] = (uint8)(value >> (i * 8));
-        return;
-    }
-    if (address >= 0x800a01f4 && address < 0x800a01fc) { game_progress.results_scene.effect_origin[(address - 0x800a01f4) >> 2] = value; return; }
-    if (address >= 0x800a019c && address < 0x800a01d0) { game_progress.results_scene.positions[(address - 0x800a019c) >> 2] = value; return; }
-    if (address >= 0x800a2a6c && address < 0x800a2a8c) { game_progress.results_scene.WriteWord(address - 0x800a2a6c, value); return; }
-    if (address == 0x8009da44) { leaf_effect.scale = value; return; }
-    if (address == 0x8009da48) { leaf_effect.phase = value; return; }
-    if (address >= 0x8009da4c && address < 0x8009da88)
-    {
-        uint32 index = (address - 0x8009da4c) >> 1;
-        leaf_effect.curve[index] = (uint16)value;
-        leaf_effect.curve[index + 1] = (uint16)(value >> 16);
-        return;
-    }
-    if (address == 0x8009d354)
-    {
-        value_target = value;
-        return;
-    }
-    if (address >= 0x8009d3b8 && address < 0x8009d614)
-    {
-        SetCommandTarget((address - 0x8009d3b8) >> 2, value);
-        return;
-    }
-    if (address == 0x8009d344 || address == 0x8009d348)
-    {
-        script_position.SetPackedWord((address - 0x8009d344) >> 2, value);
-        return;
-    }
-    if (address == 0x8009d34c)
-    {
-        saved_player_mode = value;
-        return;
-    }
-    if (address == 0x8009d350)
-    {
-        select_next_slot = (uint16)value;
-        selected_slot = (uint16)(value >> 16);
-        return;
-    }
-    if (address >= 0x800a0760 && address < 0x800a0860)
-    {
-        variables[(address - 0x800a0760) >> 2] = value;
-        return;
-    }
-    if (address == 0x8009efc4)
-    {
-        player_lifecycle.object_address = value;
-        return;
-    }
-    if (address >= 0x800a0860 && address < 0x800a08e0)
-    {
-        uint32 offset = address - 0x800a0860;
-        G3ScriptTextSlot &slot = text_slots[offset / 16];
-        switch (offset % 16)
-        {
-        case 0: slot.x = (uint16)value; slot.y = (uint16)(value >> 16); break;
-        case 4: slot.variable_index = (uint16)value; slot.mode = (uint16)(value >> 16); break;
-        case 8: slot.text = value; break;
-        default: slot.scale = value; break;
-        }
-        return;
-    }
-    if (address >= 0x800a08e0 && address < 0x800a0b60)
-    {
-        uint32 offset = address - 0x800a08e0;
-        timed_slots[offset / 40].WriteWord((offset % 40) >> 2, value);
-        return;
-    }
-    if (address >= 0x800a0b60 && address < 0x800a0c20)
-    {
-        uint32 offset = address - 0x800a0b60;
-        G3ScriptThresholdSlot &slot = threshold_slots[offset / 12];
-        switch (offset % 12)
-        {
-        case 0: slot.threshold = (uint16)value; slot.padding = (uint16)(value >> 16); break;
-        case 4: slot.rising = value; break;
-        default: slot.falling = value; break;
-        }
-        return;
-    }
-    w_u32(address, value);
-}
-
-uint32 G3ScriptSuspensionState::ApplyWriteList(uint32 writes, uint32 previous_result)
-{
-    FUNCTION_MARKER(0x80018e00, "SLUS_008.06");
-    if (writes == 0)
-        return previous_result;
-    uint32 result = (writes & 3) == 0 ? ReadVariable((writes - 0x800a0760) >> 2) : r_u32(writes);
-    while (result != 0)
-    {
-        uint32 destination = (writes & 3) == 0 ? ReadVariable((writes - 0x800a0760) >> 2) : r_u32(writes);
-        uint32 value = (writes & 3) == 0 ? ReadVariable((writes + 4 - 0x800a0760) >> 2) : r_u32(writes + 4);
-        writes += 8;
-        if ((destination & 3) == 0)
-            WriteVariable((destination - 0x800a0760) >> 2, value);
-        else
-            w_u32(destination, value);
-        result = (writes & 3) == 0 ? ReadVariable((writes - 0x800a0760) >> 2) : r_u32(writes);
-    }
-    return result;
-}
-
-uint32 G3ScriptSuspensionState::ScheduleCallback(uint32 object, uint32 kind, uint32 first, uint32 second, uint32 completion_script)
-{
-    FUNCTION_MARKER(0x80015304, "SLUS_008.06");
-    uint32 slot = 0x800a08e0;
-    uint32 index = 0;
-    while (slot < 0x800a0b60)
-    {
-        G3ScriptTimedSlot &record = timed_slots[index];
-        uint32 active = record.remaining;
-        if (active == 0)
-        {
-            record.remaining = kind;
-            record.object_address = object;
-            record.poll_target.Set(first);
-            record.poll_payload = second;
-            record.completion_script = completion_script;
-            uint32 source = object + 0x58;
-            uint32 high_address = source + 3;
-            uint32 high_lane = high_address & 3;
-            uint32 low_lane = source & 3;
-            uint32 high = r_masked_u32(high_address & 0xfffffffc, (1u << (high_lane + 1)) - 1);
-            uint32 low = r_masked_u32(source & 0xfffffffc, (15u << low_lane) & 15);
-            uint32 packed = (high << ((3 - high_lane) * 8)) | (low >> (low_lane * 8));
-            uint32 last_component = (uint32)r_s16(object + 0x5c);
-            record.position[0] = (uint16)packed;
-            record.position[1] = (uint16)(packed >> 16);
-            record.position[2] = (uint16)last_component;
-            uint32 words[2];
-            for (uint32 word = 0; word < 2; ++word)
-            {
-                source = object + 0x60 + (word << 2);
-                high_address = source + 3;
-                high_lane = high_address & 3;
-                low_lane = source & 3;
-                high = r_masked_u32(high_address & 0xfffffffc, (1u << (high_lane + 1)) - 1);
-                low = r_masked_u32(source & 0xfffffffc, (15u << low_lane) & 15);
-                words[word] = (high << ((3 - high_lane) * 8)) | (low >> (low_lane * 8));
-            }
-            for (uint32 word = 0; word < 2; ++word)
-            {
-                record.rotation[word * 2] = (uint16)words[word];
-                record.rotation[word * 2 + 1] = (uint16)(words[word] >> 16);
-            }
-            uint32 identity = r_u32(object + 0x38);
-            sint32 select = (sint16)select_next_slot;
-            record.object_serial = identity;
-            if (select != 0)
-            {
-                selected_slot = (uint16)index;
-                select_next_slot = 0;
-            }
-            return 0;
-        }
-        slot += 0x28;
-        index += 1;
-    }
-    return 0;
-}
-
-uint32 G3ScriptSuspensionState::RegisterThreshold(uint32 context, uint32 command)
-{
-    FUNCTION_MARKER(0x80017384, "SLUS_008.06");
-    uint32 index = r_u16(command + 4);
-    uint32 first = r_u32(command + 8);
-    uint32 second = r_u32(command + 0x0c);
-    uint32 setting = r_u16(command + 6);
-    if (index < 16)
-    {
-        G3ScriptThresholdSlot &slot = threshold_slots[index];
-        slot.threshold = (uint16)setting;
-        if (first != 0)
-            slot.rising = first + 4;
-        if (second != 0)
-            slot.falling = second + 4;
-    }
-    return 4;
-}
-
-uint32 G3ScriptSuspensionState::CancelThreshold(uint32 context, uint32 command)
-{
-    FUNCTION_MARKER(0x800173e0, "SLUS_008.06");
-    uint32 index = (uint32)r_s16(command + 4);
-    if (index < 16)
-    {
-        threshold_slots[index].rising = 0;
-        threshold_slots[index].falling = 0;
-    }
-    else
-    {
-        uint32 slot = 0x800a0b60 + index * 12;
-        WriteVariable((slot + 4 - 0x800a0760) >> 2, 0);
-        WriteVariable((slot + 8 - 0x800a0760) >> 2, 0);
-    }
-    return 2;
-}
-
-uint32 G3ScriptSuspensionState::RegisterPlainText(uint32 context, uint32 command)
-{
-    FUNCTION_MARKER(0x8001836c, "SLUS_008.06");
-    for (uint32 slot_index = 0; slot_index < 8; ++slot_index)
-    {
-        G3ScriptTextSlot &slot = text_slots[slot_index];
-        if (slot.text != 0)
-            continue;
-        uint32 value = r_u16(command + 0xa);
-        slot.mode = 0;
-        slot.variable_index = (uint16)value;
-        uint32 index = (uint32)r_s16(command + 0xa);
-        uint32 initial = (uint32)r_s16(command + 8);
-        WriteVariable(index, initial);
-        value = r_u16(command + 4);
-        slot.x = (uint16)value;
-        value = r_u16(command + 6);
-        slot.y = (uint16)value;
-        value = r_u32(command + 0xc);
-        slot.text = value;
-        return 4;
-    }
-    return 4;
-}
-
-uint32 G3ScriptSuspensionState::RegisterWideText(uint32 context, uint32 command)
-{
-    FUNCTION_MARKER(0x800183e8, "SLUS_008.06");
-    for (uint32 slot_index = 0; slot_index < 8; ++slot_index)
-    {
-        G3ScriptTextSlot &slot = text_slots[slot_index];
-        if (slot.text != 0)
-            continue;
-        uint32 value = r_u16(command + 0xa);
-        slot.mode = 1;
-        slot.variable_index = (uint16)value;
-        uint32 index = (uint32)r_s16(command + 0xa);
-        uint32 initial = (uint32)r_s16(command + 8);
-        WriteVariable(index, initial);
-        value = r_u16(command + 4);
-        slot.x = (uint16)value;
-        value = r_u16(command + 6);
-        slot.y = (uint16)value;
-        value = r_u32(command + 0xc);
-        slot.text = value;
-        value = r_u32(command + 0x10);
-        slot.scale = value;
-        return 5;
-    }
-    return 5;
-}
-
-uint32 G3ScriptSuspensionState::ResetForLevel(uint32 guest_stack)
-{
-    FUNCTION_MARKER(0x800150a8, "SLUS_008.06");
-    this->ResetTimedSlots();
-    this->ResetThresholdSlots();
-    this->ResetTextSlots();
-    this->ClearVariables();
-    uint32 player = player_lifecycle.object_address;
-    uint32 words[2];
-    for (uint32 i = 0; i < 2; ++i)
-    {
-        uint32 source = player + 0x58 + i * 4;
-        uint32 high_address = source + 3;
-        uint32 high_lane = high_address & 3;
-        uint32 high = r_masked_u32(high_address & 0xfffffffc, (1 << (high_lane + 1)) - 1);
-        uint32 low_lane = source & 3;
-        uint32 low = r_masked_u32(source & 0xfffffffc, (15 << low_lane) & 15);
-        words[i] = low_lane == 0 ? low : (high << ((4 - low_lane) * 8)) | (low >> (low_lane * 8));
-    }
-    for (uint32 i = 0; i < 2; ++i)
-    {
-        script_position.SetPackedWord(i, words[i]);
-        script_position.SetPackedWord(i, words[i]);
-    }
-    return player;
-}
-
-static void G3ScriptFirstPlainText(uint32 text, uint32 guest_stack, G3TextMeasureOperands *operands)
-{
-    w_u32(guest_stack, text);
-    w_u32(guest_stack + 4, 0);
-    w_u32(guest_stack + 8, 0);
-    w_u32(guest_stack, text);
-    G3Function80023030(text != 0 ? (const uint8 *)psx_addr(text, G3StringLength8008929C(text) + 1) : 0, text, 0, guest_stack + 4, 0, guest_stack - 0x18, operands);
-}
-
-uint32 G3ScriptSuspensionState::UpdateTimedScripts(uint32 guest_stack)
+uint32 ScriptSuspensionState::UpdateTimedScripts(uint32 guest_stack)
 {
     FUNCTION_MARKER(0x80018e40, "SLUS_008.06");
     uint32 frame = guest_stack - 0x190;
-    uint32 player = player_lifecycle.object_address;
-    uint32 position = player + 0x58;
-    G3FillMemory80086094(frame + 0x10, 0, 0x158);
+    ObjectSlot *threshold_player = &player_lifecycle.default_slot;
+    object_pool.ResetTimedObject(frame + 0x10);
     bool text_outputs = false;
-    G3TextMeasureOperands operands;
-    for (uint32 slot = 0; slot < 8; ++slot)
+    TextFormatOperands operands;
+    for (uint32 slot = 0; slot < text_count; ++slot)
     {
-        uint32 index = (uint32)(sint16)this->text_slots[slot].variable_index;
-        if ((sint32)this->ReadVariable(index) <= 0)
+        ScriptTextSlot &caption = text_slots[slot];
+        uint32 &remaining = Variable((uint32)caption.variable_idx);
+        if ((sint32)remaining <= 0 || caption.text == 0)
             continue;
-        if (this->text_slots[slot].text == 0)
-            continue;
-        uint32 x = (uint32)(sint16)this->text_slots[slot].x << 9;
-        x = (uint32)((sint32)x / 100);
-        game_text_state.normal_x = x;
-        uint32 y = (uint32)(sint16)this->text_slots[slot].y * 240;
-        y = (uint32)((sint32)y / 100);
-        game_text_state.normal_y = y;
-        uint32 product = (x - 256) * this->text_slots[slot].scale;
-        uint32 scaled = (uint32)((sint32)product / 320) + 256;
-        game_text_state.large_x = scaled;
-        product = (y - 120) * this->text_slots[slot].scale;
-        scaled = (uint32)((sint32)product / 320) + 120;
-        game_text_state.large_y = scaled;
-        if ((sint16)this->text_slots[slot].mode != 0)
-        {
-            uint32 width = (uint32)(sint16)(uint16)this->text_slots[slot].scale;
-            G3Function80021A74(width);
-            uint32 text = this->text_slots[slot].text;
-            G3TextPrintWideNative((const uint8 *)"%s\n", 0x8009d614, text, 0, 0, frame, &operands);
-        }
-        else
-        {
-            uint32 text = this->text_slots[slot].text;
-            if (text_outputs)
-                G3Function80020CBC((text) != 0 ? (const uint8 *)psx_addr(text, G3StringLength8008929C(text) + 1) : 0, text, operands.first_glyph, operands.second_glyph, operands.third_glyph, frame, &operands);
-            else
-                G3ScriptFirstPlainText(text, frame, &operands);
-        }
+        caption.Queue(text_outputs, operands);
         text_outputs = true;
-        index = (uint32)(sint16)this->text_slots[slot].variable_index;
-        uint32 value = this->ReadVariable(index);
-        this->WriteVariable(index, value - 1);
-        index = (uint32)(sint16)this->text_slots[slot].variable_index;
-        if ((sint32)this->ReadVariable(index) <= 0)
-            this->text_slots[slot].text = 0;
+        --remaining;
+        if ((sint32)remaining <= 0)
+            caption.text = 0;
     }
-    for (uint32 slot = 0x800a08e0; slot < 0x800a0b60; slot += 0x28)
+    for (uint32 slot = 0; slot < timer_count; ++slot)
     {
-        G3ScriptTimedSlot &record = this->timed_slots[(slot - 0x800a08e0) / 40];
-        if ((sint32)record.remaining <= 0)
+        ScriptTimedSlot &rec = this->timed_slots[slot];
+        if ((sint32)rec.remaining <= 0)
             continue;
-        uint32 object = record.object_address;
-        uint32 expected = record.object_serial;
-        uint32 identity = r_u32(object + 0x38);
-        uint32 selected = frame + 0x10;
+        ObjectSlot *owner = rec.owner;
+        uint32 expected = rec.object_serial;
+        uint32 identity = ObjectSlot::Checked(owner).state.render.serial;
+        ObjectSlot *sel = &object_pool.timed_slot;
         if (identity == expected)
-            selected = object;
+            sel = owner;
         else
         {
-            uint32 high_address;
-            uint32 high_lane;
-            uint32 low_lane;
-            uint32 packed = (uint32)record.position[0] | ((uint32)record.position[1] << 16);
-            uint32 last = (uint32)(sint32)(sint16)record.position[2];
-            uint32 destination = frame + 0x68;
-            high_address = destination + 3;
-            high_lane = high_address & 3;
-            low_lane = destination & 3;
-            w_masked_u32(high_address & 0xfffffffc, packed >> ((3 - high_lane) * 8), (1 << (high_lane + 1)) - 1);
-            w_masked_u32(destination & 0xfffffffc, packed << (low_lane * 8), (15 << low_lane) & 15);
-            w_u16(frame + 0x6c, last);
-            uint32 words[2];
-            for (uint32 word = 0; word < 2; ++word)
+            // completion scripts can schedule this same temporary again
+            ObjectRenderState &snapshot = object_pool.timed_slot.state.render;
+            for (uint32 axis = 0; axis < 3; ++axis)
             {
-                words[word] = (uint32)record.rotation[word * 2] | ((uint32)record.rotation[word * 2 + 1] << 16);
+                snapshot.pose.pos.component[axis] = (sint16)rec.position[axis];
             }
-            for (uint32 word = 0; word < 2; ++word)
+            for (uint32 lane = 0; lane < 4; ++lane)
             {
-                destination = frame + 0x70 + (word << 2);
-                high_address = destination + 3;
-                high_lane = high_address & 3;
-                low_lane = destination & 3;
-                w_masked_u32(high_address & 0xfffffffc, words[word] >> ((3 - high_lane) * 8), (1 << (high_lane + 1)) - 1);
-                w_masked_u32(destination & 0xfffffffc, words[word] << (low_lane * 8), (15 << low_lane) & 15);
+                snapshot.pose.angles.component[lane] = (sint16)rec.rotation[lane];
             }
-            w_u32(selected + 0x38, 0xffffffff);
+            snapshot.serial = 0xffffffff;
         }
-        G3TimedScriptPollTarget callback = record.poll_target;
-        if (callback.Original() != 0)
+        if (rec.controls_reference != 0 && rec.poll)
         {
-            uint32 payload = record.poll_payload;
-            if (payload != 0 && callback.Invoke(selected, payload, frame) != 0)
-            {
-                uint32 value = record.remaining;
-                record.remaining = value + 1;
-            }
+            const ScriptControlsCommand &controls = ScriptCommand<ScriptControlsCommand>(rec.controls_reference);
+            if ((controls.*rec.poll)() != 0)
+                ++rec.remaining;
         }
-        uint32 value = record.remaining - 1;
-        record.remaining = value;
+        uint32 value = rec.remaining - 1;
+        rec.remaining = value;
         if (value != 0)
             continue;
-        sint32 tagged = (sint16)this->selected_slot;
-        if (tagged != -1)
-        {
-            uint32 ordinal = (slot - 0x800a08e0) * 0xcccccccd;
-            if (((sint32)ordinal >> 3) == tagged)
-                this->selected_slot = 0xffff;
-        }
-        uint32 sequence = record.completion_script;
+        sint32 tagged = (sint16)this->sel_slot;
+        if ((sint32)slot == tagged)
+            this->sel_slot = 0xffff;
+        uint32 sequence = rec.completion_script;
         if (sequence != 0)
-            script_suspension.RunObjectScript(selected, sequence, frame);
+            script_suspension.RunObjectScript(sel, sequence, frame);
     }
-    for (uint32 slot = 0; slot < 16; ++slot)
+    for (uint32 slot = 0; slot < threshold_count; ++slot)
     {
         uint32 sequence = this->threshold_slots[slot].rising;
         if (sequence != 0)
         {
-            sint32 previous = (sint16)script_position.previous[2];
+            sint32 previous = (sint16)script_pos.previous[2];
             sint32 threshold = (sint16)this->threshold_slots[slot].threshold;
             if (previous < threshold)
             {
-                sint32 current = r_s16(position + 4);
+                sint32 current = threshold_player->state.render.pose.pos.xyz.z;
                 if (current >= threshold)
                 {
-                    player = player_lifecycle.object_address;
-                    script_suspension.RunObjectScript(player, sequence, frame);
+                    script_suspension.RunObjectScript(threshold_player, sequence, frame);
                 }
             }
         }
         sequence = this->threshold_slots[slot].falling;
         if (sequence != 0)
         {
-            sint32 previous = (sint16)script_position.previous[2];
+            sint32 previous = (sint16)script_pos.previous[2];
             sint32 threshold = (sint16)this->threshold_slots[slot].threshold;
             if (previous >= threshold)
             {
-                sint32 current = r_s16(position + 4);
+                sint32 current = threshold_player->state.render.pose.pos.xyz.z;
                 if (current < threshold)
                 {
-                    player = player_lifecycle.object_address;
-                    script_suspension.RunObjectScript(player, sequence, frame);
+                    script_suspension.RunObjectScript(threshold_player, sequence, frame);
                 }
             }
         }
     }
-    player = player_lifecycle.object_address;
-    uint32 value = r_u16(player + 0x58);
-    script_position.previous[0] = (uint16)value;
-    value = r_u16(player + 0x5a);
-    script_position.previous[1] = (uint16)value;
-    value = r_u16(player + 0x5c);
-    script_position.previous[2] = (uint16)value;
+    uint32 value = (uint16)threshold_player->state.render.pose.pos.xyz.x;
+    script_pos.previous[0] = (uint16)value;
+    value = (uint16)threshold_player->state.render.pose.pos.xyz.y;
+    script_pos.previous[1] = (uint16)value;
+    value = (uint16)threshold_player->state.render.pose.pos.xyz.z;
+    script_pos.previous[2] = (uint16)value;
     return value;
-}
-
-uint32 G3ScriptSetMinimumHeight(uint32, uint32 command, uint32)
-{
-    FUNCTION_MARKER(0x800155DC, "SLUS_008.06");
-    uint32 game = game_progress.game_root_address;
-    uint32 resource = r_u32(game + 0x48);
-    uint32 value = r_u32(command + 4);
-    level_resources.Header(resource).minimum_height = (sint32)value;
-    return 2;
-}
-
-uint32 G3ScriptSetTransitionPlacement(uint32, uint32 command, uint32)
-{
-    FUNCTION_MARKER(0x80017EE0, "SLUS_008.06");
-    uint32 placement = r_u32(command + 8);
-    if (placement != 0 && level_resources.Placement(placement).object == 0)
-        return 3;
-    uint32 game = game_progress.game_root_address;
-    uint32 value = r_u32(command + 4);
-    game_progress.transition_remaining = value;
-    value = r_u32(command + 4);
-    if ((sint32)value < 0)
-        value = 0u - value;
-    game_progress.transition_duration = value;
-    placement = r_u32(command + 8);
-    if (game == G3LevelBindings::root)
-        game_progress.level_bindings.transition_placement = placement;
-    else
-        w_u32(game + 0x68bc, placement);
-    return 3;
 }

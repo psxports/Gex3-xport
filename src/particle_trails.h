@@ -1,7 +1,10 @@
-#ifndef G3_PARTICLE_TRAILS_H
-#define G3_PARTICLE_TRAILS_H
+#ifndef PARTICLE_TRAILS_H
+#define PARTICLE_TRAILS_H
 
+#include "game_vectors.h"
 #include "xport.h"
+
+struct ObjectSlot;
 
 struct TrailParticle
 {
@@ -13,11 +16,14 @@ struct TrailParticle
     uint8 color[3];
 };
 
+struct TrailOrbit;
+struct TrailSpiral;
+union TrailMotion;
+
 struct TrailEmitter
 {
     TrailEmitter *next;
-    uint32 token;
-    uint32 object;
+    const ObjectSlot *source;
     uint16 position[3];
     uint16 previous[3];
     uint16 lifetime;
@@ -30,8 +36,19 @@ struct TrailEmitter
     uint16 normal;
     uint16 angle;
     uint16 angle_step;
+    uint16 motion_step;
     uint16 origin[3];
-    uint16 direction[3];
+    Vector3s direction;
+
+    static uint32 SetColors(TrailEmitter *effect, const uint8 *start_rgb, const uint8 *target_rgb, uint32 no_effect_result);
+    static uint32 Configure(TrailEmitter *effect, uint32 mode, const TrailMotion *parameters, uint32 no_effect_result);
+    uint32 Advance();
+    uint32 SetOrbit(const TrailOrbit &orbit);
+    uint32 OrbitObject();
+    uint32 SetSpiral(const TrailSpiral &spiral);
+    uint32 AdvanceSpiral();
+    static void InitializeFollowMotion(void);
+    uint32 FollowObject();
 };
 
 struct ParticleTrails
@@ -39,27 +56,30 @@ struct ParticleTrails
     TrailParticle particles[128];
     TrailParticle *available;
     TrailParticle *active;
-    TrailEmitter emitters[24];
+
+    enum
+    {
+        emitter_count = 24
+    };
+
+    TrailEmitter emitters[emitter_count];
     TrailEmitter *available_emitters;
     TrailEmitter *active_emitters;
-    uint32 first_token;
 
     void Initialize();
+    uint32 ResetEmitterList();
     uint32 Reserve();
     uint32 Reset();
-    uint32 ResetEmitterList();
     void Emit(const TrailEmitter &emitter);
-    void SetBirdLifetime(uint32 token, uint16 lifetime);
-    void Draw(uint32 game, uint32 order_table);
+    void SetBirdLifetime(uint32 slot, uint16 lifetime);
+    void Draw(uint32 order_table);
     void UpdateEmitters();
-    TrailEmitter *CreateEmitter(uint32 object, uint32 line, uint32 lifetime, uint32 particle_lifetime);
-    uint32 UpdateAnimation(uint32 object, uint32 state);
-    uint32 CreateAnimationTrail(uint32 object, uint32 state);
-    void AttachBirdEmitter(uint32 object, uint32 state);
+    TrailEmitter *CreateEmitter(const ObjectSlot *source, uint32 line, uint32 lifetime, uint32 particle_lifetime);
+    uint32 UpdateAnimation(ObjectSlot &slot);
+    uint32 CreateAnimationTrail(ObjectSlot &slot);
+    void AttachBirdEmitter(const ObjectSlot &bird, uint32 &slot);
 };
 
 extern ParticleTrails particle_trails;
-void InitializeFollowMotion();
-uint32 ScriptTrailAnimation(uint32 object, uint32 command, uint32 guest_stack);
 
 #endif

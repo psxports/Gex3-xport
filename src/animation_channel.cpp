@@ -1,58 +1,68 @@
+#include <stdlib.h>
+#include <string.h>
+
 #include "animation_channel.h"
+#include "object_pool.h"
 #include "voice_stream.h"
 #include "game_functions.h"
 #include "psx.h"
 
-static const sint8 animation_step_changes[16] = {
-    -1, -2, -1, -1, 1, 2, 4, 7, -1, -2, -1, -1, 1, 2, 4, 7
-};
+static const sint8 anim_step_changes[16] = {-1, -2, -1, -1, 1, 2, 4, 7, -1, -2, -1, -1, 1, 2, 4, 7};
 
-static const uint16 animation_step_scales[64] = {
-    7, 8, 9, 10, 11, 12, 13, 14,
-    16, 18, 20, 22, 24, 26, 29, 32,
-    35, 38, 41, 45, 49, 53, 57, 62,
-    67, 72, 79, 85, 91, 97, 104, 111,
-    118, 126, 107, 115, 124, 133, 142, 152,
-    162, 173, 184, 196, 208, 221, 234, 248,
-    262, 277, 293, 309, 326, 343, 361, 380,
-    400, 421, 443, 466, 491, 518, 547, 579
-};
+static const uint16 anim_step_scales[64] = {7, 8, 9, 10, 11, 12, 13, 14, 16, 18, 20, 22, 24, 26, 29, 32, 35, 38, 41, 45, 49, 53, 57, 62, 67, 72, 79, 85, 91, 97, 104, 111, 118, 126, 107, 115, 124, 133, 142, 152, 162, 173, 184, 196, 208, 221, 234, 248, 262, 277, 293, 309, 326, 343, 361, 380, 400, 421, 443, 466, 491, 518, 547, 579};
 
 // the first delta step is a byte, clamped only after the scale lookup
-static const uint16 initial_step_overflow_scales[134] = {
-    0x0e9c, 0x8003, 0x0000, 0x0000, 0x0ec8, 0x8003, 0x0000, 0x0000, 0x0f00, 0x8003,
-    0x0000, 0x0000, 0x0f58, 0x8003, 0xd9f4, 0x8009, 0xffff, 0xffff, 0xffff, 0xffff,
-    0xd9e8, 0x8009, 0x004b, 0x0000, 0x0708, 0x0000, 0xd9dc, 0x8009, 0x0054, 0x0000,
-    0x0708, 0x0000, 0xd9d0, 0x8009, 0x0055, 0x0000, 0x0708, 0x0000, 0xd9c4, 0x8009,
-    0x0056, 0x0000, 0x0708, 0x0000, 0xd9b8, 0x8009, 0x0057, 0x0000, 0x0708, 0x0000,
-    0xd9ac, 0x8009, 0x0062, 0x0000, 0x0708, 0x0000, 0xd9a0, 0x8009, 0x0063, 0x0000,
-    0x0708, 0x0000, 0xd994, 0x8009, 0x0064, 0x0000, 0x0708, 0x0000, 0xd988, 0x8009,
-    0x0065, 0x0000, 0x0708, 0x0000, 0xd97c, 0x8009, 0x0066, 0x0000, 0x0708, 0x0000,
-    0xd970, 0x8009, 0x0083, 0x0000, 0x0708, 0x0000, 0xd964, 0x8009, 0x0090, 0x0000,
-    0x0708, 0x0000, 0xd958, 0x8009, 0x0099, 0x0000, 0x0708, 0x0000, 0xd94c, 0x8009,
-    0x009a, 0x0000, 0x0708, 0x0000, 0xd940, 0x8009, 0x00a5, 0x0000, 0x0708, 0x0000,
-    0xd934, 0x8009, 0x00a6, 0x0000, 0x0708, 0x0000, 0xd928, 0x8009, 0x00b6, 0x0000,
-    0x0708, 0x0000, 0xd91c, 0x8009, 0x00be, 0x0000, 0x0708, 0x0000, 0x0000, 0x0000,
-    0x0000, 0x0000, 0x0000, 0x0000
-};
+static const uint16 initial_step_overflow_scales[134] = {0x0e9c, 0x8003, 0x0000, 0x0000, 0x0ec8, 0x8003, 0x0000, 0x0000, 0x0f00, 0x8003, 0x0000, 0x0000, 0x0f58, 0x8003, 0xd9f4, 0x8009, 0xffff, 0xffff, 0xffff, 0xffff, 0xd9e8, 0x8009, 0x004b, 0x0000, 0x0708, 0x0000, 0xd9dc, 0x8009, 0x0054, 0x0000, 0x0708, 0x0000, 0xd9d0, 0x8009, 0x0055, 0x0000, 0x0708, 0x0000, 0xd9c4, 0x8009, 0x0056, 0x0000, 0x0708, 0x0000, 0xd9b8, 0x8009, 0x0057, 0x0000, 0x0708, 0x0000, 0xd9ac, 0x8009, 0x0062, 0x0000, 0x0708, 0x0000, 0xd9a0, 0x8009, 0x0063, 0x0000, 0x0708, 0x0000, 0xd994, 0x8009, 0x0064, 0x0000, 0x0708,
+                                                         0x0000, 0xd988, 0x8009, 0x0065, 0x0000, 0x0708, 0x0000, 0xd97c, 0x8009, 0x0066, 0x0000, 0x0708, 0x0000, 0xd970, 0x8009, 0x0083, 0x0000, 0x0708, 0x0000, 0xd964, 0x8009, 0x0090, 0x0000, 0x0708, 0x0000, 0xd958, 0x8009, 0x0099, 0x0000, 0x0708, 0x0000, 0xd94c, 0x8009, 0x009a, 0x0000, 0x0708, 0x0000, 0xd940, 0x8009, 0x00a5, 0x0000, 0x0708, 0x0000, 0xd934, 0x8009, 0x00a6, 0x0000, 0x0708, 0x0000, 0xd928, 0x8009, 0x00b6, 0x0000, 0x0708, 0x0000, 0xd91c, 0x8009, 0x00be, 0x0000, 0x0708, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000};
 
 static uint32 DeltaScale(uint32 step)
 {
     if (step < 64)
-        return animation_step_scales[step];
+        return anim_step_scales[step];
     if (step < 198)
         return initial_step_overflow_scales[step - 64];
     // steps 198 through 255 alias the live voice selection flags
     return voice_stream.rows[step - 198];
 }
 
-uint32 AnimationBitReader::Initialize(uint32 data, uint32 bit_offset)
+static const LoadedArchiveFile &AnimationFile(uint32 address)
+{
+    const LoadedArchiveFile &file = level_res.AssetFile(address);
+    if (!file.data || address - file.address >= file.bytes)
+        abort();
+    return file;
+}
+
+void AnimationSamples::Begin(uint32 samples)
+{
+    const LoadedArchiveFile &file = AnimationFile(samples);
+    uint32 offset = samples - file.address;
+    if (offset & 1)
+        abort();
+    words = (const uint16 *)file.data;
+    length = file.bytes / 2;
+    position = offset / 2;
+    address = file.address;
+}
+
+uint16 AnimationSamples::Read(uint32 offset) const
+{
+    uint32 index = position + offset;
+    if (index >= length)
+        abort();
+    return words[index];
+}
+
+uint32 AnimationBitReader::Initialize(const uint32 *data, uint32 words, uint32 bit_offset)
 {
     FUNCTION_MARKER(0x80030a2c, "SLUS_008.06");
     uint32 word_offset = (uint32)((sint32)bit_offset >> 5);
-    cursor = data + (word_offset << 2);
+    if (word_offset >= words)
+        abort();
+    cursor = data + word_offset;
+    end = data + words;
     uint32 bits = 32 - (bit_offset & 31);
-    uint32 value = r_u32(cursor);
+    uint32 value = *cursor;
     remaining = bits;
     word = value >> (bit_offset & 31);
     return bits;
@@ -61,8 +71,7 @@ uint32 AnimationBitReader::Initialize(uint32 data, uint32 bit_offset)
 uint32 AnimationBitReader::Read()
 {
     FUNCTION_MARKER(0x80030a64, "SLUS_008.06");
-    uint32 old_cursor = cursor;
-    if (old_cursor == 0)
+    if (!cursor)
         return 0;
     uint32 old_word = word;
     uint32 bits = remaining;
@@ -72,9 +81,9 @@ uint32 AnimationBitReader::Read()
     remaining = bits;
     if ((sint32)bits > 0)
         return result;
-    old_cursor = cursor;
-    cursor = old_cursor + 4;
-    uint32 next = r_u32(old_cursor + 4);
+    if (++cursor == end)
+        abort();
+    uint32 next = *cursor;
     bits = remaining;
     word = next;
     if ((sint32)bits < 0)
@@ -91,21 +100,18 @@ uint32 AnimationChannelDecoder::DecodeSamples(AnimationChannel &destination)
 {
     FUNCTION_MARKER(0x80030e9c, "SLUS_008.06");
     destination.read = &AnimationChannelReader::ReadSamples;
-    uint32 descriptor = this->descriptor;
-    uint32 count = (uint32)(sint32)r_s16(descriptor + 2);
-    uint32 cursor = this->cursor;
+    uint32 count = (uint32)(sint32)clip->frame_count;
     uint32 bytes = count << 1;
-    this->cursor = cursor + bytes;
+    samples.position += bytes >> 1;
     return bytes;
 }
 
 uint32 AnimationChannelDecoder::DecodeConstant(AnimationChannel &destination)
 {
     FUNCTION_MARKER(0x80030ec8, "SLUS_008.06");
-    uint32 cursor = this->cursor;
-    uint32 value = r_u16(cursor);
+    uint32 value = samples.Read(0);
     destination.accumulator = (uint16)value;
-    this->cursor = cursor + 2;
+    ++samples.position;
     value = destination.accumulator;
     destination.read = &AnimationChannelReader::ReadConstant;
     value = (uint32)((sint32)(value << 19) >> 19);
@@ -116,76 +122,83 @@ uint32 AnimationChannelDecoder::DecodeConstant(AnimationChannel &destination)
 uint32 AnimationChannelDecoder::DecodeDelta(AnimationChannel &destination)
 {
     FUNCTION_MARKER(0x80030f00, "SLUS_008.06");
-    uint32 cursor = this->cursor;
-    uint32 value = r_u8(cursor);
+    uint32 value = (uint8)samples.Read(0);
     destination.step_or_phase = (uint16)value;
-    cursor = this->cursor;
-    value = r_u16(cursor + 2);
+    value = samples.Read(1);
     destination.read = &AnimationChannelReader::ReadDelta;
     destination.accumulator = (uint16)value;
-    uint32 descriptor = this->descriptor;
-    uint32 count = (uint32)(sint32)r_s16(descriptor + 2);
-    cursor = this->cursor;
+    uint32 count = (uint32)(sint32)clip->frame_count;
     uint32 bytes = ((uint32)((sint32)(count + 2) >> 2) << 1) + 4;
-    this->cursor = cursor + bytes;
+    samples.position += bytes >> 1;
     return bytes;
 }
 
 uint32 AnimationChannelDecoder::DecodeSegments(AnimationChannel &destination)
 {
     FUNCTION_MARKER(0x80030f58, "SLUS_008.06");
-    uint32 cursor = this->cursor;
-    uint32 header = r_u16(cursor);
-    uint32 value = r_u16(cursor + 2);
+    uint32 header = samples.Read(0);
+    uint32 value = samples.Read(1);
     destination.step_or_phase = 0;
     destination.read = &AnimationChannelReader::ReadSegments;
     destination.accumulator = (uint16)value;
-    cursor = this->cursor;
-    uint32 result = cursor + ((header & 0xfff) << 1);
-    this->cursor = result;
-    return result;
+    samples.position += header & 0xfff;
+    return samples.address + (samples.position << 1);
 }
 
 uint32 AnimationChannelDecoder::Decode(AnimationChannel &destination)
 {
     FUNCTION_MARKER(0x80030f94, "SLUS_008.06");
-    uint32 cursor = this->cursor;
-    uint32 header = r_u16(cursor);
+    uint32 header = samples.Read(0);
     uint32 selector = (header >> 12) & 14;
     if (selector == 14)
         selector = 0;
     switch (selector)
     {
-    case 0: return DecodeSamples(destination);
-    case 2: return DecodeConstant(destination);
-    case 4: return DecodeDelta(destination);
-    case 6: return DecodeSegments(destination);
-    default:
-        // selectors 8, 10 and 12 point into the adjacent ambient voice table
-        static const uint32 unresolved_targets[3] = {0xffffffff, 0x8009d9e8, 1800};
-        uint32 target = unresolved_targets[(selector - 8) >> 1];
-        return G3DispatchModelDecoder(target, *this, destination);
+        case 0:
+            return DecodeSamples(destination);
+        case 2:
+            return DecodeConstant(destination);
+        case 4:
+            return DecodeDelta(destination);
+        case 6:
+            return DecodeSegments(destination);
+        default:
+            // selectors 8, 10 and 12 point into the adjacent ambient voice table
+            static const uint32 unresolved_targets[3] = {0xffffffff, 0x8009d9e8, 1800};
+            uint32 target = unresolved_targets[(selector - 8) >> 1];
+            return DispatchFailure("model decoder", target);
     }
+}
+
+uint32 AnimationChannelReader::Read()
+{
+    FUNCTION_MARKER(0x80030B54, "SLUS_008.06");
+    if (!block || !block->values[index].read)
+        return DispatchFailure("channel value", 0);
+    uint32 value = (this->*block->values[index].read)();
+    if (++index == 8)
+    {
+        block = block->next;
+        index = 0;
+    }
+    return (uint32)((sint32)(value << 16) >> 16);
 }
 
 uint32 AnimationChannelReader::ReadSamples()
 {
     FUNCTION_MARKER(0x80030bdc, "SLUS_008.06");
     uint32 sample = (uint32)(sint32)(sint16)end_frame;
-    uint32 descriptor = this->descriptor;
-    uint32 cursor = this->cursor;
-    uint32 count = (uint32)(sint32)r_s16(descriptor + 2);
-    uint32 value = r_u16(cursor + (sample << 1));
-    this->cursor = cursor + (count << 1);
+    uint32 count = (uint32)(sint32)clip->frame_count;
+    uint32 value = samples.Read(sample);
+    samples.position += count;
     return (uint32)(sint32)(sint16)(value & 0xffff);
 }
 
 uint32 AnimationChannelReader::ReadConstant()
 {
     FUNCTION_MARKER(0x80030c10, "SLUS_008.06");
-    uint32 cursor = this->cursor;
     AnimationChannel &state = block->values[index];
-    this->cursor = cursor + 2;
+    ++samples.position;
     return (uint32)(sint32)(sint16)state.accumulator;
 }
 
@@ -194,18 +207,16 @@ uint32 AnimationChannelReader::ReadDelta()
     FUNCTION_MARKER(0x80030c2c, "SLUS_008.06");
     AnimationChannel &state = block->values[index];
     uint32 position = (uint32)(sint32)(sint16)start_frame;
-    uint32 cursor = this->cursor;
     sint32 limit = (sint16)end_frame;
-    uint32 data = cursor + 4;
     uint32 accumulator = state.accumulator;
     uint32 step = state.step_or_phase;
     while ((sint32)position < limit)
     {
-        uint32 word_offset = (uint32)((sint32)position >> 2) << 1;
-        uint32 word = r_u16(data + word_offset);
+        uint32 word_offset = (uint32)((sint32)position >> 2);
+        uint32 word = samples.Read(2 + word_offset);
         uint32 packed = word >> ((position & 3) << 2);
         uint32 nibble = packed & 15;
-        uint32 change = (uint8)animation_step_changes[nibble];
+        uint32 change = (uint8)anim_step_changes[nibble];
         uint32 scale = DeltaScale(step);
         step += (uint32)(sint32)(sint8)(change & 0xff);
         if ((sint32)(step << 16) < 0)
@@ -215,23 +226,21 @@ uint32 AnimationChannelReader::ReadDelta()
         bool subtract = (packed & 8) != 0;
         if (subtract)
             nibble = packed & 7;
-        uint32 magnitude = scale >> 3;
+        uint32 mag = scale >> 3;
         if ((nibble & 4) != 0)
-            magnitude = scale + (scale >> 3);
+            mag = scale + (scale >> 3);
         if ((nibble & 2) != 0)
-            magnitude += scale >> 1;
+            mag += scale >> 1;
         if ((nibble & 1) != 0)
-            magnitude += (scale >> 2) + (scale & 1);
-        accumulator = subtract ? accumulator - magnitude : accumulator + magnitude;
+            mag += (scale >> 2) + (scale & 1);
+        accumulator = subtract ? accumulator - mag : accumulator + mag;
         ++position;
     }
     state.step_or_phase = (uint16)step;
     state.accumulator = (uint16)accumulator;
-    uint32 descriptor = this->descriptor;
-    uint32 count = (uint32)(sint32)r_s16(descriptor + 2);
-    cursor = this->cursor;
+    uint32 count = (uint32)(sint32)clip->frame_count;
     uint32 bytes = ((uint32)((sint32)(count + 2) >> 2) << 1) + 4;
-    this->cursor = cursor + bytes;
+    samples.position += bytes >> 1;
     return (uint32)(sint32)(sint16)(accumulator & 0xffff);
 }
 
@@ -239,16 +248,21 @@ uint32 AnimationChannelReader::ReadSegments()
 {
     FUNCTION_MARKER(0x80030d8c, "SLUS_008.06");
     uint32 position = (uint32)(sint32)(sint16)start_frame;
-    uint32 cursor = this->cursor;
     AnimationChannel &state = block->values[index];
-    uint32 header = r_u16(cursor);
+    uint32 header = samples.Read(0);
     uint32 saved = state.step_or_phase;
     uint32 bytes = (header & 0xfff) << 1;
-    uint32 segment = (uint32)((sint32)(saved << 16) >> 21);
-    uint32 entry = r_u16(cursor + (segment << 1) + 4);
+    uint32 seg = (uint32)((sint32)(saved << 16) >> 21);
     uint32 phase = saved & 31;
-    uint32 delta = (uint32)((sint32)(entry << 16) >> 21);
     sint32 limit = (sint16)end_frame;
+    // a completed segment can end exactly at the file boundary
+    if ((sint32)position >= limit && phase == 0)
+    {
+        samples.position += bytes >> 1;
+        return (uint32)(sint32)(sint16)state.accumulator;
+    }
+    uint32 entry = samples.Read(2 + seg);
+    uint32 delta = (uint32)((sint32)(entry << 16) >> 21);
     uint32 duration = entry & 31;
     if ((sint32)position < limit)
     {
@@ -258,15 +272,17 @@ uint32 AnimationChannelReader::ReadSegments()
         {
             if ((phase & 0xffff) == duration)
             {
-                ++segment;
+                ++seg;
                 uint32 accumulator = state.accumulator;
                 state.accumulator = (uint16)(accumulator + delta);
-                cursor = this->cursor;
-                uint32 offset = (uint32)((sint32)(segment << 16) >> 15);
-                entry = r_u16(cursor + offset + 4);
                 phase = 0;
-                duration = entry & 31;
-                delta = (uint32)((sint32)(entry << 16) >> 21);
+                if ((sint32)position + 1 < limit)
+                {
+                    uint32 offset = (uint32)(sint32)(sint16)seg;
+                    entry = samples.Read(2 + offset);
+                    duration = entry & 31;
+                    delta = (uint32)((sint32)(entry << 16) >> 21);
+                }
             }
             limit = (sint16)end_frame;
             ++position;
@@ -275,9 +291,8 @@ uint32 AnimationChannelReader::ReadSegments()
         } while (again);
         --phase;
     }
-    state.step_or_phase = (uint16)(phase | (segment << 5));
-    cursor = this->cursor;
-    this->cursor = cursor + bytes;
+    state.step_or_phase = (uint16)(phase | (seg << 5));
+    samples.position += bytes >> 1;
     uint32 fraction = phase & 0xffff;
     if (fraction == 0)
         return (uint32)(sint32)(sint16)state.accumulator;
@@ -288,53 +303,30 @@ uint32 AnimationChannelReader::ReadSegments()
     return (uint32)(sint32)(sint16)(result & 0xffff);
 }
 
-uint32 AnimationChannelReader::Read()
+AnimationPools anim_pools;
+
+ObjectAnimation &ObjectSlot::AnimationBinding()
 {
-    FUNCTION_MARKER(0x80030B54, "SLUS_008.06");
-    if (!block || !block->values[index].read)
-        return G3DispatchFailure("channel value", 0);
-    uint32 value = (this->*block->values[index].read)();
-    if (++index == 8)
-    {
-        block = block->next;
-        index = 0;
-    }
-    return (uint32)((sint32)(value << 16) >> 16);
+    if (this != &object_pool.timed_slot)
+        return animation;
+    DispatchFailure("animation owner", links.token.identity);
+    return player_lifecycle.default_slot.animation;
 }
 
-struct AnimationBlockPool
-{
-    uint16 free_indices[128];
-    uint32 used;
-    uint32 capacity;
-    uint32 index_base;
-
-    uint32 Reset();
-    uint32 Initialize(uint32 count, uint32 block_bytes);
-    uint32 Acquire();
-    uint32 Release(uint32 index);
-};
-
-static AnimationBlockPool channel_pool;
-static AnimationBlockPool mask_pool;
-static AnimationChannels channel_blocks[128];
-static AnimationMasks mask_blocks[96];
-
-static ObjectAnimation &AnimationForObject(uint32 object)
-{
-    G3ObjectSlot *slot = object_pool.Slot(object);
-    if (slot != 0)
-        return slot->animation;
-    if (object == player_lifecycle.object_address)
-        return player_lifecycle.animation;
-    G3DispatchFailure("animation owner", object);
-    return player_lifecycle.animation;
-}
-
-void ResetObjectAnimation(uint32 object)
+void ObjectAnimation::Reset()
 {
     const ObjectAnimation empty = {0, 0, 0};
-    AnimationForObject(object) = empty;
+    *this = empty;
+}
+
+uint32 AnimationBlockPool::Initialize(uint32 count, uint32 block_bytes)
+{
+    FUNCTION_MARKER(0x8007633c, "SLUS_008.06");
+    // preserve level allocation order and the original release result
+    game_progress.mempack.Allocate(count * block_bytes);
+    idx_base = game_progress.mempack.Allocate(count * 2);
+    capacity = count;
+    return Reset();
 }
 
 uint32 AnimationBlockPool::Reset()
@@ -348,24 +340,13 @@ uint32 AnimationBlockPool::Reset()
     return 0;
 }
 
-uint32 AnimationBlockPool::Initialize(uint32 count, uint32 block_bytes)
-{
-    FUNCTION_MARKER(0x8007633c, "SLUS_008.06");
-    // preserve level allocation order and the original release result
-    game_progress.mempack.Allocate(count * block_bytes);
-    index_base = game_progress.mempack.Allocate(count * 2);
-    capacity = count;
-    return Reset();
-}
-
-uint32 InitializeAnimationPools(void)
+uint32 AnimationPools::Initialize()
 {
     FUNCTION_MARKER(0x80030414, "SLUS_008.06");
-    const ObjectAnimation empty = {0, 0, 0};
-    player_lifecycle.animation = empty;
-    for (uint32 index = 0; index < G3ObjectPool::capacity; ++index)
+    player_lifecycle.default_slot.animation.Reset();
+    for (uint32 index = 0; index < ObjectPool::capacity; ++index)
     {
-        object_pool.slots[index].animation = empty;
+        object_pool.slots[index].animation.Reset();
     }
     channel_pool.Initialize(128, 68);
     return mask_pool.Initialize(96, 20);
@@ -375,7 +356,7 @@ uint32 AnimationBlockPool::Acquire()
 {
     FUNCTION_MARKER(0x800763e0, "SLUS_008.06");
     if (used >= capacity)
-        return G3DispatchFailure("animation block allocation", used);
+        return DispatchFailure("animation block allocation", used);
     return free_indices[used++];
 }
 
@@ -383,23 +364,12 @@ uint32 AnimationBlockPool::Release(uint32 index)
 {
     FUNCTION_MARKER(0x80076418, "SLUS_008.06");
     if (!used || index >= capacity)
-        return G3DispatchFailure("animation block release", index);
+        return DispatchFailure("animation block release", index);
     free_indices[--used] = (uint16)index;
-    return index_base + used * 2;
+    return idx_base + used * 2;
 }
 
-static uint32 ReleaseAnimationChannels(AnimationChannels *head, uint32 result)
-{
-    FUNCTION_MARKER(0x800309e8, "SLUS_008.06");
-    while (head)
-    {
-        result = channel_pool.Release((uint32)(head - channel_blocks));
-        head = head->next;
-    }
-    return result;
-}
-
-static uint32 ReleaseAnimationMasks(AnimationMasks *head, uint32 result)
+uint32 AnimationPools::ReleaseMasks(AnimationMasks *head, uint32 result)
 {
     FUNCTION_MARKER(0x800309a4, "SLUS_008.06");
     while (head)
@@ -410,27 +380,37 @@ static uint32 ReleaseAnimationMasks(AnimationMasks *head, uint32 result)
     return result;
 }
 
-uint32 ReleaseObjectAnimation(uint32 object, uint32 incoming_v0)
+uint32 AnimationPools::ReleaseChannels(AnimationChannels *head, uint32 result)
 {
-    FUNCTION_MARKER(0x800305b0, "SLUS_008.06");
-    ObjectAnimation &animation = AnimationForObject(object);
-    uint32 result = ReleaseAnimationChannels(animation.channels, incoming_v0);
-    result = ReleaseAnimationMasks(animation.masks, result);
-    animation.channels = 0;
-    animation.masks = 0;
+    FUNCTION_MARKER(0x800309e8, "SLUS_008.06");
+    while (head)
+    {
+        result = channel_pool.Release((uint32)(head - channel_blocks));
+        head = head->next;
+    }
     return result;
 }
 
-static uint32 MaximumAnimationChannels(uint32 records, sint32 count)
+uint32 ObjectAnimation::Release(uint32 result)
+{
+    FUNCTION_MARKER(0x800305b0, "SLUS_008.06");
+    result = anim_pools.ReleaseChannels(channels, result);
+    result = anim_pools.ReleaseMasks(masks, result);
+    channels = 0;
+    masks = 0;
+    return result;
+}
+
+uint32 LevelResource::MaximumAnimationChannels() const
 {
     FUNCTION_MARKER(0x80030aec, "SLUS_008.06");
     sint32 maximum = 0;
-    for (sint32 index = 0; index < count; ++index)
+    for (sint32 index = 0; index < anim_count; ++index)
     {
-        uint32 record = r_u32(records + index * 4);
-        if (record != 0)
+        const AnimationClip *rec = FindAnimation(index);
+        if (rec != 0)
         {
-            sint32 candidate = r_s16(record);
+            sint32 candidate = rec->channel_count;
             if (candidate > maximum)
                 maximum = candidate;
         }
@@ -438,42 +418,14 @@ static uint32 MaximumAnimationChannels(uint32 records, sint32 count)
     return (uint32)maximum;
 }
 
-static void AllocateAnimationMasks(ObjectAnimation &animation, sint32 segments)
-{
-    FUNCTION_MARKER(0x80030900, "SLUS_008.06");
-    AnimationMasks **link = &animation.masks;
-    while (segments > 0)
-    {
-        *link = &mask_blocks[mask_pool.Acquire()];
-        link = &(*link)->next;
-        segments -= 8;
-    }
-    *link = 0;
-}
-
-static void AllocateAnimationChannels(ObjectAnimation &animation)
-{
-    FUNCTION_MARKER(0x80030954, "SLUS_008.06");
-    AnimationChannels **link = &animation.channels;
-    sint32 remaining = animation.channel_capacity;
-    while (remaining > 0)
-    {
-        *link = &channel_blocks[channel_pool.Acquire()];
-        link = &(*link)->next;
-        remaining -= 8;
-    }
-    *link = 0;
-}
-
 struct AnimationWriter
 {
     AnimationMasks *masks;
     AnimationChannels *channels;
-    uint32 mask_index;
-    uint32 channel_index;
+    uint32 mask_idx;
+    uint32 channel_idx;
 
-    explicit AnimationWriter(ObjectAnimation &animation)
-        : masks(animation.masks), channels(animation.channels), mask_index(0), channel_index(0)
+    explicit AnimationWriter(ObjectAnimation &animation) : masks(animation.masks), channels(animation.channels), mask_idx(0), channel_idx(0)
     {
     }
 
@@ -481,76 +433,79 @@ struct AnimationWriter
     {
         if (!masks)
         {
-            G3DispatchFailure("animation masks", mask_index);
+            DispatchFailure("animation masks", mask_idx);
             return;
         }
-        masks->values[mask_index] = bits;
+        masks->values[mask_idx] = bits;
         while (bits != 0)
         {
             if (bits & 1)
             {
                 if (!channels)
                 {
-                    G3DispatchFailure("animation channels", channel_index);
+                    DispatchFailure("animation channels", channel_idx);
                     return;
                 }
-                decoder.Decode(channels->values[channel_index]);
-                if (++channel_index == 8)
+                decoder.Decode(channels->values[channel_idx]);
+                if (++channel_idx == 8)
                 {
                     channels = channels->next;
-                    channel_index = 0;
+                    channel_idx = 0;
                 }
             }
             bits >>= 1;
         }
-        if (++mask_index == 8)
+        if (++mask_idx == 8)
         {
             masks = masks->next;
-            mask_index = 0;
+            mask_idx = 0;
         }
     }
 };
 
-static uint32 InitializeAnimationChannels(ObjectAnimation &animation, uint32 model, uint32 descriptor)
+uint32 ObjectAnimation::InitializeChannels(const LevelModel &model, const AnimationClip &clip)
 {
     FUNCTION_MARKER(0x80030710, "SLUS_008.06");
     AnimationBitReader x_reader;
     AnimationBitReader y_reader;
     AnimationBitReader z_reader;
     uint32 bit_offset = 8;
-    AnimationWriter writer(animation);
-    uint32 count = (uint32)(sint32)level_resources.Model(model).segment_count;
-    uint32 data = r_u32(descriptor + 4);
+    AnimationWriter writer(*this);
+    uint32 count = (uint32)(sint32)model.seg_count;
+    const LoadedArchiveFile &file = AnimationFile(clip.masks);
+    uint32 offset = clip.masks - file.address;
+    if ((offset & 3) || file.bytes - offset < 4)
+        abort();
+    const uint32 *data = (const uint32 *)(file.data + offset);
+    uint32 words = (file.bytes - offset) / 4;
     uint32 stride = (count * uint32(3) + 7) & 0xfffffff8;
-    uint32 flags = r_u8(data);
+    uint32 flags = (uint8)data[0];
     if ((flags & 1) != 0)
     {
-        x_reader.Initialize(data, 8);
+        x_reader.Initialize(data, words, 8);
         bit_offset = stride + 8;
     }
     else
         x_reader.cursor = 0;
     if ((flags & 2) != 0)
     {
-        data = r_u32(descriptor + 4);
         uint32 start = bit_offset;
         bit_offset += stride;
-        y_reader.Initialize(data, start);
+        y_reader.Initialize(data, words, start);
     }
     else
         y_reader.cursor = 0;
     if ((flags & 4) != 0)
     {
-        data = r_u32(descriptor + 4);
-        z_reader.Initialize(data, bit_offset);
+        z_reader.Initialize(data, words, bit_offset);
     }
     else
         z_reader.cursor = 0;
     AnimationChannelDecoder decoder;
-    decoder.descriptor = descriptor;
-    uint32 result = r_u32(descriptor + 8);
-    decoder.cursor = result;
-    sint32 length = level_resources.Model(model).segment_count;
+    decoder.clip = &clip;
+    uint32 result = clip.samples;
+    decoder.samples.Begin(result);
+    sint32 length = model.seg_count;
     if (length <= 0)
         return result;
     for (sint32 index = 0; index < length; ++index)
@@ -565,368 +520,336 @@ static uint32 InitializeAnimationChannels(ObjectAnimation &animation, uint32 mod
     return 0;
 }
 
-uint32 AllocateObjectAnimation(uint32 object)
+void ObjectAnimation::AllocateMasks(sint32 segs)
+{
+    FUNCTION_MARKER(0x80030900, "SLUS_008.06");
+    AnimationMasks **link = &masks;
+    while (segs > 0)
+    {
+        *link = &anim_pools.mask_blocks[anim_pools.mask_pool.Acquire()];
+        link = &(*link)->next;
+        segs -= 8;
+    }
+    *link = 0;
+}
+
+void ObjectAnimation::AllocateChannels()
+{
+    FUNCTION_MARKER(0x80030954, "SLUS_008.06");
+    AnimationChannels **link = &channels;
+    sint32 remaining = channel_capacity;
+    while (remaining > 0)
+    {
+        *link = &anim_pools.channel_blocks[anim_pools.channel_pool.Acquire()];
+        link = &(*link)->next;
+        remaining -= 8;
+    }
+    *link = 0;
+}
+
+uint32 ObjectSlot::AllocateAnimation()
 {
     FUNCTION_MARKER(0x80030454, "SLUS_008.06");
-    ObjectAnimation &animation = AnimationForObject(object);
-    uint32 descriptor = r_u32(object + 0x1c);
-    uint32 records = level_resources.Resource(descriptor)->animations;
-    uint32 chain = level_resources.Resource(descriptor)->models;
-    sint32 count = level_resources.Resource(descriptor)->animation_count;
-    uint32 model = r_u32(chain);
-    uint32 maximum = MaximumAnimationChannels(records, count);
+    uint32 desc = state.render.resource;
+    const LevelResource &resource = *level_res.Resource(desc);
+    uint32 model = resource.ModelEntry(0);
+    uint32 maximum = resource.MaximumAnimationChannels();
     animation.channel_capacity = (sint16)maximum;
-    if ((channel_pool.capacity - channel_pool.used) * 8 < maximum)
+    if ((anim_pools.channel_pool.capacity - anim_pools.channel_pool.used) * 8 < maximum)
         return 0;
-    sint32 segments = level_resources.Model(model).segment_count;
-    if ((sint32)((mask_pool.capacity - mask_pool.used) * 8) < segments)
+    const LevelModel &geometry = level_res.Model(model);
+    sint32 segs = geometry.seg_count;
+    if ((sint32)((anim_pools.mask_pool.capacity - anim_pools.mask_pool.used) * 8) < segs)
         return 0;
-    AllocateAnimationMasks(animation, segments);
-    AllocateAnimationChannels(animation);
-    InitializeAnimationChannels(animation, model, r_u32(records));
+    animation.AllocateMasks(segs);
+    animation.AllocateChannels();
+    animation.InitializeChannels(geometry, resource.AnimationAt(0));
     return 1;
 }
 
-static void SelectObjectAnimation(uint32 object, uint32 model, uint32 animation)
+void ObjectSlot::SelectAnimation(uint32 model, const AnimationClip &clip)
 {
     FUNCTION_MARKER(0x80030520, "SLUS_008.06");
-    sint32 channels = r_s16(animation);
+    ObjectRenderState &actor = state.render;
+    const AnimationClip *sel = &clip;
+    sint32 channels = clip.channel_count;
     sint32 needed = channels + 7;
     if (needed < 0)
         needed = channels + 14;
-    ObjectAnimation &binding = AnimationForObject(object);
+    ObjectAnimation &binding = AnimationBinding();
     sint32 capacity = binding.channel_capacity;
     sint32 available = capacity + 7;
     if (available < 0)
         available = capacity + 14;
     if ((available >> 3) < (needed >> 3))
     {
-        uint32 previous = r_u16(object + 0x86);
-        uint32 descriptor = r_u32(object + 0x1c);
-        w_u16(object + 0x6e, previous);
-        uint32 table = r_u32(descriptor + 0x10);
-        animation = r_u32(table + (previous << 2));
+        uint32 previous = actor.prev_pose.animation;
+        uint32 desc = actor.resource;
+        actor.pose.animation = (uint16)(previous);
+        sel = &level_res.Resource(desc)->AnimationAt(previous);
     }
-    w_u16(object + 0x86, r_u16(object + 0x6e));
-    InitializeAnimationChannels(binding, model, animation);
-    w_u16(object + 0x76, 0);
+    actor.prev_pose.animation = (uint16)(actor.pose.animation);
+    binding.InitializeChannels(level_res.Model(model), *sel);
+    actor.prev_pose.frame = (sint16)(0);
 }
 
-static void RewindAnimationChannels(uint32 object, uint32 model, uint32 animation)
+void ObjectSlot::RewindAnimation(uint32 model, const AnimationClip &clip)
 {
     FUNCTION_MARKER(0x800305E8, "SLUS_008.06");
-    ObjectAnimation &binding = AnimationForObject(object);
+    ObjectRenderState &actor = state.render;
+    ObjectAnimation &binding = AnimationBinding();
     AnimationWriter writer(binding);
     AnimationChannelDecoder decoder;
-    decoder.descriptor = animation;
-    decoder.cursor = r_u32(animation + 8);
-    sint32 count = level_resources.Model(model).segment_count;
+    decoder.clip = &clip;
+    decoder.samples.Begin(clip.samples);
+    sint32 count = level_res.Model(model).seg_count;
     for (sint32 index = 0; index < count; ++index)
     {
         if (!writer.masks)
         {
-            G3DispatchFailure("animation rewind", object);
+            DispatchFailure("animation rewind", links.token.identity);
             return;
         }
-        writer.DecodeSegment(decoder, writer.masks->values[writer.mask_index]);
+        writer.DecodeSegment(decoder, writer.masks->values[writer.mask_idx]);
     }
-    w_u16(object + 0x76, 0);
+    actor.prev_pose.frame = (sint16)(0);
 }
 
-static void BuildSegmentRotation(uint32 rotation, uint32 matrix)
+void CopySegmentMatrix(MATRIX &destination, const MATRIX &source)
+{
+    // copy the scale flag too, including when a segment reuses its own slot
+    memmove(&destination, &source, sizeof(destination));
+}
+
+static void BuildSegmentRotation(const sint16 *rotation, MATRIX &matrix)
 {
     FUNCTION_MARKER(0x8005BC88, "SLUS_008.06");
-    uint32 x = (uint32)r_s16(rotation);
-    uint32 y = (uint32)r_s16(rotation + 2);
-    uint32 z = (uint32)r_s16(rotation + 4);
-    G3Function8005B8D4(x, matrix);
+    uint32 x = rotation[0];
+    uint32 y = rotation[1];
+    uint32 z = rotation[2];
+    BuildSegmentRotationX(x, matrix);
     if (y != 0)
-        RotateMatrixRowsY(y, (uint8 *)psx_addr(matrix, 18));
+        RotateMatrixRowsY(y, matrix);
     if (z != 0)
-        RotateMatrixRowsZ(z, (uint8 *)psx_addr(matrix, 12));
+        RotateMatrixRowsZ(z, matrix);
 }
 
 class SegmentRotationCursor
 {
     const SegmentRotation *current;
-    uint32 stream;
+    const SegmentRotation *end;
 
 public:
-    explicit SegmentRotationCursor(uint32 reference)
-        : current(0), stream(reference)
+    explicit SegmentRotationCursor(const SegmentRotationSource &source) : current(0), end(0)
     {
-        if (reference == PlayerLookRotations::object_reference)
+        if (source.count)
         {
-            current = game_progress.look_rotations.commands;
-            stream = 0;
+            current = source.commands;
+            end = current + source.count;
         }
     }
 
     bool Active() const
     {
-        return current != 0 || stream != 0;
+        return current != 0;
     }
 
-    void Apply(uint32 selector, uint32 output)
+    void Apply(uint32 selector, MATRIX &output)
     {
-        if (!Active())
+        if (!current || (uint32)(sint16)current->selector != selector)
             return;
-        sint32 type = current ? (sint16)current->selector : r_s16(stream + 6);
-        if ((uint32)type != selector)
-            return;
-        uint32 x = (uint32)(current ? (sint16)current->x : r_s16(stream));
-        if (x != 0)
-            RotateMatrixRowsX(x, (uint8 *)psx_addr(output, 18));
-        uint32 y = (uint32)(current ? (sint16)current->y : r_s16(stream + 2));
-        if (y != 0)
-            RotateMatrixRowsY(y, (uint8 *)psx_addr(output, 18));
-        uint32 z = (uint32)(current ? (sint16)current->z : r_s16(stream + 4));
-        if (z != 0)
-            RotateMatrixRowsZ(z, (uint8 *)psx_addr(output, 12));
-        if (current)
-        {
-            ++current;
-            if (current == game_progress.look_rotations.commands + PlayerLookRotations::count || current->selector == 0xffff)
-                current = 0;
-        }
-        else
-        {
-            stream += 8;
-            if (r_s16(stream + 6) == -1)
-                stream = 0;
-        }
+        if (current->x != 0)
+            RotateMatrixRowsX((uint32)current->x, output);
+        if (current->y != 0)
+            RotateMatrixRowsY((uint32)current->y, output);
+        if (current->z != 0)
+            RotateMatrixRowsZ((uint32)current->z, output);
+        ++current;
+        if (current == end || current->selector == 0xffff)
+            current = 0;
     }
 };
 
-void BuildAnimatedSegmentMatrices(uint32 object, uint32 descriptor, uint32 matrices, uint32 model)
+void ObjectSlot::BuildAnimatedSegments(uint32 desc, SegmentMatrixSlot dst, uint32 model)
 {
     FUNCTION_MARKER(0x800328A0, "SLUS_008.06");
-    const uint32 scratch_matrices = 0x1f8000f0;
+    ObjectRenderState &actor = state.render;
     uint32 scaled = 0;
-    uint32 animation_index = r_u16(object + 0x6e);
-    sint32 animation_count = r_s16(descriptor + 0xa);
-    SegmentRotationCursor rotations(r_u32(object + 0xa4));
-    uint32 count_bits = r_u16(descriptor + 0xa);
-    if ((sint32)animation_index >= animation_count)
-        w_u16(object + 0x6e, count_bits - 1);
-    animation_index = r_u16(object + 0x6e);
-    uint32 animations = r_u32(descriptor + 0x10);
-    uint32 animation = r_u32(animations + (animation_index << 2));
-    sint32 requested_frame = r_s16(object + 0x5e);
-    sint32 frame_count = r_s16(animation + 2);
-    uint32 frame_bits = r_u16(animation + 2);
+    uint32 scale[3];
+    uint32 anim_idx = actor.pose.animation;
+    const LevelResource &asset = *level_res.Resource(desc);
+    sint32 anim_count = asset.anim_count;
+    SegmentRotationCursor rots(actor.rot_commands);
+    uint32 count_bits = (uint16)asset.anim_count;
+    if ((sint32)anim_idx >= anim_count)
+        actor.pose.animation = (uint16)(count_bits - 1);
+    anim_idx = actor.pose.animation;
+    const AnimationClip &clip = asset.AnimationAt(anim_idx);
+    sint32 requested_frame = actor.pose.frame;
+    sint32 frame_count = clip.frame_count;
+    uint32 frame_bits = (uint16)clip.frame_count;
     if (requested_frame >= frame_count)
-        w_u16(object + 0x5e, frame_bits - 1);
-    uint32 selected = r_u16(object + 0x6e);
-    uint32 previous = r_u16(object + 0x86);
-    if (selected != previous)
-        SelectObjectAnimation(object, model, animation);
-    requested_frame = r_s16(object + 0x5e);
-    sint32 previous_frame = r_s16(object + 0x76);
-    if (requested_frame < previous_frame)
-        RewindAnimationChannels(object, model, animation);
+        actor.pose.frame = (sint16)(frame_bits - 1);
+    uint32 sel = actor.pose.animation;
+    uint32 previous = actor.prev_pose.animation;
+    if (sel != previous)
+        SelectAnimation(model, clip);
+    requested_frame = actor.pose.frame;
+    sint32 prev_frame = actor.prev_pose.frame;
+    if (requested_frame < prev_frame)
+        RewindAnimation(model, clip);
     AnimationChannelReader reader;
-    reader.descriptor = animation;
-    reader.cursor = r_u32(animation + 8);
-    reader.start_frame = r_u16(object + 0x76);
-    uint32 current_frame = r_u16(object + 0x5e);
-    ObjectAnimation &binding = AnimationForObject(object);
-    reader.end_frame = (uint16)current_frame;
+    reader.clip = &clip;
+    reader.samples.Begin(clip.samples);
+    reader.start_frame = (uint16)actor.prev_pose.frame;
+    uint32 cur_frame = (uint16)actor.pose.frame;
+    ObjectAnimation &binding = AnimationBinding();
+    reader.end_frame = (uint16)cur_frame;
     reader.index = 0;
     reader.block = binding.channels;
     AnimationMasks *masks = binding.masks;
-    uint32 mask_index = 0;
-    uint32 working = matrices;
-    current_frame = r_u16(object + 0x5e);
-    uint32 previous_matrices = r_u32(object + 0x30);
-    w_u16(object + 0x76, current_frame);
-    w_u32(object + 0x34, previous_matrices);
-    uint32 count = (uint16)level_resources.Model(model).segment_count;
-    if (count < 0x17)
-        working = scratch_matrices;
-    sint32 rotation_z = r_s16(object + 0x64);
-    w_u32(object + 0x30, working + 0x20);
-    if (rotation_z != 0 || r_u32(object + 0x60) != 0)
-        G3Function8005BD00((const uint8 *)psx_addr(object + 0x60, 6), working);
+    uint32 mask_idx = 0;
+    cur_frame = (uint16)actor.pose.frame;
+    SegmentMatrixSlot prior = actor.matrices;
+    actor.prev_pose.frame = (sint16)(cur_frame);
+    actor.prev_matrices = prior;
+    const LevelModel &geometry = level_res.Model(model);
+    uint32 count = (uint16)geometry.seg_count;
+    bool use_scratch = count < 0x17;
+    uint32 slots = geometry.seg_count > 0 ? count + 1 : 1;
+    MATRIX *transforms = use_scratch ? geometry_workspace.segs.transforms : game_progress.frame_buffers.MatrixSpan(dst, slots);
+    MATRIX &root = transforms[0];
+    sint32 rot_z = actor.pose.angles.euler.z;
+    actor.matrices = dst.Advance(1);
+    if (rot_z != 0 || actor.pose.angles.euler.x != 0 || actor.pose.angles.euler.y != 0)
+        BuildRotationMatrix(actor.pose.angles.euler.x, actor.pose.angles.euler.y, actor.pose.angles.euler.z, root);
     else
     {
-        w_u32(working + 0x10, 0x1000);
-        w_u32(working + 8, 0x1000);
-        w_u32(working, 0x1000);
-        w_u32(working + 0xc, 0);
-        w_u32(working + 4, 0);
+        ResetUnscaledRotation(root);
     }
-    if (r_s16(object + 0x6c) != 0x1000 || r_u32(object + 0x68) != 0x10001000)
+    if (actor.pose.scale.xyz.z != 0x1000 || actor.pose.scale.xyz.x != 0x1000 || actor.pose.scale.xyz.y != 0x1000)
     {
-        w_u32(0x1f800028, (uint32)r_s16(object + 0x68));
-        w_u32(0x1f80002c, (uint32)r_s16(object + 0x6a));
-        uint32 scale_z = (uint32)r_s16(object + 0x6c);
+        scale[0] = (uint32)actor.pose.scale.xyz.x;
+        scale[1] = (uint32)actor.pose.scale.xyz.y;
+        uint32 scale_z = (uint32)actor.pose.scale.xyz.z;
         scaled = 1;
-        w_u32(0x1f800030, scale_z);
-        G3Function8005ADF0((uint8 *)psx_addr(working, 18), (const uint8 *)psx_addr(0x1f800028, 12));
+        scale[2] = scale_z;
+        ScaleRotationColumns(root, scale);
     }
-    w_u32(working + 0x14, (uint32)r_s16(object + 0x58));
-    w_u32(working + 0x18, (uint32)r_s16(object + 0x5a));
-    w_u32(working + 0x1c, (uint32)r_s16(object + 0x5c));
-    uint32 output = working + 0x20;
-    sint32 segment_count = level_resources.Model(model).segment_count;
-    uint32 records = level_resources.Model(model).segments;
-    uint32 segment_index = 0;
-    if (segment_count > 0)
+    root.t[0] = actor.pose.pos.xyz.x;
+    root.t[1] = actor.pose.pos.xyz.y;
+    root.t[2] = actor.pose.pos.xyz.z;
+    sint32 seg_count = geometry.seg_count;
+    uint32 records = geometry.segs;
+    uint32 seg_idx = 0;
+    if (seg_count > 0)
     {
-        uint32 segment = records;
-        uint32 translation_end = working + 0x3c;
+        uint32 seg = records;
         do
         {
-            uint32 translation = segment + 0xc;
             if (!masks)
             {
-                G3DispatchFailure("animation segment", object);
+                DispatchFailure("animation segment", links.token.identity);
                 return;
             }
-            uint32 flags = masks->values[mask_index];
-            uint32 parent_index = (uint32)r_s16(translation + 6);
-            uint32 parent = working + (parent_index << 5) + 0x20;
-            if ((flags & 0x1c7) != 0 || rotations.Active())
+            uint32 mask = masks->values[mask_idx];
+            const ModelSegment &bone = level_res.Segment(seg);
+            MATRIX &output = transforms[seg_idx + 1];
+            MATRIX &parent_matrix = transforms[bone.parent + 1];
+            if ((mask & 0x1c7) != 0 || rots.Active())
             {
-                if ((flags & 7) != 0)
+                if ((mask & 7) != 0)
                 {
+                    sint16 angles[3];
                     for (uint32 axis = 0; axis < 3; ++axis)
                     {
-                        uint32 angle = (flags & (1u << axis)) != 0 ? reader.Read() : 0;
-                        w_u16(0x1f800010 + axis * 2, angle);
+                        uint32 angle = (mask & (1u << axis)) != 0 ? reader.Read() : 0;
+                        angles[axis] = (sint16)angle;
                     }
-                    BuildSegmentRotation(0x1f800010, output);
+                    BuildSegmentRotation(angles, output);
                 }
                 else
                 {
-                    w_u32(translation_end - 0xc, 0x1000);
-                    w_u32(translation_end - 0x14, 0x1000);
-                    w_u32(output, 0x1000);
-                    w_u32(translation_end - 0x10, 0);
-                    w_u32(translation_end - 0x18, 0);
+                    ResetUnscaledRotation(output);
                 }
-                rotations.Apply(segment_index, output);
-                if ((flags & 0x1c0) != 0)
+                rots.Apply(seg_idx, output);
+                if ((mask & 0x1c0) != 0)
                 {
                     for (uint32 axis = 0; axis < 3; ++axis)
                     {
-                        if ((flags & (0x40u << axis)) != 0)
+                        if ((mask & (0x40u << axis)) != 0)
                         {
                             uint32 value = reader.Read();
                             value = (uint32)((sint32)(value << 16) >> 14);
-                            w_u32(0x1f800028 + axis * 4, value);
+                            scale[axis] = value;
                             if (value != 0x1000)
                                 scaled = 1;
                         }
                         else
-                            w_u32(0x1f800028 + axis * 4, 0x1000);
+                            scale[axis] = 0x1000;
                     }
                     if (scaled != 0)
-                        G3Function8005ADF0((uint8 *)psx_addr(output, 18), (const uint8 *)psx_addr(0x1f800028, 12));
+                        ScaleRotationColumns(output, scale);
                 }
-                MulMatrix2((MATRIX *)psx_addr(parent, 20), (MATRIX *)psx_addr(output, 20));
-                rotations.Apply(segment_index + 0x1000, output);
-                if ((r_u32(segment) & 3) != 0)
+                MulMatrix2(&parent_matrix, &output);
+                rots.Apply(seg_idx + 0x1000, output);
+                if ((bone.flags & 3) != 0)
                 {
-                    G3Function80031A14(segment, output, output, object, scaled);
+                    actor.pose.OrientSegment(bone, output, output, scaled ? scale : 0);
                 }
-                w_u16(translation_end - 0xa, scaled);
+                SetMatrixScaleFlag(output, (uint16)scaled);
             }
             else
             {
-                for (uint32 group = 0; group < 2; ++group)
-                {
-                    uint32 offset = group * 0x10;
-                    uint32 first = r_u32(parent + offset);
-                    uint32 second = r_u32(parent + offset + 4);
-                    uint32 third = r_u32(parent + offset + 8);
-                    uint32 fourth = r_u32(parent + offset + 0xc);
-                    w_u32(output + offset, first);
-                    w_u32(output + offset + 4, second);
-                    w_u32(output + offset + 8, third);
-                    w_u32(output + offset + 0xc, fourth);
-                }
+                CopySegmentMatrix(output, parent_matrix);
             }
-            if ((flags & 0x38) != 0)
+            if ((mask & 0x38) != 0)
             {
                 for (uint32 axis = 0; axis < 3; ++axis)
                 {
                     uint32 value;
-                    if ((flags & (8u << axis)) != 0)
+                    if ((mask & (8u << axis)) != 0)
                         value = reader.Read();
                     else
-                        value = r_u16(translation + axis * 2);
-                    w_u16(0x1f800090 + axis * 2, value);
+                        value = (uint16)bone.translation.component[axis];
+                    geometry_workspace.segs.translation.component[axis] = (sint16)value;
                 }
             }
-            uint32 control0 = r_u32(parent);
-            uint32 control1 = r_u32(parent + 4);
-            xport_gte_write_control(0, control0);
-            xport_gte_write_control(1, control1);
-            uint32 control2 = r_u32(parent + 8);
-            uint32 control3 = r_u32(parent + 0xc);
-            uint32 control4 = r_u32(parent + 0x10);
-            xport_gte_write_control(2, control2);
-            xport_gte_write_control(3, control3);
-            xport_gte_write_control(4, control4);
-            if ((flags & 0x38) != 0)
-                translation = 0x1f800090;
-            xport_gte_write_data(0, r_u32(translation));
-            xport_gte_write_data(1, r_u32(translation + 4));
+            SetRotMatrix(&parent_matrix);
+            bool animated_translation = (mask & 0x38) != 0;
+            xport_gte_write_data(0, animated_translation ? geometry_workspace.segs.translation.packed[0] : bone.PackedXY());
+            xport_gte_write_data(1, animated_translation ? geometry_workspace.segs.translation.packed[1] : bone.PackedZParent());
             xport_gte_execute(0x486012);
-            w_u32(output + 0x14, xport_gte_read_data(25));
-            w_u32(output + 0x18, xport_gte_read_data(26));
-            w_u32(output + 0x1c, xport_gte_read_data(27));
-            output += 0x20;
-            uint32 x = r_u32(translation_end - 8);
-            uint32 parent_x = r_u32(parent + 0x14);
-            w_u32(translation_end - 8, x + parent_x);
-            uint32 y = r_u32(translation_end - 4);
-            uint32 parent_y = r_u32(parent + 0x18);
-            segment += 0x18;
-            w_u32(translation_end - 4, y + parent_y);
-            uint32 z = r_u32(translation_end);
-            uint32 parent_z = r_u32(parent + 0x1c);
-            w_u32(translation_end, z + parent_z);
-            translation_end += 0x20;
-            if (++mask_index == 8)
+            output.t[0] = (sint32)xport_gte_read_data(25);
+            output.t[1] = (sint32)xport_gte_read_data(26);
+            output.t[2] = (sint32)xport_gte_read_data(27);
+            for (uint32 axis = 0; axis < 3; ++axis)
+            {
+                output.t[axis] = (sint32)((uint32)output.t[axis] + (uint32)parent_matrix.t[axis]);
+            }
+            seg += 0x18;
+            if (++mask_idx == 8)
             {
                 masks = masks->next;
-                mask_index = 0;
+                mask_idx = 0;
             }
-            segment_count = level_resources.Model(model).segment_count;
-            ++segment_index;
-        } while ((sint32)segment_index < segment_count);
+            seg_count = geometry.seg_count;
+            ++seg_idx;
+        } while ((sint32)seg_idx < seg_count);
     }
-    if ((uint16)level_resources.Model(model).segment_count < 0x17)
+    if (use_scratch)
     {
-        uint32 destination = matrices;
-        w_u32(object + 0x30, destination + 0x20);
-        segment_count = level_resources.Model(model).segment_count;
-        segment_index = 0;
-        if (segment_count >= 0)
+        seg_count = geometry.seg_count;
+        seg_idx = 0;
+        if (seg_count >= 0)
         {
-            uint32 source = scratch_matrices;
+            MATRIX *saved = game_progress.frame_buffers.MatrixSpan(dst, (uint32)(seg_count + 1));
             do
             {
-                for (uint32 group = 0; group < 2; ++group)
-                {
-                    uint32 offset = group * 0x10;
-                    uint32 first = r_u32(source + offset);
-                    uint32 second = r_u32(source + offset + 4);
-                    uint32 third = r_u32(source + offset + 8);
-                    uint32 fourth = r_u32(source + offset + 0xc);
-                    w_u32(destination + offset, first);
-                    w_u32(destination + offset + 4, second);
-                    w_u32(destination + offset + 8, third);
-                    w_u32(destination + offset + 0xc, fourth);
-                }
-                destination += 0x20;
-                segment_count = level_resources.Model(model).segment_count;
-                ++segment_index;
-                source += 0x20;
-            } while (segment_count >= (sint32)segment_index);
+                CopySegmentMatrix(saved[seg_idx], transforms[seg_idx]);
+                seg_count = geometry.seg_count;
+                ++seg_idx;
+            } while (seg_count >= (sint32)seg_idx);
         }
     }
 }

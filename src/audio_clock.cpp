@@ -2,21 +2,19 @@
 #include "psx.h"
 #include "game_functions.h"
 #include "audio_clock.h"
-#include <stdio.h>
-#include <stdlib.h>
 
 /* Attach the game sequencer to the common physical field timeline */
-static const uint16 g3_audio_timer_periods[4] = {262, 131, 312, 156};
-static const uint32 g3_audio_sequencer_clocks[4] = {1092266667, 546133333, 1310720000, 655360000};
+static const uint16 audio_timer_periods[4] = {262, 131, 312, 156};
+static const uint32 audio_sequencer_clocks[4] = {1092266667, 546133333, 1310720000, 655360000};
 
-uint16 G3AudioTimerPeriod(uint32 index)
+uint16 AudioTimerPeriod(uint32 index)
 {
-    return g3_audio_timer_periods[index];
+    return audio_timer_periods[index];
 }
 
-uint32 G3AudioSequencerClock(uint32 index)
+uint32 AudioSequencerClock(uint32 index)
 {
-    return g3_audio_sequencer_clocks[index];
+    return audio_sequencer_clocks[index];
 }
 
 AudioFieldClock audio_field_clock;
@@ -55,19 +53,12 @@ void AudioFieldClock::OnField()
     polling = false;
 }
 
-void AudioFieldClock::InstallEvent(uint32 callback, uint32 interval)
+void AudioFieldClock::InstallEvent(uint32 interval)
 {
-    G3EnterCritical8008A05C();
-    if (callback != 0x80048870)
-    {
-#ifndef NDEBUG
-        fprintf(stderr, "G3 unresolved audio timer callback %08X\n", (unsigned int)callback);
-#endif
-        abort();
-    }
-    sint32 handle = OpenEvent(0xf2000001, 2, 0x1000, G3NativeAudioEvent);
+    EnterGameCriticalSection();
+    sint32 handle = OpenEvent(0xf2000001, 2, 0x1000, NativeAudioEvent);
     SetEvent((uint32)handle);
     EnableEvent(handle);
     Start(interval);
-    G3ExitCritical8008A03C();
+    ExitGameCriticalSection();
 }

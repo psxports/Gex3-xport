@@ -1,9 +1,9 @@
-#ifndef G3_ARCHIVE_QUEUE_H
-#define G3_ARCHIVE_QUEUE_H
+#ifndef ARCHIVE_QUEUE_H
+#define ARCHIVE_QUEUE_H
 
 #include "xport.h"
 
-struct G3ArchiveRequest
+struct ArchiveRequest
 {
     uint8 *input;
     uint32 input_capacity;
@@ -15,14 +15,16 @@ struct G3ArchiveRequest
     uint32 expected_checksum;
     uint32 checksum_mode;
     uint32 packed_bytes;
+
+    bool ReadBigfile() const;
 };
 
-struct G3ArchiveQueueState
+struct ArchiveQueueState
 {
-    G3ArchiveRequest requests[4];
-    G3ArchiveRequest *current;
-    uint32 consumer_index;
-    uint32 producer_index;
+    ArchiveRequest requests[4];
+    ArchiveRequest *current;
+    uint32 consumer_idx;
+    uint32 producer_idx;
     uint32 checksum;
     uint32 checksum_cursor;
     uint32 receive_pending;
@@ -35,16 +37,17 @@ struct G3ArchiveQueueState
     uint32 unpack_pending;
     uint32 unpack_remaining;
 
-    uint32 QueueRead(uint32 sector_offset, uint8 *output, uint32 capacity, uint32 sectors, uint32 checksum_mode, uint32 expected_checksum, uint32 packed_bytes);
-    uint32 QueueFileSectors(const uint8 *filename, uint32 sector, uint8 *destination, uint32 mode);
+    uint32 ReinitializeFileIo();
+    uint32 ClearPending();
     uint32 QueueRawSectors(uint32 sector_offset, uint8 *input, uint32 capacity, uint32 sectors);
     uint32 QueueBarrier();
     void CompleteRequest();
-    uint32 Pump();
-    uint32 RequestStatus(uint32 request);
-    uint32 ClearPending();
     uint32 ChecksumSectors(uint32 mode, uint32 sectors);
+    uint32 Pump();
+    uint32 QueueRead(uint32 sector_offset, uint8 *output, uint32 capacity, uint32 sectors, uint32 checksum_mode, uint32 expected_checksum, uint32 packed_bytes);
+    uint32 QueueFileSectors(const uint8 *filename, uint32 sector, uint8 *destination, uint32 mode);
     uint32 UnpackStream(uint32 bytes, uint32 margin);
+    uint32 RequestStatus(uint32 request);
 
     void Initialize()
     {
@@ -62,8 +65,8 @@ struct G3ArchiveQueueState
             requests[index].checksum_mode = 0;
             requests[index].packed_bytes = 0;
         }
-        consumer_index = 0;
-        producer_index = 0;
+        consumer_idx = 0;
+        producer_idx = 0;
         checksum = 0;
         checksum_cursor = 0;
         receive_pending = 0;
@@ -78,6 +81,6 @@ struct G3ArchiveQueueState
     }
 };
 
-extern G3ArchiveQueueState archive_queue;
+extern ArchiveQueueState archive_queue;
 
 #endif

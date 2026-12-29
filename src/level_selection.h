@@ -3,52 +3,81 @@
 
 #include "xport.h"
 
-const uint8 *G3LevelName(uint32 index);
-sint16 G3LevelTitleToken(uint32 index);
-sint16 G3LevelSaveLabelToken(uint32 index);
-sint16 G3LevelObjectiveToken(uint32 level, uint32 field);
-uint16 G3LevelCategory(uint32 index);
-uint16 G3LevelIconNumber(uint32 index);
-sint16 G3LevelVoiceKey(uint32 index);
-sint16 G3LevelVoiceDivisor(uint32 index);
-sint16 G3LevelCompletionVoiceKey(uint32 index);
+struct LevelDescriptor
+{
+    const char *name;
+    sint16 title_token;
+    sint16 objective_tokens[5];
+    uint16 category;
+    uint16 icon_number;
+    sint16 voice_key;
+    sint16 voice_divisor;
+    sint16 completion_voice_key;
+
+    static const LevelDescriptor *Find(uint32 index);
+    static const uint8 *Title(uint32 level, uint32 *text_address = 0, uint32 *count = 0);
+    static uint32 Category(uint32 level);
+};
+
+const uint8 *LevelName(uint32 index);
+sint32 FindLevelIndex(const uint8 *name);
+sint16 LevelSaveLabelToken(uint32 index);
+uint16 LevelIconNumber(uint32 index);
+
+struct BonusLevelCode
+{
+    uint32 row;
+    const char *flag;
+
+    static const BonusLevelCode &ForLevel(uint32 level, uint32 variant);
+};
+
+const uint8 *VaultFlag(uint32 level);
 
 class LevelSelection
 {
-    uint16 selected_row;
+    uint16 sel_row;
     uint32 replay_cycle;
     uint8 cave_name[12];
     uint8 cave_root[8];
     uint8 fly_name[8];
     uint8 fly_root[4];
-    uint8 *TransitionRegion(uint32 address, uint32 *remaining);
+    bool ValidTransition(const uint8 *root, const uint8 *name) const;
 
 public:
-    uint8 *TransitionString(uint32 address);
-    uint8 *TransitionSpan(uint32 address, uint32 bytes);
-    bool OwnsTransitionStringAddress(uint32 address) const;
-    bool TouchesTransitionStrings(uint32 address, uint32 bytes) const;
-    uint32 cave_root_address;
-    uint32 cave_name_address;
-    uint32 fly_root_address;
-    uint32 fly_name_address;
+    uint32 ReturnToCaveOrFly(uint32 selection, uint32 guest_stack);
 
-    void Initialize() { selected_row = 0; }
-    void InitializeTransitionAddresses()
+private:
+public:
+    enum Destination
     {
-        cave_root_address = 0x8009d67c;
-        cave_name_address = 0x8009d670;
-        fly_root_address = 0x8009d694;
-        fly_name_address = 0x8009d68c;
-        const uint8 initial_cave_name[12] = "gexcave6";
-        const uint8 initial_cave_root[8] = "gexcave";
-        const uint8 initial_fly_name[8] = "fly77";
-        const uint8 initial_fly_root[4] = "fly";
-        for (uint32 i = 0; i < 12; ++i) cave_name[i] = initial_cave_name[i];
-        for (uint32 i = 0; i < 8; ++i) { cave_root[i] = initial_cave_root[i]; fly_name[i] = initial_fly_name[i]; }
-        for (uint32 i = 0; i < 4; ++i) fly_root[i] = initial_fly_root[i];
+        Cave,
+        Fly
+    };
+
+private:
+    sint32 PrepareArchiveNames(const uint8 *root, const uint8 *level_name);
+
+public:
+    uint32 EnterByIndex(uint32 index, uint32 guest_stack);
+    uint32 StartNextReplay(uint32 guest_stack);
+    uint32 EnterDestination(Destination destination, uint32 guest_stack);
+
+    void Initialize()
+    {
+        sel_row = 0;
     }
-    void InitializeReplayCycle() { replay_cycle = 0xffffffff; }
+
+    void InitializeDestinations();
+
+    void InitializeReplayCycle()
+    {
+        replay_cycle = 0xffffffff;
+    }
+
+    uint32 EnterLevel(const uint8 *root, uint8 *name, uint32 guest_stack);
+    uint32 RowPosition(uint32 selection, uint32 count);
+
     uint32 NextReplayLevel()
     {
         static const uint8 levels[3] = {0, 13, 3};
@@ -57,9 +86,10 @@ public:
             replay_cycle = 0;
         return levels[replay_cycle];
     }
-    uint32 Update(uint32 incoming_second_glyph, uint32 incoming_third_glyph, uint32 guest_stack);
+
     uint32 Advance(uint32 count);
-    uint32 RowPosition(uint32 selection, uint32 count);
+    uint32 Update(uint32 incoming_fmt_arg1, uint32 incoming_fmt_arg2, uint32 guest_stack);
+    uint32 InitializeStartupLevel();
 };
 
 extern LevelSelection level_selection;

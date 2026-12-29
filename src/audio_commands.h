@@ -1,9 +1,9 @@
-#ifndef G3_AUDIO_COMMANDS_H
-#define G3_AUDIO_COMMANDS_H
+#ifndef AUDIO_COMMANDS_H
+#define AUDIO_COMMANDS_H
 
 #include "xport.h"
 
-struct G3AudioCommand
+struct AudioCommand
 {
     enum Kind
     {
@@ -18,28 +18,25 @@ struct G3AudioCommand
         KeyOff = 8
     };
 
-    uint8 kind;
+    Kind kind;
     uint8 volume;
     uint8 pan;
-    uint8 reserved_03;
-    uint32 handle;
-    uint32 data;
     uint16 option;
-    uint16 reserved_0e;
+    uint32 handle;
 
     uint32 Execute() const;
 };
 
-struct G3AudioCommandQueue
+struct AudioCommandQueue
 {
-    G3AudioCommand entries[32];
+    AudioCommand entries[32];
     uint8 head;
     uint8 tail;
     uint16 count;
 
     uint32 FindHandle(uint32 handle);
-    uint32 FindSound(uint32 sound, uint32 *third_glyph);
-    void Enqueue(G3AudioCommand::Kind command, uint32 volume, uint32 pan, uint32 handle, uint32 data, uint32 option);
+    uint32 FindSound(uint32 sound, uint32 *mixer_token_out);
+    void Enqueue(AudioCommand::Kind command, uint32 volume, uint32 pan, uint32 handle, uint32 option);
     void Drain();
 };
 
