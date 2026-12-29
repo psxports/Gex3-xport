@@ -40,8 +40,14 @@ typedef uint32 (*StatefulLevelEvent)(ObjectSlot *event_slot, GameProgress *game,
 struct LevelBehaviorDefinition
 {
     char name[9];
+    uint32 code_bytes;
     NativeLevelEvent native_event;
     StatefulLevelEvent stateful_event;
+
+    uint32 AlignedSize() const
+    {
+        return (code_bytes + 3) & ~3u;
+    }
 };
 
 // copied bindings keep the same state through nested dispatch and registry changes
@@ -109,7 +115,6 @@ struct LevelEventEntry
 
 class LevelCodeRegistry
 {
-    static const uint32 rec_bytes = 24;
     static const uint32 builtin_count = 15;
     LevelEventEntry *entries;
     LevelEventEntry *active;
