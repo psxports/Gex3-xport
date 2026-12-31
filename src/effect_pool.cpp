@@ -5,6 +5,7 @@
 #include "object_pool.h"
 #include "psx.h"
 #include "game_functions.h"
+#include "hd.h"
 
 void EffectPool::DetachArchive(const LoadedArchiveFile &file)
 {
@@ -69,6 +70,7 @@ uint32 EffectPool::Reset(uint32 storage)
     }
     for (uint32 i = 0; i < effect_capacity; ++i)
     {
+        hd_effect_reset(i);
         EffectListNode &node = effects[i].links;
         node.effect = &effects[i];
         node.address = storage + 0x2c10 + i * 0x78;
@@ -108,6 +110,7 @@ EffectState *EffectPool::AllocateEffect()
         EffectState empty = {0};
         empty.links = *node;
         *node->effect = empty;
+        hd_effect_reset((uint32)(node->effect - effects));
         return node->effect;
     }
     return 0;

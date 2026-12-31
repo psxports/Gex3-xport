@@ -103,20 +103,9 @@ uint32 GameProgress::DrawFrameDiagnostics(uint32 guest_stack)
         operands.fmt_arg2 = LevelBindings::root;
         if ((main_flags & 4) != 0)
         {
-            uint32 idle = pacing.disp_wait;
-            if (idle != 0)
-            {
-                uint32 numerator = idle * 100;
-                sint64 product = (sint64)(sint32)numerator * 0x7dd493ad;
-                operands.fmt_arg2 = (uint32)((uint64)product >> 32);
-                operands.fmt_arg0 = (uint32)((sint32)numerator / 33333);
-                PrintDiagnostic(" idle %d pct\n", operands);
-            }
-            else
-                PrintDiagnostic(" idle zero\n", operands);
             operands.fmt_arg2 = LevelBindings::root;
             operands.fmt_arg0 = pacing.draw_elapsed;
-            PrintDiagnostic(" draw %d\n", operands);
+            PrintDiagnostic(" draw %d fields\n", operands);
             operands.fmt_arg2 = LevelBindings::root;
             operands.fmt_arg0 = render_stage;
             PrintDiagnostic(" calc %d\n", operands);

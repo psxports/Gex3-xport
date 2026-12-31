@@ -1,7 +1,9 @@
 #include "xport.h"
-#include "psx.h"
+#include "psx_gpu.h"
+#include <stdio.h>
 #include "psx_spu.h"
 #include "game_functions.h"
+#include "hd.h"
 #include "script_suspension.h"
 #include "voice_stream.h"
 #include "archive_queue.h"
@@ -31,7 +33,6 @@ uint32 MainState::Start(uint32 guest_stack)
     InitGeom();
     SetGeomOffset(0x100, 0x78);
     SetGeomScreen(0x140);
-    game_progress.clock.Start();
     game_text_state.Initialize();
     player_lifecycle.asset.LoadObject((const uint8 *)"\\g3\\object\\gex\\gex.drm", frame);
     player_lifecycle.asset.InitializeState();
@@ -39,7 +40,6 @@ uint32 MainState::Start(uint32 guest_stack)
     player_lifecycle.ground_query = SavedGroundQuery();
     player_lifecycle.default_slot.state.render.resource = player_lifecycle.asset.file.address;
     VSyncCallback(VBlankCallback);
-    DrawSyncCallback(DrawCompleteCallback);
     game_progress.InitializeControllers();
     if ((game_progress.system_flags & 0x1000) == 0)
     {
@@ -112,6 +112,7 @@ uint32 MainState::LoadLevel(uint32 guest_stack)
     if ((game_progress.system_flags & 0x1000) == 0)
         audio_state.LoadLevelAudio(game_progress.level_archive_base, frame);
     game_progress.replay_input.LoadLevel(frame);
+    hd_release_models();
     game_progress.LoadLevel(frame);
     game_text_state.SelectFontTexture(game_progress.level_bindings.Level().font_name);
     if ((sint32)(sint16)game_progress.session_mode == 2)
@@ -135,7 +136,7 @@ uint32 MainState::ShowWarning(uint32 guest_stack)
     warning.ReadFile((const uint8 *)"\\g3\\game\\psx\\warning.tim", frame);
     warning.file.UploadTim(0, 0, 0);
     game_progress.mempack.Pop();
-    game_progress.pacing.elapsed_fields = 0;
+    game_progress.pacing.warning_start = (uint32)xport_frame();
     this->current = 5;
     return 5;
 }
@@ -143,7 +144,7 @@ uint32 MainState::ShowWarning(uint32 guest_stack)
 uint32 MainState::WaitForWarning(uint32)
 {
     FUNCTION_MARKER(0x8002e8f4, "SLUS_008.06");
-    if (game_progress.pacing.elapsed_fields >= 151)
+    if ((uint32)xport_frame() - game_progress.pacing.warning_start >= 151)
     {
         this->current = 6;
         this->movie_idx = 0;
@@ -201,10 +202,16 @@ uint32 GameProgress::RunMainLoop(uint32 guest_stack)
     FUNCTION_MARKER(0x8002ebe8, "SLUS_008.06");
     uint32 frame = guest_stack - 0x38;
     this->ResetRuntimeState();
-    sint32 event = OpenEvent(0xf0000010, 0x1000, 0x1000, NativeMainEvent);
-    EnableEvent(event);
     this->mempack.Init();
-    archive_directory.LoadDirectory("\\BIGFILE.DAT;1");
+    if (!archive_directory.LoadDirectory())
+    {
+#ifndef NDEBUG
+        fprintf(stderr, "Cannot read DATA/BIGFILE.DAT directory\n");
+#else
+        xport_message_error("Gex 3", "Cannot read the DATA/BIGFILE.DAT directory.");
+#endif
+        return 1;
+    }
     this->prev_level = 0xff;
     this->cur_level = 0xff;
     this->main_flags = 0;
@@ -214,14 +221,63 @@ uint32 GameProgress::RunMainLoop(uint32 guest_stack)
     level_selection.InitializeStartupLevel();
     this->startup_reset_word = 0;
     main_state.Initialize();
-    uint32 exiting;
-    do
+    psx_native_set_vblank_present(0);
+    FrameClock clock;
+    clock.Reset(xport_frame());
+    hd_camera.enabled = xport_hd != 0;
+    while (!main_state.exit_requested)
     {
-        uint32 state = main_state.current;
-        main_state.Invoke(frame);
-        exiting = main_state.exit_requested;
-        main_state.previous = state;
-    } while (exiting == 0);
+        xport_poll();
+        psx_native_poll_events();
+        uint64 now = xport_frame();
+        bool playing = main_state.current == 2;
+        bool reset = false;
+        uint32 due = playing ? clock.Begin(now, reset) : 1;
+        if (reset)
+            hd_reset_history();
+        if (due && hd_camera.enabled != (xport_hd != 0))
+        {
+            hd_camera.enabled = xport_hd != 0;
+            hd_reset_history();
+            clock.Reset(now);
+            due = 1;
+            reset = true;
+        }
+        gpu_set_raster(!playing || !hd_camera.enabled);
+        for (uint32 step = 0; step < due; ++step)
+        {
+            uint32 state = main_state.current;
+            uint32 mode = play_mode;
+            uint32 level = cur_level;
+            bool restart = playing && (game_flags & 0x40000) != 0;
+            main_state.Invoke(frame);
+            main_state.previous = state;
+            if (reset || restart || !playing || main_state.current != state || mode != play_mode || level != cur_level || main_state.exit_requested)
+            {
+                clock.Reset(xport_frame());
+                hd_reset_history();
+                break;
+            }
+            clock.Commit();
+        }
+        if (playing && hd_camera.enabled && hd_camera.valid && main_state.current == 2)
+        {
+            float fraction = xport_frame_fract(&now);
+            float phase = clock.Phase(now, fraction);
+            hd_camera.Sample(phase);
+            if (!hd_present(hd_camera.output, phase))
+                break;
+        }
+        else if (gpu_get_raster())
+        {
+            if (!gpu_present())
+                break;
+            xport_present_complete();
+        }
+    }
+    gpu_set_raster(1);
+    hd_release_models();
+    hd_release_frame();
     ShutdownGame();
     return 0;
 }

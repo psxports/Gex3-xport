@@ -49,16 +49,9 @@ struct MonsterMotionSample
 };
 
 void EmptyMainState();
-uint32 IgnoreMainEvent(void);
-/* SLUS_008.06:8008ADB0 uses CdPosToInt with a mapped CdlLOC */
-/* SLUS_008.06:8008AC28 uses native CdGetSector with a bounded output span */
-uint32 ReadGameRootCounter(uint32 counter);
 void VBlankCallback(void);
-void DrawCompleteCallback(void);
 uint32 EnterGameCriticalSection(void);
 void ExitGameCriticalSection(void);
-uint32 SetGameRootCounter(uint32 counter, uint32 target, uint32 mode);
-uint32 StartGameRootCounter(uint32 counter);
 struct BurroState;
 struct CamelState;
 struct BarrelProfile;
@@ -88,7 +81,6 @@ struct AnglePair
 
 AnglePair FixedCosineAndSine(uint32 angle);
 uint32 ApplyVoiceEnvelope(uint32 voice, uint32 attack, uint32 decay, uint32 sustain, uint32 release, uint32 level, uint32 attack_mode, uint32 sustain_mode, uint32 release_mode);
-uint32 StopGameRootCounter(uint32 counter);
 /* SLUS_008.06:8008BEA8 uses SpuWrite with the original clamp and mapped source span */
 uint32 SetGameReverbMode(uint32 mode);
 void SetGameReverbDepth(uint32 left, uint32 right);
@@ -326,10 +318,5 @@ struct GuyAnimation
 void MonsterProjectSeparation(sint16 *output, const sint16 *vector, const sint16 *normal);
 void MstrdbgExtraAnimationDiagnostic(uint32 name);
 void MstrdbgProjectSeparation(sint16 *output, const sint16 *vector, const sint16 *normal);
-// Native module and event routing services
-sint32 NativeMainEvent(void);
-sint32 NativeClockEvent(void);
-
-sint32 NativeAudioEvent(void);
 
 #endif

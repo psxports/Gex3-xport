@@ -1472,8 +1472,8 @@ void HankActor::SelectAnimation(uint32 animation, uint32 preserve)
 uint32 HankActor::UpdateAnimation(uint32 selector)
 {
     FUNCTION_MARKER(0x00002a1c, "G3L_33");
-    uint32 flags = render.render_flags;
-    render.render_flags = flags & 0xffffffef;
+    uint32 flags = render.event_flags;
+    render.event_flags = flags & 0xffffffef;
     render.AdvanceAnimationByDistanceOrTime((uint32)(sint16)selector);
     HankAnimation *script = behavior.GetAnimationList();
     if (script == 0 || script->sequences == 0)
@@ -1496,7 +1496,7 @@ uint32 HankActor::UpdateAnimation(uint32 selector)
             }
         }
     }
-    flags = render.render_flags;
+    flags = render.event_flags;
     if ((flags & 0x10) == 0)
         script->completed = 0;
     else
@@ -1570,7 +1570,7 @@ uint32 HankActor::AnimationReady()
     HankAnimation *script = behavior.GetAnimationList();
     if (script != 0 && script->sequences != 0)
         return (uint32)script->completed;
-    return render.render_flags & 0x10;
+    return render.event_flags & 0x10;
 }
 
 void HankActor::FinishAnimation()

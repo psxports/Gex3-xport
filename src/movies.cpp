@@ -123,7 +123,6 @@ uint32 MainState::PlayMovie(uint32 guest_stack)
         game_progress.level_bindings.level_status = LevelBindings::NoLevel;
     }
     (uint32) DrawSync(0);
-    VSync(0);
     if (index != 0)
         PlayFullscreenMovie(movie);
     game_progress.mempack.Pop();

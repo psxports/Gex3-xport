@@ -65,11 +65,9 @@ typedef char ArchiveEntrySize[sizeof(ArchiveDirectoryEntry) == 24 ? 1 : -1];
 struct ArchiveDirectoryState
 {
     uint32 count;
-    uint32 sector_base;
     ArchiveDirectoryEntry entries[342];
-    char bigfile_path[260];
 
-    void LoadDirectory(const char *filename);
+    bool LoadDirectory();
     uint32 FileBytes(const uint8 *filename);
 
     uint32 FileSector(const uint8 *filename);
@@ -79,7 +77,6 @@ struct ArchiveDirectoryState
     void Initialize()
     {
         count = 0;
-        sector_base = 0;
         ArchiveDirectoryEntry empty = {0};
         for (uint32 index = 0; index < 342; ++index)
         {

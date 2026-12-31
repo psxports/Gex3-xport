@@ -4,6 +4,7 @@
 #include "object_pool.h"
 #include "psx.h"
 #include "game_functions.h"
+#include "hd.h"
 #include "script_suspension.h"
 
 typedef char ScreenBlendSizeCheck[sizeof(ScreenBlendPacket) == 28 && sizeof(POLY_F4) == 24 ? 1 : -1];
@@ -242,6 +243,7 @@ uint32 GameProgress::SubmitTransitionDrawArea(uint32 x0, uint32 y0, uint32 x1, u
     area.w = (sint16)(x1 - x0);
     area.h = (sint16)(y1 - y0);
     area.y = (sint16)(origin + y0);
+    hd_wipe(x0, y0, x1, y1);
     DR_AREA *draw_area = this->frame_buffers.Packets<DR_AREA>(packet);
     SetDrawArea(draw_area, &area);
     uint32 count = this->ordering_bucket_count;

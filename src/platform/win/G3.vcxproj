@@ -199,6 +199,8 @@
     <ClCompile Include="..\..\camera_timed.cpp"><CompileAs>CompileAsCpp</CompileAs></ClCompile>
     <ClCompile Include="..\..\animation_channel.cpp"><CompileAs>CompileAsCpp</CompileAs></ClCompile>
     <ClCompile Include="..\..\display.cpp"><CompileAs>CompileAsCpp</CompileAs></ClCompile>
+    <ClCompile Include="..\..\hd.cpp"><CompileAs>CompileAsCpp</CompileAs></ClCompile>
+    <ClCompile Include="..\..\hd_models.cpp"><CompileAs>CompileAsCpp</CompileAs></ClCompile>
     <ClCompile Include="..\..\movies.cpp"><CompileAs>CompileAsCpp</CompileAs></ClCompile>
     <ClCompile Include="..\..\frame_diagnostics.cpp"><CompileAs>CompileAsCpp</CompileAs></ClCompile>
     <ClCompile Include="..\..\text_render.cpp"><CompileAs>CompileAsCpp</CompileAs></ClCompile>
@@ -247,6 +249,7 @@
     <ClInclude Include="..\..\mempack.h" />
     <ClInclude Include="..\..\game_random.h" />
     <ClInclude Include="..\..\game_progress.h" />
+    <ClInclude Include="..\..\hd.h" />
     <ClInclude Include="..\..\sound_effect.h" />
     <ClInclude Include="..\..\script_records.h" />
     <ClInclude Include="..\..\script_suspension.h" />

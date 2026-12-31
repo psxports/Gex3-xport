@@ -249,9 +249,8 @@ uint32 AudioState::StartMixer(uint16 timer_mode)
     mix.reverb = 0;
     if (timer < 4)
     {
-        timer = mix.timer_mode;
-        uint32 period = AudioTimerPeriod(timer);
-        audio_field_clock.InstallEvent(period);
+        uint32 period = AudioSequencePeriod(timer);
+        audio_field_clock.Start(period);
     }
     Mixer().flags = 0;
     ExitGameCriticalSection();
@@ -330,10 +329,6 @@ uint32 AudioState::Shutdown()
 {
     EnterGameCriticalSection();
     audio_field_clock.Stop();
-    uint32 event = audio_field_clock.Event();
-    DisableEvent((sint32)event);
-    event = audio_field_clock.Event();
-    CloseEvent((sint32)event);
     uint32 flags = Mixer().flags;
     Mixer().flags = (uint16)(flags | 2);
     ExitGameCriticalSection();

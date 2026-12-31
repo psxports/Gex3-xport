@@ -1,6 +1,7 @@
 #include "xport.h"
 #include "psx.h"
 #include "game_functions.h"
+#include "hd.h"
 
 typedef char EffectPacketSizeCheck[sizeof(POLY_F3) == 20 && sizeof(LINE_F3) == 24 && sizeof(POLY_G3) == 28 && sizeof(POLY_FT3) == 32 && sizeof(POLY_FT4) == 40 ? 1 : -1];
 
@@ -9,6 +10,7 @@ void EffectPool::Draw(uint32 order_table, uint32 guest_stack)
     FUNCTION_MARKER(0x80042acc, "SLUS_008.06");
     uint32 frame = guest_stack - 0x60;
     uint32 context = game_progress.frame_buffers.active_packets;
+    hd_effect_boundary(true);
     EffectListNode *node = active_effects.next;
     uint32 packet = game_progress.frame_buffers.Page(context).next;
     const MATRIX &view = game_progress.camera_matrices.projection;
@@ -43,7 +45,8 @@ void EffectPool::Draw(uint32 order_table, uint32 guest_stack)
                 SetRotMatrix(&projected);
                 SetTransMatrix(&projected);
                 flags = effect_state.flags;
-                uint16 scaled[3][3];
+                uint16 scaled[4][3];
+                uint32 uv[4] = {};
                 if ((flags & 0x12000) != 0)
                 {
                     uint32 scale_axis = (flags & 0x2000) != 0 ? 1 : 2;
@@ -95,6 +98,10 @@ void EffectPool::Draw(uint32 order_table, uint32 guest_stack)
                 {
                     for (uint32 vertex = 0; vertex < 3; ++vertex)
                     {
+                        for (uint32 axis = 0; axis < 3; ++axis)
+                        {
+                            scaled[vertex][axis] = effect_state.vertices[vertex].coord[axis];
+                        }
                         xport_gte_write_data(vertex * 2, effect_state.vertices[vertex].PackedXY());
                         xport_gte_write_data(vertex * 2 + 1, effect_state.vertices[vertex].PackedZ());
                     }
@@ -155,11 +162,18 @@ void EffectPool::Draw(uint32 order_table, uint32 guest_stack)
                                 sint32 y = (sint16)effect_state.vertices[3].coord[1];
                                 scaled_y = (uint16)((y * (sint16)effect_state.vertices[2].coord[2]) >> 12);
                             }
+                            scaled[3][0] = scaled_x;
+                            scaled[3][1] = scaled_y;
+                            scaled[3][2] = scaled_z;
                             xport_gte_write_data(0, scaled_x | ((uint32)scaled_y << 16));
                             xport_gte_write_data(1, scaled_z);
                         }
                         else
                         {
+                            for (uint32 axis = 0; axis < 3; ++axis)
+                            {
+                                scaled[3][axis] = effect_state.vertices[3].coord[axis];
+                            }
                             xport_gte_write_data(0, effect_state.vertices[3].PackedXY());
                             xport_gte_write_data(1, effect_state.vertices[3].PackedZ());
                         }
@@ -225,6 +239,12 @@ void EffectPool::Draw(uint32 order_table, uint32 guest_stack)
                             quad->p[0].uv.u = (uint8)(right0 ^ left0);
                             quad->p[2].uv.u = (uint8)(right1 ^ left1);
                         }
+                        for (uint32 v = 0; v < 4; ++v)
+                        {
+                            uv[v] = quad->p[v].uv.u | (quad->p[v].uv.v << 8);
+                        }
+                        uv[0] |= texture.uv[0] & 0xffff0000;
+                        uv[1] |= texture.uv[1] & 0xffff0000;
                         quad->rgbc.rgbc = effect_state.color_command;
                         link_depth = (uint32)depth;
                         packet_size = 0x28;
@@ -277,6 +297,10 @@ void EffectPool::Draw(uint32 order_table, uint32 guest_stack)
                             triangle->p[1].uv.u = (uint8)(value);
                             value = (uint8)texture.uv[2] == min_u ? max_u : min_u;
                             triangle->p[2].uv.u = (uint8)(value);
+                        }
+                        for (uint32 v = 0; v < 3; ++v)
+                        {
+                            uv[v] = triangle->p[v].uv_attr;
                         }
                         triangle->rgbc.rgbc = effect_state.color_command;
                         link_depth = (uint32)depth;
@@ -334,6 +358,8 @@ void EffectPool::Draw(uint32 order_table, uint32 guest_stack)
                         link_depth = (uint32)depth;
                     }
                 }
+                if ((flags & 1) || !(flags & 0x20000))
+                    hd_effect((uint32)(&effect_state - effects), matrix, scaled, (flags & 1) ? uv : 0, (flags & 9) == 9 ? 4 : 3, effect_state.color_command, link_depth);
                 uint32 entry = order_table + (link_depth << 2);
                 uint32 previous = game_progress.frame_buffers.Bucket(entry);
                 *header = (previous & 0xffffff) | tag;
@@ -348,4 +374,5 @@ void EffectPool::Draw(uint32 order_table, uint32 guest_stack)
         node = next;
     }
     game_progress.frame_buffers.Page(context).next = packet;
+    hd_effect_boundary(false);
 }

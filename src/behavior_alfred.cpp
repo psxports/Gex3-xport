@@ -117,7 +117,7 @@ uint32 AlfredState::SpeechFrame(ObjectSlot *event_slot)
     if (phase != 3 || voice_stream.mode != 2 || count == 0)
         return 0;
     ObjectSlot::Checked(event_slot).state.render.rot_commands.Bind(rots);
-    uint32 now = game_progress.pacing.elapsed_fields;
+    uint32 now = (uint32)xport_frame();
     uint32 start = voice_stream.started_field;
     uint32 index = ((now - start) >> 1) + 1;
     if ((sint32)index < 0)

@@ -1078,26 +1078,6 @@ struct FollowCamera
 typedef char FollowCameraLayout[offsetof(FollowCamera, target) == 12 && offsetof(FollowCamera, prev_target) == 18 ? 1 : -1];
 typedef char CameraPoseLayout[sizeof(CameraPose) == 24 && offsetof(CameraPose, angles) == 12 && offsetof(CameraPose, distance) == 20 ? 1 : -1];
 
-struct GameClock
-{
-    uint32 initialized;
-    uint32 high;
-    uint32 event;
-
-    void OnCounter();
-    void Stop();
-    uint32 Start();
-    uint32 ElapsedDrawTime(uint32 timestamp);
-    uint32 ElapsedMicroseconds(uint32 timestamp);
-
-    void Clear()
-    {
-        initialized = 0;
-        high = 0;
-        event = 0;
-    }
-};
-
 struct LevelBindings
 {
     static const uint32 root = 0x800a3db4;
@@ -1126,33 +1106,9 @@ struct LevelBindings
 
 struct FramePacing
 {
-    enum DrawTarget
-    {
-        idle,
-        timing
-    };
-
-    enum Page
-    {
-        no_page,
-        first_page,
-        second_page
-    };
-
-    DrawTarget draw;
-    Page pending;
-    uint32 draw_start;
     uint32 draw_elapsed;
-    uint32 disp_wait;
     uint32 render_frames;
-    uint32 disp_fields;
-    uint32 elapsed_fields;
-
-    void ArmDraw();
-    void QueueDisplay(uint32 index);
-    void PollDraw() const;
-    void PollDisplay() const;
-    static void ShowPage(FrameBuffers &buffers, Page page);
+    uint32 warning_start;
 };
 
 struct TerrainFog
@@ -1943,7 +1899,6 @@ public:
     LinePlaneHandler line_plane_callback;
     NearestPointHandler nearest_point_callback;
     uint32 render_stage;
-    GameClock clock;
     MemPack mempack;
     LevelAllocations level_allocations;
     LevelBindings level_bindings;
@@ -2042,10 +1997,8 @@ public:
     Vector3sAux path_distance_result;
     void RenderFrameScreenEffect();
     void RenderFrame(uint32 guest_stack);
-    void WaitDrawCompletion();
     uint32 camera_target_res;
     uint32 camera_secondary_reference;
-    void WaitDisplay();
     void SubmitFrame();
     void PresentFrame(uint32 guest_stack);
     uint32 RestartLevelIfRequested(uint32 guest_stack);
@@ -2199,14 +2152,11 @@ public:
 
     void Initialize();
     uint32 DrawLevelObjectives(uint32 guest_stack);
-    uint32 OnVBlank();
     void ClearScriptedControls();
     void ClearRawControls();
-    uint32 OnDrawComplete();
     uint32 SelectTransitionSequence();
     uint32 ShowLoadingImage(const uint8 *filename, uint32 guest_stack);
     uint32 RunMainLoop(uint32 guest_stack);
-    void StopCallbacksAndClock(void);
     uint32 IntersectLinePlane(uint16 *output, const sint16 *start, const sint16 *end, const sint16 *normal, uint32 plane);
     uint32 FindNearestPoint(uint16 *output, const sint16 *start, const sint16 *end, const sint16 *point);
     void ShutdownGame();

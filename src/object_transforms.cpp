@@ -1,6 +1,7 @@
 #include <string.h>
 
 #include "game_functions.h"
+#include "hd.h"
 #include "psx.h"
 
 typedef char SegmentTranslationOffset[offsetof(MATRIX, t) == 20 ? 1 : -1];
@@ -706,6 +707,7 @@ uint32 PlayerLifecycle::DrawPlayerProps(const MATRIX &scene, ObjectSlot &parent,
             actor.prev_matrices = saved;
             actor.SetObjectLightMatrices(0);
             uint32 saved_packets = packets;
+            hd_capture_actor(actor, level_res.Resource(actor.resource)->ModelEntry((uint32)actor.model_idx), 0, slot + 1);
             actor.RenderProjectedModel(scene, saved_packets, order_table, 0, 0x2710, frame, 0);
         }
         else
@@ -721,6 +723,7 @@ uint32 PlayerLifecycle::DrawPlayerProps(const MATRIX &scene, ObjectSlot &parent,
             actor.light_idx = parent_actor.light_idx;
             actor.SetObjectLightMatrices(&temporary);
             uint32 saved_packets = packets;
+            hd_capture_actor(actor, model, &temporary, slot + 1);
             actor.RenderProjectedModel(scene, saved_packets, order_table, 0, 0x2710, frame, &temporary);
             if (game_progress.model_reflection_plane == 0)
                 continue;

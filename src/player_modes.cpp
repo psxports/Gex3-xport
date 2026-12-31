@@ -511,7 +511,7 @@ uint32 PlayerLifecycle::UpdateVoiceAndLaunchRotations(ObjectSlot *event_slot)
         uint32 count = voice_stream.buffer[4];
         if (count != 0)
         {
-            uint32 current = game_progress.pacing.elapsed_fields;
+            uint32 current = (uint32)xport_frame();
             uint32 start = voice_stream.started_field;
             uint32 index = ((current - start) >> 1) + 1;
             if ((sint32)index < 0)

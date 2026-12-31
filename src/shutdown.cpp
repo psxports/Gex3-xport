@@ -9,29 +9,10 @@
 #include "level_selection.h"
 #include "psx.h"
 
-/* Extracted-file backend initialization boundary */
-uint32 ArchiveQueueState::ReinitializeFileIo()
-{
-    this->receive_pending = 0;
-    return 1;
-}
-
 void StopPadCommunication(void)
 {
     FUNCTION_MARKER(0x80028524, "SLUS_008.06");
     PadStopCom();
-}
-
-void GameProgress::StopCallbacksAndClock(void)
-{
-    FUNCTION_MARKER(0x8002ed54, "SLUS_008.06");
-    DrawSyncCallback(0);
-    VSyncCallback(0);
-    CdSyncCallback(0);
-    CdReadyCallback(0);
-    EnterGameCriticalSection();
-    this->clock.Stop();
-    ExitGameCriticalSection();
 }
 
 void GameProgress::ShutdownGame()
@@ -51,9 +32,8 @@ void GameProgress::ShutdownGame()
         printf("--->DEMO: Cleanup!\n");
 #endif
     }
-    this->StopCallbacksAndClock();
+    VSyncCallback(0);
     StopPadCommunication();
-    VSync(5);
     StopCallback();
     this->replay_input.Initialize();
     {

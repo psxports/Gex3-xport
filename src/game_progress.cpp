@@ -5,6 +5,7 @@
 #include "level_code_registry.h"
 #include "object_pool.h"
 #include "game_progress.h"
+#include "hd.h"
 #include "game_functions.h"
 #include "script_suspension.h"
 #include "controller_input.h"
@@ -43,12 +44,11 @@ void GameProgress::Initialize()
         level_vrm[index] = 0;
         level_dat[index] = 0;
     }
-    const FramePacing empty_pacing = {FramePacing::idle};
+    const FramePacing empty_pacing = {};
     pacing = empty_pacing;
     frame_elapsed_time = 0;
-    frame_start_time = 0;
+    frame_start_time = (uint32)xport_frame();
     render_stage = 0;
-    clock.event = 0;
     mempack.Clear();
     player_lifecycle.asset.Clear();
     level_code_registry.Reset();
@@ -265,7 +265,6 @@ void GameProgress::Initialize()
     ClearCameraBaseParameters();
     ClearCameraClipBounds();
     ClearCameraCoefficients();
-    clock.Clear();
     renderer_lighting_enabled = 0;
 }
 
@@ -557,12 +556,8 @@ uint32 GameProgress::LoadLevel(uint32 guest_stack)
     script_level_vals[2] = 10000;
     script_level_vals[3] = 4000;
     level_bindings.player = &player_lifecycle.default_slot;
-    frame_start_time = 0;
+    frame_start_time = (uint32)xport_frame();
     game_flags = 0;
-    pacing.pending = FramePacing::no_page;
-    pacing.draw = FramePacing::idle;
-    pacing.elapsed_fields = 0;
-    pacing.disp_fields = 0;
     pacing.render_frames = 0;
     model_reflection_plane = 0;
     level_load_reset_word = 0;
@@ -1108,14 +1103,19 @@ void GameProgress::RenderFrame(uint32 guest_stack)
     {
         AnimateFrameTextures();
         PrepareFrameScene();
+        hd_begin_capture();
+        hd_capture_world(*this);
         frame_buffers.UseOverlayBuckets();
         RenderFrameService(frame);
         frame_buffers.RestoreSceneBuckets();
+        hd_transition_begin();
         RenderFrameTransition();
+        hd_world_boundary(true);
         RenderFrameScene();
         RenderFrameObjects(frame);
         PrepareFrameLevel();
         RenderFrameTerrain();
+        hd_world_boundary(false);
         RenderFrameLevelEffects(frame);
         RenderFrameOverlay(frame);
         AfterFrameOverlay();
@@ -1135,20 +1135,17 @@ uint32 GameProgress::RestartLevelIfRequested(uint32 guest_stack)
         return 0xfffb0000;
     flags &= 0xfffbffff;
     game_flags = flags;
+    hd_camera.valid = false;
     return RestartLevel(flags, frame);
 }
 
 void GameProgress::UpdateFrameClock()
 {
     FUNCTION_MARKER(0x80026948, "SLUS_008.06");
-    uint32 timestamp = frame_start_time;
-    uint32 elapsed = this->clock.ElapsedDrawTime(timestamp);
-    frame_elapsed_time = elapsed;
-    uint32 low = ReadGameRootCounter(0xf2000000);
+    uint32 field = (uint32)xport_frame();
+    frame_elapsed_time = field - frame_start_time;
+    frame_start_time = field;
     frame_clock_stage = 1;
-    uint32 high = this->clock.high;
-    timestamp = (low & 0xffff) | (high << 16);
-    frame_start_time = timestamp;
 }
 
 void GameProgress::PrepareOrderingTable()
@@ -1271,6 +1268,7 @@ uint32 GameProgress::UpdateFrame(uint32 guest_stack)
         ObjectPool::ForLevel().CaptureObjectPoses();
         UpdateFrameResources(frame);
         UpdateCameraMatrices(frame);
+        hd_camera.Capture(*this);
     }
     game_progress.RunFrameServices(frame);
     intro_sequence.Update(frame);

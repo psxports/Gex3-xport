@@ -205,64 +205,23 @@ void ObjectArchive::LoadObject(const uint8 *filename, uint32 guest_stack)
     depth = game_progress.mempack.depth;
 }
 
-uint32 ArchiveQueueState::ClearPending(void)
+static const char bigfile_path[] = "DATA/BIGFILE.DAT";
+
+static bool ReadArchiveRange(uint64 offset, uint8 *data, size_t bytes)
 {
-    FUNCTION_MARKER(0x80064de8, "SLUS_008.06");
-    uint32 pending = this->receive_pending;
-    if (pending != 0)
-        this->receive_pending = 0;
-    return pending;
+    if (!data || offset > LONG_MAX)
+        return false;
+    FILE *file = xport_fopen(bigfile_path, "rb");
+    if (!file)
+        return false;
+    bool ok = fseek(file, (long)offset, SEEK_SET) == 0 && xport_fread(data, 1, bytes, file) == bytes;
+    return fclose(file) == 0 && ok;
 }
 
 bool ArchiveRequest::ReadBigfile() const
 {
-    uint64 offset = (uint64)this->sector_offset * 0x800;
-    uint64 bytes = (uint64)this->sectors * 0x800;
-    if (archive_directory.bigfile_path[0] == 0 || offset > LONG_MAX || bytes > 0xffffffff)
-    {
-        {
-#ifndef NDEBUG
-            fprintf(stderr, "BIGFILE read has an invalid path or range\n");
-#endif
-        }
-        return false;
-    }
-    FILE *file = xport_fopen(archive_directory.bigfile_path, "rb");
-    if (file == 0)
-    {
-        {
-#ifndef NDEBUG
-            fprintf(stderr, "BIGFILE open failed: %s\n", archive_directory.bigfile_path);
-#endif
-        }
-        return false;
-    }
-    long length = -1;
-    bool valid = fseek(file, 0, SEEK_END) == 0;
-    if (valid)
-        length = ftell(file);
-    valid = valid && length >= 0 && offset <= (uint64)length && bytes <= (uint64)length - offset;
-    if (valid)
-        valid = fseek(file, (long)offset, SEEK_SET) == 0;
-    size_t received = 0;
-    if (valid && bytes != 0)
-    {
-        if (this->input != 0 && bytes <= this->input_capacity)
-            received = xport_fread(this->input, 1, (size_t)bytes, file);
-        valid = received == (size_t)bytes;
-#if !defined(XPORT_XCRT)
-        valid = valid && ferror(file) == 0;
-#endif
-    }
-    if (fclose(file) != 0)
-        valid = false;
-    if (!valid)
-    {
-#ifndef NDEBUG
-        fprintf(stderr, "BIGFILE seek/range/read failed: %s, sector %u, sectors %u, received %u\n", archive_directory.bigfile_path, this->sector_offset, this->sectors, (uint32)received);
-#endif
-    }
-    return valid;
+    const uint64 bytes = (uint64)sectors * 0x800;
+    return bytes <= input_capacity && ReadArchiveRange((uint64)sector_offset * 0x800, input, (size_t)bytes);
 }
 
 uint32 ArchiveQueueState::QueueRawSectors(uint32 sector_offset, uint8 *input, uint32 capacity, uint32 sectors)
@@ -288,74 +247,20 @@ uint32 ArchiveQueueState::QueueRawSectors(uint32 sector_offset, uint8 *input, ui
     return index;
 }
 
-void ArchiveDirectoryState::LoadDirectory(const char *filename)
+bool ArchiveDirectoryState::LoadDirectory()
 {
     FUNCTION_MARKER(0x80064900, "SLUS_008.06");
-    this->bigfile_path[0] = 0;
-    char path[260] = "DATA/";
-    uint32 input = filename[0] == '\\' ? 1 : 0;
-    uint32 output = 5;
-    for (;; ++input)
-    {
-        uint32 value = (uint8)filename[input];
-        if (value == 0 || value == ';')
-            break;
-        if (output + 1 >= sizeof(path))
-        {
-#ifndef NDEBUG
-            printf("BIGFILE path is too long\n");
-#endif
-            return;
-        }
-        path[output++] = value == '\\' ? '/' : (char)value;
-    }
-    path[output] = 0;
-    size_t file_bytes = 0;
-    if (!xport_file_size(path, &file_bytes))
-    {
-#ifndef NDEBUG
-        printf("CD ERROR: bigfile '%s' not found\n", path);
-#endif
-        return;
-    }
-    if (file_bytes < 0x2000)
-    {
-#ifndef NDEBUG
-        printf("BIGFILE directory is truncated: %s\n", path);
-#endif
-        return;
-    }
-    memcpy(this->bigfile_path, path, output + 1);
-    archive_queue.receive_pending = 0;
-    // archive offsets are relative to the extracted file
-    this->sector_base = 0;
-    for (uint32 index = 0; index < 4; ++index)
-    {
-        archive_queue.requests[index].status = 0;
-    }
-    archive_queue.current = &archive_queue.requests[0];
-    archive_queue.consumer_idx = 0;
-    archive_queue.producer_idx = 0;
-    game_progress.mempack.Push();
-    game_progress.mempack.Allocate(0x2000);
+    count = 0;
     uint8 buffer[0x2000];
-    uint32 queued = archive_queue.QueueRawSectors(0, buffer, sizeof(buffer), 4);
-    while (archive_queue.requests[queued].status != 0)
-    {
-        archive_queue.Pump();
-    }
-    game_progress.mempack.Pop();
+    if (!ReadArchiveRange(0, buffer, sizeof(buffer)))
+        return false;
     uint32 entries;
     memcpy(&entries, buffer, sizeof(entries));
-    if (entries > (0x2000 - 4) / 24)
-    {
-#ifndef NDEBUG
-        printf("BIGFILE directory count exceeds its read buffer\n");
-#endif
-        return;
-    }
+    if (!entries || entries > (sizeof(buffer) - 4) / sizeof(ArchiveDirectoryEntry))
+        return false;
     this->count = entries;
     memcpy(this->entries, buffer + 4, entries * sizeof(ArchiveDirectoryEntry));
+    return true;
 }
 
 uint32 ArchiveDirectoryState::FileBytes(const uint8 *filename)
@@ -375,7 +280,7 @@ uint32 ArchiveDirectoryState::FileSector(const uint8 *filename)
     if (index == count)
         return 0;
     uint32 offset = entries[index].file_offset;
-    return sector_base + (uint32)((sint32)offset >> 11);
+    return (uint32)((sint32)offset >> 11);
 }
 
 uint32 ArchiveDirectoryState::HashName(const uint8 *filename)
@@ -405,34 +310,17 @@ uint32 ArchiveDirectoryState::FindFile(const uint8 *filename)
     FUNCTION_MARKER(0x800654ac, "SLUS_008.06");
     uint32 hash = ArchiveDirectoryState::HashName(filename);
     uint32 low = 0;
-    uint32 high = this->count;
-    if ((sint32)high >= 0)
+    uint32 high = count;
+    while (low < high)
     {
-        do
-        {
-            uint32 sum = low + high;
-            uint32 middle = (sum >> 1) | (sum & 0x80000000);
-            uint32 candidate = this->entries[middle].name_hash;
-            if ((sint32)hash < (sint32)candidate)
-                high = middle - 1;
-            else
-            {
-                low = middle + 1;
-                if ((sint32)candidate >= (sint32)hash)
-                    return middle;
-            }
-        } while ((sint32)high >= (sint32)low);
-    }
-    uint32 path_bytes = 0;
-    while (filename[path_bytes] != 0)
-    {
-        ++path_bytes;
-    }
-    ++path_bytes;
-    {
-#ifndef NDEBUG
-        printf("CD ERROR: file %s not in bigfile\n", (const char *)filename);
-#endif
+        uint32 middle = low + (high - low) / 2;
+        uint32 candidate = entries[middle].name_hash;
+        if (hash == candidate)
+            return middle;
+        if ((sint32)hash < (sint32)candidate)
+            high = middle;
+        else
+            low = middle + 1;
     }
     return this->count;
 }
@@ -523,13 +411,9 @@ uint32 ArchiveQueueState::Pump(void)
     }
     else if (request->status == 3)
     {
-        uint32 total = request->sectors;
-        if (this->received_sectors != total)
-            return 0;
-        uint32 sectors = this->receive_sectors;
+        uint32 sectors = request->sectors;
         if (sectors != 0)
         {
-            this->receive_sectors = 0;
             if (request->checksum_mode != 0)
                 this->ChecksumSectors(request->checksum_mode, sectors);
             if (request->status != 4 && request->packed_bytes != 0)
@@ -557,7 +441,7 @@ uint32 ArchiveQueueState::Pump(void)
         if (!checksum_ok)
         {
 #ifndef NDEBUG
-            printf("CD ERROR: checksum error\n");
+            printf("BIGFILE checksum error\n");
 #endif
             request->status = 4;
         }
@@ -570,8 +454,6 @@ uint32 ArchiveQueueState::Pump(void)
     else if (request->status == 1)
     {
         request->status = 3;
-        this->received_sectors = 0;
-        uint32 sectors = request->sectors;
         if (request->packed_bytes != 0)
         {
             this->unpack_input = 0;
@@ -583,25 +465,17 @@ uint32 ArchiveQueueState::Pump(void)
         }
         this->checksum = 0;
         this->checksum_cursor = 0;
-        sectors = request->sectors;
-        this->receive_sectors = sectors;
-        this->receive_pending = 1;
-        this->ClearPending();
-        // publish sectors only after the complete file range arrives
-        if (request->ReadBigfile())
-            this->received_sectors = request->sectors;
-        else
+        if (!request->ReadBigfile())
             request->status = 4;
     }
     if (request->status == 4)
     {
-        {
 #ifndef NDEBUG
-            printf("CD ERROR: seek/read/checksum error\n");
+        fprintf(stderr, "BIGFILE read or checksum failed at sector %u (%u sectors)\n", request->sector_offset, request->sectors);
+#else
+        xport_message_error("Gex 3", "Cannot read or verify a file in DATA/BIGFILE.DAT.");
 #endif
-        }
-        request->status = 1;
-        return 1;
+        abort();
     }
     return request->status == 3 ? 0 : 0x800b0000;
 }
@@ -637,6 +511,15 @@ uint32 ArchiveQueueState::QueueFileSectors(const uint8 *filename, uint32 sector,
 {
     FUNCTION_MARKER(0x800653cc, "SLUS_008.06");
     uint32 index = archive_directory.FindFile(filename);
+    if (index == archive_directory.count || (mode != 4 && mode != 5))
+    {
+#ifndef NDEBUG
+        fprintf(stderr, "Invalid BIGFILE stream request for %s\n", (const char *)filename);
+#else
+        xport_message_error("Gex 3", "Invalid BIGFILE stream request.");
+#endif
+        abort();
+    }
     sint32 offset = (sint32)archive_directory.entries[index].file_offset;
     uint32 start = (uint32)(offset >> 11) + sector;
     return this->QueueRawSectors(start, destination, mode == 5 ? 0x2800 : 0x2000, mode);

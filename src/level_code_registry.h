@@ -44,6 +44,8 @@ struct LevelBehaviorDefinition
     NativeLevelEvent native_event;
     StatefulLevelEvent stateful_event;
 
+    bool IsProjectile() const;
+
     uint32 AlignedSize() const
     {
         return (code_bytes + 3) & ~3u;

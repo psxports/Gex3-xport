@@ -1,5 +1,6 @@
 #include "xport.h"
-#include "psx.h"
+#include "psx_gpu.h"
+#include "hd.h"
 #include "game_functions.h"
 
 typedef char DisplayPageSizeCheck[sizeof(DISPENV) == 20 && sizeof(DRAWENV) == 92 ? 1 : -1];
@@ -8,26 +9,6 @@ typedef char BackgroundPacketSizeCheck[sizeof(TILE) == 16 && sizeof(POLY_F4) == 
 void FrameBuffers::ShowPage(uint32 page)
 {
     PutDispEnv(&disp_pages[PageIndex(page)]);
-}
-
-void FramePacing::ArmDraw()
-{
-    draw = timing;
-}
-
-void FramePacing::QueueDisplay(uint32 index)
-{
-    uint32 page = index & 0x3fffffff;
-    if (page >= 2)
-        abort();
-    pending = page == 0 ? first_page : second_page;
-}
-
-void FramePacing::ShowPage(FrameBuffers &buffers, Page page)
-{
-    if (page != first_page && page != second_page)
-        abort();
-    buffers.ShowPage(page == first_page ? 0 : 1);
 }
 
 void FrameBuffers::SetBackgroundColor(uint8 red, uint8 green, uint8 blue)
@@ -117,7 +98,6 @@ uint32 FrameBuffers::ClearScreenBuffers()
     clear_rect.w = 512;
     clear_rect.h = 512;
     (uint32) DrawSync(0);
-    VSync(0);
     return (uint32)ClearImage(&clear_rect, 0, 0, 0);
 }
 
@@ -138,17 +118,33 @@ uint32 FrameBuffers::FadeScreen()
     move_rect.y = buffer != 0 ? 0x100 : 0;
     MoveImage(&move_rect, 0, (sint32)((1u - buffer) << 8));
     game_text_state.Render();
-    for (uint32 iteration = 0; iteration < 17; ++iteration)
+    uint64 first_field = xport_frame();
+    for (uint32 iteration = 0; iteration < 17;)
     {
-        buffer ^= 1;
-        PutDrawEnv(&DrawPage(buffer));
-        uint32 disp = game_progress.disp_buffer;
-        game_progress.disp_buffer = 1u - disp;
-        DrawPrim(&packet);
-        (uint32) DrawSync(0);
-        VSync(0);
-        disp = game_progress.disp_buffer;
-        ShowPage(disp);
+        if (xport_frame() - first_field >= iteration)
+        {
+            buffer ^= 1;
+            PutDrawEnv(&DrawPage(buffer));
+            uint32 disp = game_progress.disp_buffer;
+            game_progress.disp_buffer = 1u - disp;
+            DrawPrim(&packet);
+            (uint32) DrawSync(0);
+            disp = game_progress.disp_buffer;
+            ShowPage(disp);
+            ++iteration;
+        }
+        psx_native_poll_events();
+        if (hd_camera.enabled && hd_camera.valid)
+        {
+            if (!hd_present(hd_camera.output, 1.0f, (17 - iteration) / 17.0f))
+                break;
+        }
+        else
+        {
+            if (!gpu_present())
+                break;
+            xport_present_complete();
+        }
     }
     uint32 result = ClearScreenBuffers();
     game_progress.render_buffer = buffer;
@@ -169,74 +165,12 @@ void FrameBuffers::LinkFlash(uint32 order_table)
     flash0.rgbc.code |= 2;
 }
 
-static bool FramePending(bool pending)
-{
-    FUNCTION_MARKER(0x800194b8, "SLUS_008.06");
-    return pending;
-}
-
-static void BeforeFrameSubmission(void)
-{
-    FUNCTION_MARKER(0x8002678C, "SLUS_008.06");
-}
-
-void FramePacing::PollDraw() const
-{
-    while (FramePending(draw != idle))
-    {
-        psx_native_poll_events();
-    }
-}
-
-void FramePacing::PollDisplay() const
-{
-    while (FramePending(pending != no_page))
-    {
-        psx_native_poll_events();
-    }
-}
-
-void GameProgress::WaitDrawCompletion()
-{
-    FUNCTION_MARKER(0x80026680, "SLUS_008.06");
-    pacing.PollDraw();
-}
-
-void GameProgress::WaitDisplay()
-{
-    FUNCTION_MARKER(0x800266F8, "SLUS_008.06");
-    uint32 low = ReadGameRootCounter(0xf2000000) & 0xffff;
-    uint32 high = this->clock.high;
-    uint32 mode = pacing.disp_fields;
-    pacing.disp_wait = low | (high << 16);
-    if (mode < 2)
-        pacing.PollDisplay();
-    else
-    {
-        FramePacing::Page page = pacing.pending;
-        if (page != FramePacing::no_page)
-        {
-            pacing.pending = FramePacing::no_page;
-            pacing.disp_fields = 0;
-            FramePacing::ShowPage(frame_buffers, page);
-        }
-    }
-    uint32 timestamp = pacing.disp_wait;
-    uint32 elapsed = this->clock.ElapsedDrawTime(timestamp);
-    pacing.disp_wait = elapsed;
-}
-
 void GameProgress::SubmitFrame()
 {
     FUNCTION_MARKER(0x80026794, "SLUS_008.06");
     uint32 order_table = frame_buffers.active_order_table;
-    uint32 low = ReadGameRootCounter(0xf2000000) & 0xffff;
-    (void)ordering_bucket_count;
-    pacing.ArmDraw();
-    uint32 high = this->clock.high;
-    uint32 index = disp_buffer;
-    pacing.draw_start = low | (high << 16);
-    disp_buffer = 1u - index;
+    uint32 start = (uint32)xport_frame();
+    disp_buffer = render_buffer;
     frame_buffers.MeasurePacketBytes();
     uint32 flags = game_flags;
     if ((flags & 2) != 0)
@@ -248,7 +182,12 @@ void GameProgress::SubmitFrame()
         DrawOTag(&frame_buffers.pause_tags[1]);
     uint32 count = ordering_bucket_count;
     uint32 table = frame_buffers.active_order_table;
+    hd_overlay_begin();
     DrawOTag(&frame_buffers.Bucket(table + (count << 2) - 4));
+    hd_overlay_end();
+    DrawSync(0);
+    pacing.draw_elapsed = (uint32)xport_frame() - start;
+    frame_buffers.ShowPage(disp_buffer);
 }
 
 void GameProgress::PresentFrame(uint32 guest_stack)
@@ -256,46 +195,6 @@ void GameProgress::PresentFrame(uint32 guest_stack)
     FUNCTION_MARKER(0x800268B8, "SLUS_008.06");
     uint32 frame = guest_stack - 0x18;
     RenderFrame(frame);
-    WaitDrawCompletion();
     frame_buffers.ApplyRenderPage();
-    WaitDisplay();
-    BeforeFrameSubmission();
     SubmitFrame();
-}
-
-uint32 GameProgress::OnVBlank(void)
-{
-    FUNCTION_MARKER(0x8002dd34, "SLUS_008.06");
-    uint32 frames = pacing.disp_fields;
-    pacing.disp_fields = frames + 1;
-    uint32 ticks = pacing.elapsed_fields;
-    FramePacing::Page page = pacing.pending;
-    uint32 result = ticks + 1;
-    pacing.elapsed_fields = result;
-    if (page != FramePacing::no_page)
-    {
-        frames = pacing.disp_fields;
-        result = frames < 2;
-        if (result == 0)
-        {
-            FramePacing::ShowPage(frame_buffers, page);
-            pacing.pending = FramePacing::no_page;
-            pacing.disp_fields = 0;
-            result = LevelBindings::root;
-        }
-    }
-    return result;
-}
-
-uint32 GameProgress::OnDrawComplete(void)
-{
-    FUNCTION_MARKER(0x8002dda8, "SLUS_008.06");
-    if (pacing.draw == FramePacing::idle)
-        return 0;
-    uint32 elapsed = clock.ElapsedDrawTime(pacing.draw_start);
-    pacing.draw_elapsed = elapsed;
-    uint32 index = disp_buffer;
-    pacing.draw = FramePacing::idle;
-    pacing.QueueDisplay(index);
-    return index * (uint32)sizeof(DISPENV);
 }

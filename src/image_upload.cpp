@@ -19,7 +19,6 @@ uint32 GameProgress::ShowLoadingImage(const uint8 *filename, uint32 guest_stack)
     this->mempack.Push();
     OwnedArchiveFile image;
     image.ReadFile(filename, frame);
-    VSync(0);
     if (image.file.address != 0)
     {
         image.file.UploadLoadingImage(0, 0, 0x200, 0x100);

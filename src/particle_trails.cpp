@@ -1,4 +1,5 @@
 #include "particle_trails.h"
+#include "hd.h"
 #include "script_suspension.h"
 #include "object_pool.h"
 #include "game_functions.h"
@@ -80,6 +81,7 @@ void ParticleTrails::Emit(const TrailEmitter &emitter)
 void ParticleTrails::Draw(uint32 order_table)
 {
     FUNCTION_MARKER(0x80075418, "SLUS_008.06");
+    hd_trail_boundary(true);
     TrailParticle **link = &active;
     uint32 context = game_progress.frame_buffers.active_packets;
     MATRIX &view = game_progress.camera_matrices.projection;
@@ -118,6 +120,7 @@ void ParticleTrails::Draw(uint32 order_table)
             else
                 xport_gte_execute(0x180001);
             sint32 depth = (sint32)xport_gte_read_data(19) >> 2;
+            hd_trail(*particle, line, (uint32)depth & 1);
             if (depth >= 0 && depth < (sint32)game_progress.ordering_bucket_count)
             {
                 uint32 packet = game_progress.frame_buffers.Page(context).next;
@@ -154,6 +157,7 @@ void ParticleTrails::Draw(uint32 order_table)
         }
         link = &particle->next;
     }
+    hd_trail_boundary(false);
 }
 
 void ParticleTrails::UpdateEmitters()

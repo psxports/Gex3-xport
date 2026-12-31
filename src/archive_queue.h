@@ -27,9 +27,6 @@ struct ArchiveQueueState
     uint32 producer_idx;
     uint32 checksum;
     uint32 checksum_cursor;
-    uint32 receive_pending;
-    uint32 receive_sectors;
-    uint32 received_sectors;
     uint32 unpack_input;
     uint32 unpack_output;
     uint32 unpack_bits;
@@ -37,8 +34,6 @@ struct ArchiveQueueState
     uint32 unpack_pending;
     uint32 unpack_remaining;
 
-    uint32 ReinitializeFileIo();
-    uint32 ClearPending();
     uint32 QueueRawSectors(uint32 sector_offset, uint8 *input, uint32 capacity, uint32 sectors);
     uint32 QueueBarrier();
     void CompleteRequest();
@@ -69,9 +64,6 @@ struct ArchiveQueueState
         producer_idx = 0;
         checksum = 0;
         checksum_cursor = 0;
-        receive_pending = 0;
-        receive_sectors = 0;
-        received_sectors = 0;
         unpack_input = 0;
         unpack_output = 0;
         unpack_bits = 0;

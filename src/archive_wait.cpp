@@ -3,7 +3,7 @@
 #include <limits.h>
 
 #include "xport.h"
-#include "psx.h"
+#include "psx_gpu.h"
 #include "psx_spu.h"
 #include "game_functions.h"
 #include "controller_input.h"
@@ -143,14 +143,15 @@ uint32 GameProgress::WaitForArchiveRead(uint32 request, uint32 guest_stack)
             buffers.background.tag = (head & 0x00ffffff) | 0x03000000;
             head = FrameBuffers::fill_link;
             game_text_state.Render();
-            this->pacing.PollDraw();
             index = this->render_buffer;
             PutDrawEnv(&buffers.DrawPage(index));
-            this->pacing.PollDisplay();
-            uint32 disp_idx = this->disp_buffer;
-            this->pacing.ArmDraw();
-            this->disp_buffer = 1 - disp_idx;
             DrawOTag(&buffers.Bucket(last_bucket));
+            DrawSync(0);
+            this->disp_buffer = index;
+            buffers.ShowPage(index);
+            psx_native_poll_events();
+            if (gpu_present())
+                xport_present_complete();
             frames = this->pacing.render_frames;
             this->pacing.render_frames = frames + 1;
         }

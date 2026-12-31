@@ -158,7 +158,7 @@ uint32 VoiceStreamState::StartTransferPlayback()
     audio_state.EnqueueStreamAttributes();
     uint32 entry = this->sel_entry_idx;
     this->phase = (uint32)(3);
-    uint32 now = game_progress.pacing.elapsed_fields;
+    uint32 now = (uint32)xport_frame();
     this->reset_val = 450;
     this->started_field = now;
     uint32 flags = this->rows[entry];
@@ -427,7 +427,7 @@ uint32 VoiceStreamState::Update()
             break;
         case 3:
         {
-            uint32 now = game_progress.pacing.elapsed_fields;
+            uint32 now = (uint32)xport_frame();
             uint32 started = this->started_field;
             uint32 elapsed = now - started;
             uint32 elapsed_half = (elapsed >> 1) + 1;
@@ -456,7 +456,7 @@ uint32 VoiceStreamState::Update()
                 }
             }
             started = this->started_field;
-            now = game_progress.pacing.elapsed_fields;
+            now = (uint32)xport_frame();
             uint32 read_time = this->next_read_field;
             elapsed = now - started;
             if (read_time < elapsed && SpuIsTransferCompleted(0) != 0)

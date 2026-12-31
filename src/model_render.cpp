@@ -5,6 +5,7 @@
 #include "object_pool.h"
 #include "xport.h"
 #include "game_functions.h"
+#include "hd.h"
 
 uint32 GameProgress::DrawActiveObjects(uint32 order_table, uint32 guest_stack)
 {
@@ -87,6 +88,8 @@ uint32 GameProgress::DrawActiveObjects(uint32 order_table, uint32 guest_stack)
             result = actor.flags & 0x20000000;
             if (result == 0)
             {
+                if (!(actor.flags & 0x800) && !actor.matrices.Empty() && (sint32)depth > (sint32)lower && (sint32)depth < (sint32)(this->frustum.far_distance - lower))
+                    hd_capture_side(actor, model);
                 active_objects.Advance();
                 continue;
             }
@@ -109,6 +112,7 @@ uint32 GameProgress::DrawActiveObjects(uint32 order_table, uint32 guest_stack)
                 skip_draw = (actor.event_flags & 0x40000000) != 0;
             if (!skip_draw)
             {
+                hd_capture_actor(actor, level_res.Resource(desc)->ModelEntry((uint32)actor.model_idx));
                 bool alternate = actor.surface.Present();
                 if (alternate)
                     alternate = (actor.event_flags & 0x00800000) == 0;
@@ -128,6 +132,8 @@ uint32 GameProgress::DrawActiveObjects(uint32 order_table, uint32 guest_stack)
                 }
                 if (draw_reflection)
                 {
+                    if (skip_draw)
+                        hd_capture_actor(actor, level_res.Resource(desc)->ModelEntry((uint32)actor.model_idx));
                     const ModelReflectionPlane *plane = this->model_reflection_plane;
                     actor.RenderProjectedModel(scene, packets, order_table, plane, 10000, frame, 0);
                 }
@@ -763,6 +769,7 @@ uint32 ObjectRenderState::RenderClippedModel(const MATRIX &scene, uint32 packets
     MATRIX surface_matrix;
     SetMatrixScaleFlag(surface_matrix, 0);
     BuildSurfaceViewMatrix(surface_matrix, clip_n, position);
+    hd_clip_actor(*this, surface_matrix);
     MATRIX inverse_matrix;
     InvertTransform(inverse_matrix, surface_matrix);
     MATRIX proj_matrix;
@@ -1103,6 +1110,7 @@ uint32 ObjectSlot::DrawObjectShadow(const MATRIX &projection, uint32 packets, ui
     geometry_workspace.shadow.identity.packed[5] = 0;
     const LevelModel &shadow_model = level_res.Model(model);
     geometry_workspace.shadow.identity.packed[0] = 0x1000;
+    hd_shadow(actor, (float)shadow_model.radius * (sint32)scales[0] / 4096.0f);
     if (shadow_model.vertex_count > 110)
         abort();
     ProjectedVertex *projected = geometry_workspace.shadow.projected;

@@ -96,6 +96,11 @@ const LevelBehaviorDefinition missile = {"missile_", 1251, MissileState::HandleE
 const LevelBehaviorDefinition transformer = {"tformr__", 3580, TransformerState::HandleEvent, 0};
 } // namespace
 
+bool LevelBehaviorDefinition::IsProjectile() const
+{
+    return this == &cannon_ball || this == &cannon_shell || this == &spit_projectile || this == &missile || this == &pongball || this == &litball || this == &wakball || this == &animated_bomb;
+}
+
 static const uint32 rec_bytes = 24;
 
 struct LevelBehaviorSet

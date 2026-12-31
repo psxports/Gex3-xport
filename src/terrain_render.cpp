@@ -1,6 +1,7 @@
 #include <stdlib.h>
 
 #include "game_functions.h"
+#include "hd.h"
 #include "script_suspension.h"
 #include "psx.h"
 #include "psx_gte.h"
@@ -1914,4 +1915,86 @@ uint32 LevelHeader::RenderSceneMesh(PacketPage &page, uint32 ordering_table) con
     }
     page.next = packet;
     return 0;
+}
+
+static void CaptureTerrain(const TerrainMesh &mesh, uint32 address, uint32 depth)
+{
+    const TerrainNode &node = mesh.resources.Node(address);
+    if ((node.flags & 4) != 0 || depth > 15)
+        return;
+    if (node.flags & 1)
+    {
+        CaptureTerrain(mesh, node.first_child_or_faces, depth + 1);
+        CaptureTerrain(mesh, node.second_child, depth + 1);
+        return;
+    }
+    hd_leaf(node);
+    const LevelCollisionFace *faces = mesh.resources.TerrainFaces(mesh.header, node);
+    for (uint32 i = 0; i < node.face_count; ++i)
+    {
+        const LevelCollisionFace &face = faces[i];
+        if (face.material & 1)
+            continue;
+        const TerrainTexture &texture = *mesh.Texture(face);
+        bool paired = (face.material & 0x2000) != 0 && i + 1 < node.face_count;
+        HdSurfaceVertex vertices[4];
+        uint32 count = paired ? 4 : 3;
+        for (uint32 k = 0; k < count; ++k)
+        {
+            const TerrainVertex &v = *mesh.Vertex((uint16)(k == 3 ? faces[i + 1].indices[2] : face.indices[k]));
+            vertices[k].x = v.x;
+            vertices[k].y = v.y;
+            vertices[k].z = v.z;
+            vertices[k].uv = k == 3 ? mesh.Texture(faces[i + 1])->uv[2] : texture.uv[k];
+            vertices[k].color = mesh.Color(mesh.header.colors, v.color);
+        }
+        hd_surface(vertices, count, (face.material & 0x400) != 0, -1);
+        if (paired)
+            ++i;
+    }
+}
+
+void hd_capture_world(const GameProgress &game)
+{
+    const LevelHeader &scene = game.level_bindings.Level();
+    if (!game.scene_render_disabled && scene.scene_grp_count)
+    {
+        const SceneGroup *groups = level_res.SceneGroups(scene.scene_grps, scene.scene_grp_count);
+        // the original background bucket prepends every triangle
+        for (uint32 i = scene.scene_grp_count; i; --i)
+        {
+            const SceneGroup &group = groups[i - 1];
+            if ((group.flags & 1) || !group.triangle_count)
+                continue;
+            const SceneGeometry geometry(level_res.file, group, (group.flags & 6) != 0);
+            for (uint32 j = group.triangle_count; j; --j)
+            {
+                const SceneTriangle &face = geometry.triangles[j - 1];
+                if (!face.material)
+                    continue;
+                const SceneMaterial &material = TriangleMaterial(level_res.file, face);
+                const uint32 indices[3] = {face.v0_idx, face.v1_idx, (uint32)face.v2_idx};
+                HdSurfaceVertex vertices[3];
+                for (uint32 k = 0; k < 3; ++k)
+                {
+                    uint32 index = indices[k];
+                    if (index >= group.vertex_count)
+                        abort();
+                    const SceneVertex &v = geometry.vertices[index];
+                    vertices[k].x = (sint16)v.xy;
+                    vertices[k].y = (sint16)(v.xy >> 16);
+                    vertices[k].z = (sint16)v.z_word;
+                    vertices[k].uv = material.uv[k];
+                    vertices[k].color = geometry.colors ? geometry.colors[index] | (material.command & 0x03000000) : material.command;
+                }
+                hd_surface(vertices, 3, false, (group.flags & 2) ? -3 : -2);
+            }
+        }
+    }
+    if (!(game.game_flags & 0x200))
+    {
+        const TerrainHeader &header = level_res.Terrain(scene.root);
+        TerrainMesh mesh(level_res, header);
+        CaptureTerrain(mesh, header.root, 0);
+    }
 }

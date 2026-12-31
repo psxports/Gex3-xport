@@ -5,6 +5,7 @@
 #include "xport.h"
 #include "psx.h"
 #include "game_functions.h"
+#include "hd.h"
 #include "object_pool.h"
 #include "level_code_registry.h"
 #include "script_suspension.h"
@@ -163,6 +164,7 @@ uint32 CoverState::DrawSegments(const MATRIX &scene, ObjectSlot &owner, uint32 p
         {
             output.t[axis] = actor.pose.pos.component[axis];
         }
+        hd_capture_actor(actor, model, 0, index + 1);
         actor.RenderProjectedModel(scene, packets, order_table, 0, 0, frame, 0);
         uint32 step = cover.step;
         last = cover.last_seg;

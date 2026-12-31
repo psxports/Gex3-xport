@@ -4,6 +4,7 @@
 #include "object_pool.h"
 #include "psx.h"
 #include "game_functions.h"
+#include "hd.h"
 #include "script_suspension.h"
 
 uint32 LookyState::HandleEvent(ObjectSlot *event_slot, GameProgress *, uint32 message, const StateEventPayload &, uint32)
@@ -176,6 +177,7 @@ uint32 LookyState::Render(const MATRIX &, ObjectSlot &owner, uint32 packets, uin
     camera_matrix.t[2] = 200;
     uint32 order_table = incoming_order_table;
     camera_matrix.t[1] = (sint32)(vertical + (vertical >> 31)) >> 1;
+    hd_capture_actor(actor, model, 0, 0, &camera_matrix);
     actor.RenderProjectedModel(camera_matrix, packets, order_table, 0, 1200, frame, 0);
     return 0;
 }

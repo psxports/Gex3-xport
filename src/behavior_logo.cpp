@@ -5,6 +5,7 @@
 #include "xport.h"
 #include "psx.h"
 #include "game_functions.h"
+#include "hd.h"
 #include "object_pool.h"
 
 uint32 LogoState::HandleEvent(ObjectSlot *event_slot, GameProgress *, uint32 message, const StateEventPayload &, uint32)
@@ -144,6 +145,7 @@ uint32 LogoState::DrawLogo(const MATRIX &, ObjectSlot &owner, uint32 packets, ui
     uint32 order_table = incoming_order_table;
     centered_y = (uint32)((sint32)centered_y >> 1);
     camera_matrix.t[1] = (sint32)centered_y;
+    hd_capture_actor(actor, model, 0, 0, &camera_matrix);
     actor.RenderProjectedModel(camera_matrix, packets, order_table, 0, 1200, frame, 0);
     return 0;
 }

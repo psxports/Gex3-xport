@@ -132,19 +132,3 @@ uint32 DispatchFailure(const char *operation, uint32 target)
     }
     abort();
 }
-
-sint32 NativeMainEvent(void)
-{
-    return IgnoreMainEvent();
-}
-
-sint32 NativeClockEvent(void)
-{
-    game_progress.clock.OnCounter();
-    return 0;
-}
-
-sint32 NativeAudioEvent(void)
-{
-    return (sint32)audio_state.Tick();
-}
